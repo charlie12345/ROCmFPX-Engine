@@ -2583,16 +2583,20 @@ bool test_universal_architectures_and_hy4(int dev) {
         for (float & v : h_v) v = 0.6f * ud(rng);
         for (float & v : h_sink) v = 0.5f * ud(rng);
 
+        auto f32_to_f16 = [](float x) -> uint16_t {
+            _Float16 h = (_Float16) x;
+            uint16_t u;
+            std::memcpy(&u, &h, 2);
+            return u;
+        };
         std::vector<uint16_t> h_kc((size_t) (Hkv * max_seq * Dk), 0), h_vc((size_t) (Hkv * max_seq * Dv), 0);
         for (int64_t t = 0; t < T_tot; ++t) {
             for (int64_t hkv = 0; hkv < Hkv; ++hkv) {
                 for (int64_t d = 0; d < Dk; ++d) {
-                    __half hh = __float2half(h_k[(size_t) ((t * Hkv + hkv) * Dk + d)]);
-                    std::memcpy(&h_kc[(size_t) ((hkv * max_seq + t) * Dk + d)], &hh, 2);
+                    h_kc[(size_t) ((hkv * max_seq + t) * Dk + d)] = f32_to_f16(h_k[(size_t) ((t * Hkv + hkv) * Dk + d)]);
                 }
                 for (int64_t d = 0; d < Dv; ++d) {
-                    __half hh = __float2half(h_v[(size_t) ((t * Hkv + hkv) * Dv + d)]);
-                    std::memcpy(&h_vc[(size_t) ((hkv * max_seq + t) * Dv + d)], &hh, 2);
+                    h_vc[(size_t) ((hkv * max_seq + t) * Dv + d)] = f32_to_f16(h_v[(size_t) ((t * Hkv + hkv) * Dv + d)]);
                 }
             }
         }

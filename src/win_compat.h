@@ -469,10 +469,12 @@ inline bool child_running(const child_process & c) {
 #if FPX_WINDOWS
     return ::WaitForSingleObject(c.pi.hProcess, 0) == WAIT_TIMEOUT;
 #else
-    int status = 0;
-    // WNOWAIT leaves an exited child reapable so child_wait() can still collect its code.
-    const pid_t r = ::waitpid((pid_t) c.pid, &status, WNOHANG | WNOWAIT);
-    return r == 0;
+    if (c.pid <= 0) return false;
+    siginfo_t si {};
+    // waitid(WNOWAIT) peeks without reaping so child_wait() can still collect the exit status.
+    // (Note: Linux waitpid(2) rejects WNOWAIT with EINVAL; waitid(2) is the POSIX-standard API.)
+    if (::waitid(P_PID, (id_t) c.pid, &si, WEXITED | WNOHANG | WNOWAIT) != 0) return false;
+    return si.si_pid == 0;
 #endif
 }
 
@@ -505,6 +507,7 @@ inline void terminate_process(process_id id) {
 #if FPX_WINDOWS
     (void) ::TerminateProcess((HANDLE) (intptr_t) id, 1);
 #else
+    if (id <= 0) return;
     (void) ::kill((pid_t) id, SIGTERM);
 #endif
 }

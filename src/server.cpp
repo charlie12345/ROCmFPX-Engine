@@ -3009,7 +3009,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             JsonParser jp(req.body);
             if (!jp.parse(body) || !body.is_obj()) {
                 send_json_response(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}", cors_origin);
-                ::close(cfd);
+                fpx::socket_close(cfd);
                 return;
             }
             const std::string text = body.str_or("content", body.str_or("text", body.str_or("prompt", "")));
@@ -3022,7 +3022,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             out.set("tokens", std::move(arr));
             out.set("count", Json::make_num((double) ids.size()));
             send_json_response(cfd, 200, "OK", json_dump(out), cors_origin);
-            ::close(cfd);
+            fpx::socket_close(cfd);
             return;
         }
 
@@ -3032,7 +3032,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             JsonParser jp(req.body);
             if (!jp.parse(body) || !body.is_obj()) {
                 send_json_response(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}", cors_origin);
-                ::close(cfd);
+                fpx::socket_close(cfd);
                 return;
             }
 
@@ -3096,7 +3096,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 send_json_response(cfd, 400, "Bad Request",
                                    "{\"error\":{\"message\":\"prompt must be a string, token array, or list of prompts\"}}",
                                    cors_origin);
-                ::close(cfd);
+                fpx::socket_close(cfd);
                 return;
             }
             if (const Json * jef = body.get("eval_from")) {
@@ -3125,7 +3125,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 if ((int) pi.tokens.size() >= engine.max_seq_len() - 16) {
                     send_json_response(cfd, 400, "Bad Request",
                                        "{\"error\":{\"message\":\"Prompt exceeds engine max_seq_len\"}}", cors_origin);
-                    ::close(cfd);
+                    fpx::socket_close(cfd);
                     return;
                 }
                 total_prompt_toks += (int) pi.tokens.size();
@@ -3151,7 +3151,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                     if (!gok) {
                         send_json_response(cfd, 500, "Internal Server Error",
                                            "{\"error\":{\"message\":\"Completion generation failed\"}}", cors_origin);
-                        ::close(cfd);
+                        fpx::socket_close(cfd);
                         return;
                     }
                     total_comp_toks += m.generated_tokens;
@@ -3169,7 +3169,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                     if (!engine.eval_token_logprobs(all_toks, ef, lpr)) {
                         send_json_response(cfd, 500, "Internal Server Error",
                                            "{\"error\":{\"message\":\"Logprob evaluation failed\"}}", cors_origin);
-                        ::close(cfd);
+                        fpx::socket_close(cfd);
                         return;
                     }
                     const size_t start_i = echo ? 0 : pi.tokens.size();
@@ -3222,7 +3222,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             resp.set("choices", std::move(choices));
             resp.set("usage", std::move(usage));
             send_json_response(cfd, 200, "OK", json_dump(resp), cors_origin);
-            ::close(cfd);
+            fpx::socket_close(cfd);
             return;
         }
 
