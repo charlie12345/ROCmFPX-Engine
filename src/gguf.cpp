@@ -398,10 +398,18 @@ static bool read_text_file(const std::string & path, std::string & out) {
     return true;
 }
 
-std::string map_hf_tensor_name(const std::string & hf) {
+std::string map_hf_tensor_name(const std::string & hf_in) {
+    // Strip optional VLM wrapper prefix ("language_model.") used by Gemma3-VL / HY4-VL / Qwen-VL checkpoints.
+    std::string hf = hf_in;
+    if (hf.rfind("language_model.", 0) == 0) hf = hf.substr(15);
+
     if (hf == "model.embed_tokens.weight" || hf == "tok_embeddings.weight") return "token_embd.weight";
     if (hf == "model.norm.weight" || hf == "norm.weight")                   return "output_norm.weight";
     if (hf == "lm_head.weight" || hf == "output.weight")                    return "output.weight";
+    // Tencent HY4 global iHC output collapse head
+    if (hf == "model.hc_head.hc_head_fn")                                   return "ihc_head_fn.weight";
+    if (hf == "model.hc_head.hc_head_scale")                                return "ihc_head_scale.weight";
+    if (hf == "model.hc_head.hc_head_base")                                 return "ihc_head_base.weight";
 
     const std::string pfx = "model.layers.";
     if (hf.rfind(pfx, 0) != 0) return "";
@@ -413,19 +421,52 @@ std::string map_hf_tensor_name(const std::string & hf) {
 
     if (rest == "input_layernorm.weight")              return bp + "attn_norm.weight";
     if (rest == "post_attention_layernorm.weight")     return bp + "post_attention_norm.weight";
+    if (rest == "pre_feedforward_layernorm.weight")    return bp + "ffn_norm.weight";
+    if (rest == "post_feedforward_layernorm.weight")   return bp + "post_ffn_norm.weight";
     if (rest == "self_attn.q_proj.weight")             return bp + "attn_q.weight";
     if (rest == "self_attn.k_proj.weight")             return bp + "attn_k.weight";
     if (rest == "self_attn.v_proj.weight")             return bp + "attn_v.weight";
     if (rest == "self_attn.o_proj.weight")             return bp + "attn_output.weight";
+    if (rest == "self_attn.q_proj.bias")               return bp + "attn_q.bias";
+    if (rest == "self_attn.k_proj.bias")               return bp + "attn_k.bias";
+    if (rest == "self_attn.v_proj.bias")               return bp + "attn_v.bias";
+    if (rest == "self_attn.o_proj.bias")               return bp + "attn_output.bias";
     if (rest == "self_attn.q_norm.weight")             return bp + "attn_q_norm.weight";
     if (rest == "self_attn.k_norm.weight")             return bp + "attn_k_norm.weight";
     if (rest == "self_attn.g_proj.weight" ||
         rest == "self_attn.gate_proj.weight")          return bp + "attn_gate.weight";
+    // DeepSeek-V2/V3/R1 & Tencent HY4 Multi-Head Latent Attention (MLA) + Gated MLA + Learnable Sink
+    if (rest == "self_attn.q_a_proj.weight")           return bp + "attn_q_a.weight";
+    if (rest == "self_attn.q_a_layernorm.weight")      return bp + "attn_q_a_norm.weight";
+    if (rest == "self_attn.q_b_proj.weight")           return bp + "attn_q_b.weight";
+    if (rest == "self_attn.kv_a_proj_with_mqa.weight") return bp + "attn_kv_a_mqa.weight";
+    if (rest == "self_attn.kv_a_layernorm.weight")     return bp + "attn_kv_a_norm.weight";
+    if (rest == "self_attn.kv_b_proj.weight")          return bp + "attn_kv_b.weight";
+    if (rest == "self_attn.linear_gate.weight")        return bp + "attn_mla_gate.weight";
+    if (rest == "self_attn.learnable_sink_param" ||
+        rest == "self_attn.sinks")                     return bp + "attn_sink.weight";
+    if (rest == "self_attn.post_proj_norm.weight")     return bp + "attn_post_proj_norm.weight";
+    // Tencent HY4 per-layer Independent Hyper-Connections (iHC)
+    if (rest == "hc_attn_layer.hc_pre.hc_fn")          return bp + "ihc_attn_fn.weight";
+    if (rest == "hc_attn_layer.hc_pre.hc_scale")       return bp + "ihc_attn_scale.weight";
+    if (rest == "hc_attn_layer.hc_pre.hc_base")        return bp + "ihc_attn_base.weight";
+    if (rest == "hc_mlp_layer.hc_pre.hc_fn")           return bp + "ihc_mlp_fn.weight";
+    if (rest == "hc_mlp_layer.hc_pre.hc_scale")        return bp + "ihc_mlp_scale.weight";
+    if (rest == "hc_mlp_layer.hc_pre.hc_base")         return bp + "ihc_mlp_base.weight";
+    // Dense & MoE FFN weights (standard, DeepSeek, Tencent HY4 / HY4-flash)
     if (rest == "mlp.gate_proj.weight")                return bp + "ffn_gate.weight";
     if (rest == "mlp.up_proj.weight")                  return bp + "ffn_up.weight";
     if (rest == "mlp.down_proj.weight")                return bp + "ffn_down.weight";
+    if (rest == "mlp.post_fc2_norm.weight" ||
+        rest == "mlp.combine_output_norm.weight")      return bp + "post_ffn_norm.weight";
     if (rest == "mlp.gate.weight")                     return bp + "ffn_gate_inp.weight";
     if (rest == "mlp.gate.e_score_correction_bias")    return bp + "exp_probs_b.bias";
+    if (rest == "mlp.experts.gate_up_proj" ||
+        rest == "mlp.experts.gate_up_proj.weight")     return bp + "ffn_gate_up_exps.weight";
+    if (rest == "mlp.experts.down_proj" ||
+        rest == "mlp.experts.down_proj.weight")        return bp + "ffn_down_exps.weight";
+    if (rest == "mlp.routed_expert_down_proj.weight")  return bp + "ffn_moe_in_proj.weight";
+    if (rest == "mlp.routed_expert_up_proj.weight")    return bp + "ffn_moe_out_proj.weight";
     if (rest == "mlp.shared_expert.gate_proj.weight" ||
         rest == "mlp.shared_experts.gate_proj.weight") return bp + "ffn_gate_shexp.weight";
     if (rest == "mlp.shared_expert.up_proj.weight" ||
@@ -486,12 +527,48 @@ std::string serialize_model_config_json(const ModelConfig & c, bool tok_byte_lev
     j.set("head_dim_v", Json::make_int(c.head_dim_v));
     j.set("rope_dim", Json::make_int(c.rope_dim));
     j.set("rope_freq_base", Json::make_num((double) c.rope_freq_base));
+    j.set("rope_local_freq_base", Json::make_num((double) c.rope_local_freq_base));
+    j.set("rope_scaling_type", Json::make_int((int64_t) c.rope_scaling_type));
+    j.set("rope_factor", Json::make_num((double) c.rope_factor));
+    j.set("rope_orig_ctx", Json::make_int(c.rope_orig_ctx));
+    j.set("rope_low_freq_factor", Json::make_num((double) c.rope_low_freq_factor));
+    j.set("rope_high_freq_factor", Json::make_num((double) c.rope_high_freq_factor));
+    j.set("rope_beta_fast", Json::make_num((double) c.rope_beta_fast));
+    j.set("rope_beta_slow", Json::make_num((double) c.rope_beta_slow));
+    j.set("rope_mscale", Json::make_num((double) c.rope_mscale));
+    j.set("rope_mscale_all_dim", Json::make_num((double) c.rope_mscale_all_dim));
+    j.set("rope_interleaved", Json::make_bool(c.rope_interleaved));
     j.set("rms_eps", Json::make_num((double) c.rms_eps));
     j.set("rms_weight_plus1", Json::make_bool(c.rms_weight_plus1));
+    j.set("embed_scale", Json::make_num((double) c.embed_scale));
+    j.set("use_geglu", Json::make_bool(c.use_geglu));
+    j.set("swiglu_limit", Json::make_num((double) c.swiglu_limit));
+    j.set("query_pre_attn_scalar", Json::make_num((double) c.query_pre_attn_scalar));
+    j.set("attn_logit_softcap", Json::make_num((double) c.attn_logit_softcap));
+    j.set("final_logit_softcap", Json::make_num((double) c.final_logit_softcap));
+    j.set("sliding_window", Json::make_int(c.sliding_window));
+    j.set("sliding_window_pattern", Json::make_int(c.sliding_window_pattern));
+    {
+        Json a = Json::make_arr();
+        for (uint8_t v : c.is_sliding_window) a.arr.push_back(Json::make_int(v ? 1 : 0));
+        j.set("is_sliding_window", std::move(a));
+    }
+    j.set("use_mla", Json::make_bool(c.use_mla));
+    j.set("gated_mla", Json::make_bool(c.gated_mla));
+    j.set("learnable_sink", Json::make_bool(c.learnable_sink));
+    j.set("q_lora_rank", Json::make_int(c.q_lora_rank));
+    j.set("kv_lora_rank", Json::make_int(c.kv_lora_rank));
+    j.set("qk_nope_head_dim", Json::make_int(c.qk_nope_head_dim));
+    j.set("qk_rope_head_dim", Json::make_int(c.qk_rope_head_dim));
+    j.set("v_head_dim", Json::make_int(c.v_head_dim));
     j.set("n_expert", Json::make_int(c.n_expert));
     j.set("n_expert_used", Json::make_int(c.n_expert_used));
     j.set("n_ff_exp", Json::make_int(c.n_ff_exp));
     j.set("n_ff_shexp", Json::make_int(c.n_ff_shexp));
+    j.set("moe_n_group", Json::make_int(c.moe_n_group));
+    j.set("moe_topk_group", Json::make_int(c.moe_topk_group));
+    j.set("first_k_dense_replace", Json::make_int(c.first_k_dense_replace));
+    j.set("routed_expert_hidden_size", Json::make_int(c.routed_expert_hidden_size));
     j.set("moe_use_sigmoid", Json::make_bool(c.moe_use_sigmoid));
     j.set("moe_norm_topk_prob", Json::make_bool(c.moe_norm_topk_prob));
     j.set("moe_routed_scale", Json::make_num((double) c.moe_routed_scale));
@@ -508,6 +585,9 @@ std::string serialize_model_config_json(const ModelConfig & c, bool tok_byte_lev
     }
     j.set("hc_count", Json::make_int(c.hc_count));
     j.set("hc_low_rank", Json::make_int(c.hc_low_rank));
+    j.set("enable_ihc", Json::make_bool(c.enable_ihc));
+    j.set("hc_magnitude", Json::make_num((double) c.hc_magnitude));
+    j.set("hc_eps", Json::make_num((double) c.hc_eps));
     j.set("ple_layer", Json::make_int(c.ple_layer));
     j.set("ple_ngram_size", Json::make_int(c.ple_ngram_size));
     j.set("ple_heads_per_ngram", Json::make_int(c.ple_heads_per_ngram));
@@ -565,12 +645,48 @@ bool deserialize_model_config_json(const std::string & json_str, ModelConfig & c
     c.head_dim_v          = (uint32_t) j.int_or("head_dim_v", c.head_dim_k);
     c.rope_dim            = (uint32_t) j.int_or("rope_dim", c.head_dim_k);
     c.rope_freq_base      = (float) j.num_or("rope_freq_base", 10000.0);
+    c.rope_local_freq_base = (float) j.num_or("rope_local_freq_base", 0.0);
+    c.rope_scaling_type   = (RopeScalingType) (uint32_t) j.int_or("rope_scaling_type", 0);
+    c.rope_factor         = (float) j.num_or("rope_factor", 1.0);
+    c.rope_orig_ctx       = (uint32_t) j.int_or("rope_orig_ctx", 0);
+    c.rope_low_freq_factor = (float) j.num_or("rope_low_freq_factor", 1.0);
+    c.rope_high_freq_factor = (float) j.num_or("rope_high_freq_factor", 4.0);
+    c.rope_beta_fast      = (float) j.num_or("rope_beta_fast", 32.0);
+    c.rope_beta_slow      = (float) j.num_or("rope_beta_slow", 1.0);
+    c.rope_mscale         = (float) j.num_or("rope_mscale", 1.0);
+    c.rope_mscale_all_dim = (float) j.num_or("rope_mscale_all_dim", 0.0);
+    c.rope_interleaved    = j.bool_or("rope_interleaved", false);
     c.rms_eps             = (float) j.num_or("rms_eps", 1e-6);
     c.rms_weight_plus1    = j.bool_or("rms_weight_plus1", false);
+    c.embed_scale         = (float) j.num_or("embed_scale", 1.0);
+    c.use_geglu           = j.bool_or("use_geglu", false);
+    c.swiglu_limit        = (float) j.num_or("swiglu_limit", 0.0);
+    c.query_pre_attn_scalar = (float) j.num_or("query_pre_attn_scalar", 0.0);
+    c.attn_logit_softcap  = (float) j.num_or("attn_logit_softcap", 0.0);
+    c.final_logit_softcap = (float) j.num_or("final_logit_softcap", 0.0);
+    c.sliding_window      = (uint32_t) j.int_or("sliding_window", 0);
+    c.sliding_window_pattern = (uint32_t) j.int_or("sliding_window_pattern", 0);
+    if (const Json * a = j.get("is_sliding_window"); a && a->is_arr()) {
+        c.is_sliding_window.reserve(a->arr.size());
+        for (const auto & el : a->arr) c.is_sliding_window.push_back((el.is_num() && el.ival != 0) ? 1 : 0);
+    }
+    if (c.is_sliding_window.size() < c.n_layer_all) c.is_sliding_window.resize(c.n_layer_all, 0);
+    c.use_mla             = j.bool_or("use_mla", false);
+    c.gated_mla           = j.bool_or("gated_mla", false);
+    c.learnable_sink      = j.bool_or("learnable_sink", false);
+    c.q_lora_rank         = (uint32_t) j.int_or("q_lora_rank", 0);
+    c.kv_lora_rank        = (uint32_t) j.int_or("kv_lora_rank", 0);
+    c.qk_nope_head_dim    = (uint32_t) j.int_or("qk_nope_head_dim", 0);
+    c.qk_rope_head_dim    = (uint32_t) j.int_or("qk_rope_head_dim", 0);
+    c.v_head_dim          = (uint32_t) j.int_or("v_head_dim", 0);
     c.n_expert            = (uint32_t) j.int_or("n_expert", 0);
     c.n_expert_used       = (uint32_t) j.int_or("n_expert_used", 0);
     c.n_ff_exp            = (uint32_t) j.int_or("n_ff_exp", 0);
     c.n_ff_shexp          = (uint32_t) j.int_or("n_ff_shexp", 0);
+    c.moe_n_group         = (uint32_t) j.int_or("moe_n_group", 1);
+    c.moe_topk_group      = (uint32_t) j.int_or("moe_topk_group", 1);
+    c.first_k_dense_replace = (uint32_t) j.int_or("first_k_dense_replace", 0);
+    c.routed_expert_hidden_size = (uint32_t) j.int_or("routed_expert_hidden_size", 0);
     c.moe_use_sigmoid     = j.bool_or("moe_use_sigmoid", false);
     c.moe_norm_topk_prob  = j.bool_or("moe_norm_topk_prob", true);
     c.moe_routed_scale    = (float) j.num_or("moe_routed_scale", 1.0);
@@ -587,6 +703,9 @@ bool deserialize_model_config_json(const std::string & json_str, ModelConfig & c
     if (c.is_recurrent.size() < c.n_layer_all) c.is_recurrent.resize(c.n_layer_all, 0);
     c.hc_count            = (uint32_t) j.int_or("hc_count", 1);
     c.hc_low_rank         = (uint32_t) j.int_or("hc_low_rank", 0);
+    c.enable_ihc          = j.bool_or("enable_ihc", false);
+    c.hc_magnitude        = (float) j.num_or("hc_magnitude", 2.0);
+    c.hc_eps              = (float) j.num_or("hc_eps", 1e-6);
     c.ple_layer           = (int32_t) j.int_or("ple_layer", -1);
     c.ple_ngram_size      = (uint32_t) j.int_or("ple_ngram_size", 0);
     c.ple_heads_per_ngram = (uint32_t) j.int_or("ple_heads_per_ngram", 0);
@@ -713,18 +832,21 @@ static bool load_hf_tokenizer_json(const std::string & dir, ModelConfig & cfg, S
     return true;
 }
 
-static bool load_hf_config_json(const std::string & dir, ModelConfig & cfg) {
-    std::string raw;
-    if (!read_text_file(dir + "/config.json", raw)) return false;
-    Json j;
+bool parse_hf_config_json_str(const std::string & raw, ModelConfig & cfg) {
+    Json root;
     JsonParser jp(raw);
-    if (!jp.parse(j) || !j.is_obj()) return false;
+    if (!jp.parse(root) || !root.is_obj()) return false;
 
-    cfg.architecture   = j.str_or("model_type", "llama");
-    cfg.name           = j.str_or("_name_or_path", cfg.architecture);
+    // Unwrap nested text_config for multimodal checkpoints (Gemma3-VL, HY4-VL, HY4-flash).
+    const Json & j = (root.get("text_config") && root.get("text_config")->is_obj())
+                         ? *root.get("text_config")
+                         : root;
+
+    cfg.architecture   = j.str_or("model_type", root.str_or("model_type", "llama"));
+    cfg.name           = root.str_or("_name_or_path", j.str_or("_name_or_path", cfg.architecture));
     cfg.n_layer        = (uint32_t) j.int_or("num_hidden_layers", 0);
     cfg.n_layer_all    = cfg.n_layer;
-    cfg.n_vocab        = (uint32_t) j.int_or("vocab_size", 0);
+    cfg.n_vocab        = (uint32_t) j.int_or("vocab_size", root.int_or("vocab_size", 0));
     cfg.n_embd         = (uint32_t) j.int_or("hidden_size", 0);
     cfg.n_ff           = (uint32_t) j.int_or("intermediate_size", 0);
     cfg.n_ctx_train    = (uint32_t) j.int_or("max_position_embeddings", 4096);
@@ -734,24 +856,139 @@ static bool load_hf_config_json(const std::string & dir, ModelConfig & cfg) {
     cfg.head_dim_v     = cfg.head_dim_k;
     cfg.rope_dim       = cfg.head_dim_k;
     cfg.rope_freq_base = (float) j.num_or("rope_theta", 10000.0);
+    cfg.rope_local_freq_base = (float) j.num_or("rope_local_base_freq", 0.0);
+
+    // Parse rope_scaling or transformers v5 rope_parameters (including dual sliding/full maps on HY4-flash!)
+    auto parse_rope_obj = [&](const Json & r) {
+        if (r.get("rope_theta") && r.get("rope_theta")->is_num()) {
+            cfg.rope_freq_base = (float) r.num_or("rope_theta", cfg.rope_freq_base);
+        }
+        const std::string rt = r.str_or("rope_type", r.str_or("type", ""));
+        if (rt == "linear")       cfg.rope_scaling_type = RopeScalingType::LINEAR;
+        else if (rt == "llama3")  cfg.rope_scaling_type = RopeScalingType::LLAMA3;
+        else if (rt == "yarn")    cfg.rope_scaling_type = RopeScalingType::YARN;
+        cfg.rope_factor           = (float) r.num_or("factor", cfg.rope_factor);
+        cfg.rope_orig_ctx         = (uint32_t) r.int_or("original_max_position_embeddings", cfg.rope_orig_ctx);
+        cfg.rope_low_freq_factor  = (float) r.num_or("low_freq_factor", cfg.rope_low_freq_factor);
+        cfg.rope_high_freq_factor = (float) r.num_or("high_freq_factor", cfg.rope_high_freq_factor);
+        cfg.rope_beta_fast        = (float) r.num_or("beta_fast", cfg.rope_beta_fast);
+        cfg.rope_beta_slow        = (float) r.num_or("beta_slow", cfg.rope_beta_slow);
+        cfg.rope_mscale           = (float) r.num_or("mscale", cfg.rope_mscale);
+        cfg.rope_mscale_all_dim   = (float) r.num_or("mscale_all_dim", cfg.rope_mscale_all_dim);
+        if (r.get("mrope_interleaved") && r.get("mrope_interleaved")->is_bool()) {
+            cfg.rope_interleaved = r.get("mrope_interleaved")->bval;
+        }
+    };
+    if (const Json * rs = j.get("rope_scaling"); rs && rs->is_obj()) parse_rope_obj(*rs);
     if (const Json * rp = j.get("rope_parameters"); rp && rp->is_obj()) {
-        if (rp->get("rope_theta")) cfg.rope_freq_base = (float) rp->num_or("rope_theta", cfg.rope_freq_base);
+        if (const Json * full_rp = rp->get("deepseek_sparse_attention"); full_rp && full_rp->is_obj()) {
+            parse_rope_obj(*full_rp);
+        } else if (const Json * full_rp2 = rp->get("full_attention"); full_rp2 && full_rp2->is_obj()) {
+            parse_rope_obj(*full_rp2);
+        } else {
+            parse_rope_obj(*rp);
+        }
+        if (const Json * swa_rp = rp->get("sliding_attention"); swa_rp && swa_rp->is_obj()) {
+            cfg.rope_local_freq_base = (float) swa_rp->num_or("rope_theta", cfg.rope_local_freq_base);
+        }
     }
-    cfg.rms_eps        = (float) j.num_or("rms_norm_eps", 1e-6);
-    cfg.n_expert       = (uint32_t) j.int_or("num_experts", j.int_or("num_local_experts", j.int_or("n_routed_experts", 0)));
-    cfg.n_expert_used  = (uint32_t) j.int_or("num_experts_per_tok", 0);
-    cfg.n_ff_exp       = (uint32_t) j.int_or("moe_intermediate_size", 0);
-    cfg.n_ff_shexp     = (uint32_t) j.int_or("shared_expert_intermediate_size", 0);
-    cfg.moe_routed_scale = (float) j.num_or("routed_scaling_factor", 1.0);
-    cfg.moe_norm_topk_prob = j.bool_or("norm_topk_prob", true);
-    cfg.moe_use_sigmoid = (j.str_or("scoring_func", "") == "sigmoid");
-    cfg.tied_embeddings = j.bool_or("tie_word_embeddings", false);
-    cfg.bos_token_id   = (int32_t) j.int_or("bos_token_id", -1);
-    if (const Json * eos = j.get("eos_token_id")) {
+    if (const Json * prf = j.get("partial_rotary_factor"); prf && prf->is_num() && prf->nval > 0.0 && prf->nval < 1.0) {
+        cfg.rope_dim = (uint32_t) std::round((double) cfg.head_dim_k * prf->nval);
+    }
+
+    cfg.rms_eps = (float) j.num_or("rms_norm_eps", 1e-6);
+
+    // Gemma 2 / Gemma 3 specifics
+    const bool is_gemma = (cfg.architecture == "gemma" || cfg.architecture == "gemma2" ||
+                           cfg.architecture == "gemma3" || cfg.architecture == "gemma3_text");
+    const std::string hact = j.str_or("hidden_activation", j.str_or("hidden_act", "silu"));
+    cfg.use_geglu             = (hact == "gelu_pytorch_tanh" || hact == "gelu" || hact == "gelu_new" || is_gemma);
+    cfg.rms_weight_plus1      = is_gemma;
+    cfg.embed_scale           = is_gemma ? std::sqrt((float) std::max<uint32_t>(1, cfg.n_embd)) : 1.0f;
+    cfg.query_pre_attn_scalar = (float) j.num_or("query_pre_attn_scalar", 0.0);
+    cfg.attn_logit_softcap    = (float) j.num_or("attn_logit_softcapping", 0.0);
+    cfg.final_logit_softcap   = (float) j.num_or("final_logit_softcapping", 0.0);
+    cfg.swiglu_limit          = (float) j.num_or("swiglu_limit", 0.0);
+    cfg.sliding_window        = (uint32_t) j.int_or("sliding_window", 0);
+    cfg.sliding_window_pattern = (uint32_t) j.int_or("sliding_window_pattern", 0);
+
+    // DeepSeek-V2/V3/R1 & Tencent HY4 MLA + Gated MLA + iHC
+    cfg.kv_lora_rank     = (uint32_t) j.int_or("kv_lora_rank", 0);
+    cfg.q_lora_rank      = (uint32_t) j.int_or("q_lora_rank", 0);
+    cfg.qk_nope_head_dim = (uint32_t) j.int_or("qk_nope_head_dim", 0);
+    cfg.qk_rope_head_dim = (uint32_t) j.int_or("qk_rope_head_dim", 0);
+    cfg.v_head_dim       = (uint32_t) j.int_or("v_head_dim", 0);
+    cfg.use_mla          = j.bool_or("use_mla", cfg.kv_lora_rank > 0);
+    cfg.gated_mla        = j.bool_or("gated_mla", false);
+    cfg.learnable_sink   = j.bool_or("learnable_sink", false);
+    if (cfg.use_mla && cfg.qk_nope_head_dim > 0 && cfg.qk_rope_head_dim > 0) {
+        cfg.head_dim_k = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim;
+        cfg.head_dim_v = (cfg.v_head_dim > 0) ? cfg.v_head_dim : cfg.qk_nope_head_dim;
+        cfg.rope_dim   = cfg.qk_rope_head_dim;
+        // DeepSeek-V2/V3/R1 & HY4 MLA rotate q_pe/k_pe with interleaved pairs unless disabled
+        if (cfg.architecture == "deepseek_v2" || cfg.architecture == "deepseek_v3" ||
+            cfg.architecture == "deepseek2" || cfg.architecture == "kimi_k2") {
+            cfg.rope_interleaved = true;
+        }
+    }
+
+    // Tencent HY4 Independent Hyper-Connections (iHC)
+    cfg.enable_ihc   = j.bool_or("enable_ihc", false);
+    if (cfg.enable_ihc) {
+        cfg.hc_count     = (uint32_t) j.int_or("hc_mult", 4);
+        cfg.hc_magnitude = (float) j.num_or("hc_magnitude", 2.0);
+        cfg.hc_eps       = (float) j.num_or("hc_eps", 1e-6);
+    }
+
+    // MoE parameters (standard, DeepSeek-V3, MiniCPM5, Tencent HY4 / HY4-flash)
+    cfg.n_expert        = (uint32_t) j.int_or("num_experts", j.int_or("num_local_experts", j.int_or("n_routed_experts", 0)));
+    cfg.n_expert_used   = (uint32_t) j.int_or("num_experts_per_tok", 0);
+    cfg.n_ff_exp        = (uint32_t) j.int_or("moe_intermediate_size", 0);
+    const uint32_t n_sh = (uint32_t) j.int_or("n_shared_experts", 0);
+    cfg.n_ff_shexp      = (uint32_t) j.int_or("shared_expert_intermediate_size", n_sh > 0 ? n_sh * cfg.n_ff_exp : 0);
+    cfg.moe_n_group     = (uint32_t) j.int_or("n_group", 1);
+    cfg.moe_topk_group  = (uint32_t) j.int_or("topk_group", 1);
+    cfg.first_k_dense_replace     = (uint32_t) j.int_or("first_k_dense_replace", 0);
+    cfg.routed_expert_hidden_size = (uint32_t) j.int_or("routed_expert_hidden_size", 0);
+    cfg.moe_routed_scale          = (float) j.num_or("routed_scaling_factor", 1.0);
+    cfg.moe_norm_topk_prob        = j.bool_or("norm_topk_prob", true);
+    const bool is_hy4 = (cfg.architecture == "hy_v4" || cfg.architecture == "hy_v4_vl" ||
+                         cfg.architecture == "hy_v4_flash" || cfg.architecture == "hy_v3");
+    cfg.moe_use_sigmoid = (j.str_or("scoring_func", "") == "sigmoid") ||
+                          j.bool_or("moe_router_use_sigmoid", false) || is_hy4;
+
+    cfg.tied_embeddings = j.bool_or("tie_word_embeddings", root.bool_or("tie_word_embeddings", false));
+    cfg.bos_token_id    = (int32_t) j.int_or("bos_token_id", root.int_or("bos_token_id", -1));
+    if (const Json * eos = j.get("eos_token_id") ? j.get("eos_token_id") : root.get("eos_token_id")) {
         if (eos->is_num()) cfg.eos_token_id = (int32_t) eos->ival;
         else if (eos->is_arr() && !eos->arr.empty() && eos->arr[0].is_num()) cfg.eos_token_id = (int32_t) eos->arr[0].ival;
     }
-    if (const Json * archs = j.get("architectures"); archs && archs->is_arr()) {
+
+    // Per-layer sliding window flags (swa_pattern on HY4-flash, layer_types on Gemma3/Mistral, or sliding_window_pattern)
+    cfg.is_sliding_window.assign(cfg.n_layer_all, 0);
+    if (const Json * sp = j.get("swa_pattern"); sp && sp->is_arr()) {
+        for (size_t i = 0; i < std::min(sp->arr.size(), cfg.is_sliding_window.size()); ++i) {
+            cfg.is_sliding_window[i] = (sp->arr[i].is_num() && sp->arr[i].ival != 0) ? 1 : 0;
+        }
+    } else if (const Json * lt = j.get("layer_types"); lt && lt->is_arr()) {
+        for (size_t i = 0; i < std::min(lt->arr.size(), cfg.is_sliding_window.size()); ++i) {
+            cfg.is_sliding_window[i] = (lt->arr[i].is_str() && lt->arr[i].sval == "sliding_attention") ? 1 : 0;
+        }
+    } else if (cfg.sliding_window > 0) {
+        if (cfg.sliding_window_pattern > 0) {
+            for (uint32_t i = 0; i < cfg.n_layer_all; ++i) {
+                cfg.is_sliding_window[i] = (((i + 1) % cfg.sliding_window_pattern) != 0) ? 1 : 0;
+            }
+        } else if (cfg.architecture == "gemma2") {
+            for (uint32_t i = 0; i < cfg.n_layer_all; ++i) {
+                cfg.is_sliding_window[i] = ((i % 2) == 0) ? 1 : 0;
+            }
+        } else {
+            cfg.is_sliding_window.assign(cfg.n_layer_all, 1);
+        }
+    }
+
+    if (const Json * archs = root.get("architectures"); archs && archs->is_arr()) {
         for (const auto & a : archs->arr) {
             if (a.is_str() && (a.sval == "DFlash2DraftModel" || a.sval == "DFlashDraftModel")) {
                 cfg.dflash2.enabled = true;
@@ -776,6 +1013,12 @@ static bool load_hf_config_json(const std::string & dir, ModelConfig & cfg) {
     }
     cfg.is_recurrent.assign(cfg.n_layer_all, 0);
     return true;
+}
+
+static bool load_hf_config_json(const std::string & dir, ModelConfig & cfg) {
+    std::string raw;
+    if (!read_text_file(dir + "/config.json", raw)) return false;
+    return parse_hf_config_json_str(raw, cfg);
 }
 
 static TensorType safetensors_dtype_to_type(const std::string & dt) {
@@ -1258,7 +1501,44 @@ bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
     cfg_.head_dim_v    = get_u(p + "attention.value_length", cfg_.head_dim_k);
     cfg_.rope_dim      = get_u(p + "rope.dimension_count", cfg_.head_dim_k);
     cfg_.rope_freq_base = get_f(p + "rope.freq_base", 10000.0f);
+    cfg_.rope_local_freq_base = get_f(p + "rope.freq_base_swa", 0.0f);
+    cfg_.rope_factor   = get_f(p + "rope.scaling.factor", 1.0f);
+    cfg_.rope_orig_ctx = get_u(p + "rope.scaling.original_context_length", 0);
+    if (kv_str.count(p + "rope.scaling.type")) {
+        const std::string & rst = kv_str[p + "rope.scaling.type"];
+        if (rst == "linear")      cfg_.rope_scaling_type = RopeScalingType::LINEAR;
+        else if (rst == "llama3") cfg_.rope_scaling_type = RopeScalingType::LLAMA3;
+        else if (rst == "yarn")   cfg_.rope_scaling_type = RopeScalingType::YARN;
+    }
     cfg_.rms_eps       = get_f(p + "attention.layer_norm_rms_epsilon", 1e-6f);
+    cfg_.attn_logit_softcap  = get_f(p + "attn_logit_softcapping", 0.0f);
+    cfg_.final_logit_softcap = get_f(p + "final_logit_softcapping", 0.0f);
+    cfg_.sliding_window      = get_u(p + "attention.sliding_window", 0);
+    cfg_.kv_lora_rank        = get_u(p + "attention.kv_lora_rank", 0);
+    cfg_.q_lora_rank         = get_u(p + "attention.q_lora_rank", 0);
+    cfg_.use_mla             = (cfg_.kv_lora_rank > 0);
+    if (cfg_.use_mla && cfg_.head_dim_k > cfg_.rope_dim && cfg_.rope_dim > 0) {
+        cfg_.qk_rope_head_dim = cfg_.rope_dim;
+        cfg_.qk_nope_head_dim = cfg_.head_dim_k - cfg_.rope_dim;
+        cfg_.v_head_dim       = cfg_.head_dim_v;
+        cfg_.rope_interleaved = true;
+    }
+    cfg_.moe_n_group         = get_u(p + "expert_group_count", 1);
+    cfg_.moe_topk_group      = get_u(p + "expert_group_used_count", 1);
+    cfg_.first_k_dense_replace = get_u(p + "leading_dense_block_count", 0);
+    const bool is_gemma_gguf = (cfg_.architecture == "gemma" || cfg_.architecture == "gemma2" || cfg_.architecture == "gemma3");
+    cfg_.use_geglu           = is_gemma_gguf;
+    cfg_.embed_scale         = is_gemma_gguf ? std::sqrt((float) std::max<uint32_t>(1, cfg_.n_embd)) : 1.0f;
+    cfg_.is_sliding_window.assign(cfg_.n_layer_all, 0);
+    if (cfg_.sliding_window > 0) {
+        if (cfg_.architecture == "gemma3") {
+            for (uint32_t i = 0; i < cfg_.n_layer_all; ++i) cfg_.is_sliding_window[i] = (((i + 1) % 6) != 0) ? 1 : 0;
+        } else if (cfg_.architecture == "gemma2") {
+            for (uint32_t i = 0; i < cfg_.n_layer_all; ++i) cfg_.is_sliding_window[i] = ((i % 2) == 0) ? 1 : 0;
+        } else {
+            cfg_.is_sliding_window.assign(cfg_.n_layer_all, 1);
+        }
+    }
 
     cfg_.n_expert          = get_u(p + "expert_count", 0);
     cfg_.n_expert_used     = get_u(p + "expert_used_count", 0);

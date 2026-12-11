@@ -157,7 +157,11 @@ bool launch_moe_ffn(KernelContext & kctx,
                     const float * w_router_shexp = nullptr,
                     const float * exp_probs_b = nullptr,
                     bool use_sigmoid = false,
-                    float routed_scaling_factor = 1.0f);
+                    float routed_scaling_factor = 1.0f,
+                    float swiglu_limit = 0.0f,
+                    int moe_n_group = 1,
+                    int moe_topk_group = 1,
+                    const float * X_router = nullptr);
 
 // 7. Embedding lookup (supports Q6_K, Q8_0, Q8_0_ROCMFPX, Q4_0_ROCMI4, Q4_T/Q3_T/Q2_T, F16, BF16, F32).
 void launch_embed_lookup(const DeviceTensor & embd, const int32_t * token_ids_dev,
@@ -178,7 +182,8 @@ void launch_split_qg(const float * qg, float * q, float * g,
 
 // 11. Per-head RMSNorm + Partial/Full NeoX RoPE + KV Cache write (FP16 KV & Q8_0 per-32 KV).
 void launch_head_rmsnorm(float * x, const float * w,
-                         int64_t n_tokens, int64_t n_heads, int64_t head_dim, float eps, hipStream_t stream);
+                         int64_t n_tokens, int64_t n_heads, int64_t head_dim, float eps, hipStream_t stream,
+                         bool add_one = false);
 void launch_rope_and_kv_store(float * q, float * k, const float * v,
                               uint16_t * k_cache, uint16_t * v_cache,
                               int64_t n_tokens, int64_t pos_start,
@@ -301,7 +306,8 @@ void launch_shexp_fast(KernelContext & kctx,
                        float * scratch_a, float * scratch_b, float * scratch_out,
                        float * dst_proj_out, int64_t n_tokens,
                        const int8_t * signs_in, const int8_t * signs_down,
-                       bool add_to_dst, bool reuse_q8, hipStream_t stream);
+                       bool add_to_dst, bool reuse_q8, hipStream_t stream,
+                       float swiglu_limit = 0.0f);
 void launch_split_qkv_gate(const float * qkvz, float * qkv, float * z,
                            int64_t n_tokens, int64_t qkv_dim, int64_t z_dim, hipStream_t stream);
 void launch_split_ba(const float * ba, float * beta, float * alpha,
@@ -369,5 +375,98 @@ void launch_nll_from_logits_f32(const float * logits, const int32_t * targets, f
 void launch_logprobs_shard_f32(const float * logits, const int32_t * targets, float * out_stats4,
                                int64_t n_tokens, int64_t vocab_local, int64_t vocab_offset,
                                hipStream_t stream);
+
+// 16. Universal Architecture Kernels: QKV Bias, Gemma2/3 (GeGLU, Softcap, Scale, SWA),
+//     Scaled RoPE (Linear / Llama-3 / YaRN / Interleaved), DeepSeek MLA (Compressed KV + Matrix Absorption),
+//     and Tencent HY4 (iHC Independent Hyper-Connections, Gated MLA, Learnable Sink, Clamped SwiGLU).
+struct RopeScalingParams {
+    uint32_t scaling_type     = 0;        // 0=NONE, 1=LINEAR, 2=LLAMA3, 3=YARN
+    float    freq_base        = 10000.0f;
+    float    factor           = 1.0f;
+    uint32_t orig_ctx         = 0;
+    float    low_freq_factor  = 1.0f;
+    float    high_freq_factor = 4.0f;
+    float    beta_fast        = 32.0f;
+    float    beta_slow        = 1.0f;
+    bool     interleaved      = false;    // false=Neox (d, d+half), true=Interleaved (2d, 2d+1)
+};
+
+void launch_add_bias_f32(float * x, const void * bias, TensorType bias_type,
+                         int64_t n_tokens, int64_t dim, hipStream_t stream);
+void launch_scale_f32(float * x, float scale, int64_t n, hipStream_t stream);
+void launch_geglu_f32(const float * gate, const float * up, float * out, int64_t n, hipStream_t stream);
+void launch_swiglu_clamped_f32(const float * gate, const float * up, float * out,
+                               int64_t n, float limit, hipStream_t stream);
+void launch_softcap_f32(float * x, float cap, int64_t n, hipStream_t stream);
+
+void launch_rope_scaled_kv_store(float * q, float * k, const float * v,
+                                 uint16_t * k_cache, uint16_t * v_cache,
+                                 int64_t n_tokens, int64_t pos_start,
+                                 int64_t n_head, int64_t n_head_kv,
+                                 int64_t head_dim_k, int64_t head_dim_v, int64_t rope_dim,
+                                 const RopeScalingParams & rp, int64_t max_seq, hipStream_t stream,
+                                 const int32_t * d_pos = nullptr,
+                                 const float * q_norm_w = nullptr,
+                                 const float * k_norm_w = nullptr,
+                                 float norm_eps = 1e-6f,
+                                 bool norm_add_one = false);
+
+// General FlashAttention over FP16 KV cache supporting sliding_window, attn_logit_softcap,
+// per-head learnable_sink_param, and arbitrary head_dim_k != head_dim_v (all AMD archs).
+void launch_attention_general_f16(const float * q, const uint16_t * k_cache, const uint16_t * v_cache,
+                                  float * out, int64_t n_tokens, int64_t pos_start,
+                                  int64_t n_head, int64_t n_head_kv,
+                                  int64_t head_dim_k, int64_t head_dim_v,
+                                  int64_t max_seq, float scale,
+                                  int64_t sliding_window, float attn_softcap,
+                                  const float * attn_sink, hipStream_t stream,
+                                  const int32_t * d_pos = nullptr);
+
+// DeepSeek-V2/V3/R1 & Tencent HY4 MLA: rotate Q_rope + K_rope & write compressed [c_kv | k_pe] FP16 KV cache.
+void launch_mla_rope_and_kv_store(float * q_full, float * kv_a,
+                                  const float * kv_a_norm_w, float norm_eps,
+                                  uint16_t * kv_mla_cache,
+                                  int64_t n_tokens, int64_t pos_start,
+                                  int64_t n_head, int64_t qk_nope_dim,
+                                  int64_t kv_lora_rank, int64_t qk_rope_dim,
+                                  const RopeScalingParams & rp, int64_t max_seq,
+                                  hipStream_t stream, const int32_t * d_pos = nullptr);
+
+// DeepSeek-V2/V3/R1 & Tencent HY4 Matrix-Absorption MLA Attention (57x smaller compressed KV cache,
+// supports sliding_window, attn_softcap, learnable_sink, and fused HY4 gated_mla sigmoid gate!).
+void launch_mla_absorb_attention_f16(KernelContext & kctx,
+                                     const float * q_full,
+                                     const uint16_t * kv_mla_cache,
+                                     const DeviceTensor & W_kv_b,
+                                     float * out_f32,
+                                     int64_t n_tokens, int64_t pos_start,
+                                     int64_t n_head, int64_t qk_nope_dim,
+                                     int64_t kv_lora_rank, int64_t qk_rope_dim,
+                                     int64_t v_head_dim, int64_t max_seq,
+                                     float scale, int64_t sliding_window,
+                                     float attn_softcap, const float * attn_sink,
+                                     const float * mla_gate_f32,
+                                     hipStream_t stream, const int32_t * d_pos = nullptr);
+
+// Tencent HY4 Independent Hyper-Connections (iHC): pre-mix, post-add, and final output collapse head.
+void launch_ihc_apply_pre(const float * res_hc, const float * mixes_2hc,
+                          const float * scale_2, const float * base_2hc,
+                          float * h_out, float * post_gates_out,
+                          int64_t n_tokens, int64_t d_model, int hc,
+                          float norm_eps, float hc_eps, float hc_magnitude,
+                          hipStream_t stream);
+void launch_ihc_post_add(float * res_hc, const float * sub_out, const float * post_gates,
+                         int64_t n_tokens, int64_t d_model, int hc, hipStream_t stream);
+void launch_ihc_apply_head(const float * res_hc, const float * mixes_hc,
+                           const float * scale_1, const float * base_hc,
+                           float * h_out, int64_t n_tokens, int64_t d_model, int hc,
+                           float norm_eps, float hc_eps, hipStream_t stream);
+
+// DeepSeek-V3 group-limited Top-K router (exposed for direct unit testing & MoE dispatch).
+void launch_moe_topk_group_limited(const float * router_logits, int32_t * topk_ids, float * topk_weights,
+                                   int32_t * expert_counts, int n_tokens, int n_experts, int k_used,
+                                   int n_group, int topk_group, bool norm_topk_prob,
+                                   const float * exp_probs_b, bool use_sigmoid, float routed_scale,
+                                   hipStream_t stream);
 
 } // namespace rocmfpx

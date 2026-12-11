@@ -47,17 +47,34 @@ struct LayerWeights {
     int  owner_rank   = 0; // For LAYER_PARALLEL
 
     DeviceTensor attn_norm;
-    DeviceTensor post_attn_norm;
+    DeviceTensor post_attn_norm;  // Pre-FFN norm on Llama/Qwen/DeepSeek/HY4
+    DeviceTensor attn_post_norm;  // Post-attention norm on Gemma2/3 & HY4 (self_attn.post_proj_norm)
+    DeviceTensor ffn_pre_norm;    // Separate pre-FFN norm on Gemma2/3 (pre_feedforward_layernorm)
+    DeviceTensor ffn_post_norm;   // Post-FFN norm on Gemma2/3 & HY4 (post_feedforward_layernorm / combine_output_norm)
 
-    // Standard full-attention weights
+    // Standard full-attention weights (+ optional QKV/O biases & learnable sink)
     DeviceTensor w_q;
     DeviceTensor w_k;
     DeviceTensor w_v;
     DeviceTensor w_o;
+    DeviceTensor b_q;
+    DeviceTensor b_k;
+    DeviceTensor b_v;
+    DeviceTensor b_o;
     DeviceTensor q_norm;
     DeviceTensor k_norm;
+    DeviceTensor attn_sink;
 
-    // Hyper-Connection weights (Qwen4 / Qwen3.8 / DeepSeek-V4, hc_count > 1)
+    // DeepSeek-V2/V3/R1 & Tencent HY4 Multi-Head Latent Attention (MLA) + Gated MLA
+    DeviceTensor w_q_a;
+    DeviceTensor q_a_norm;
+    DeviceTensor w_q_b;
+    DeviceTensor w_kv_a;
+    DeviceTensor kv_a_norm;
+    DeviceTensor w_kv_b;
+    DeviceTensor w_mla_gate;      // HY4 linear_gate [n_head * v_head_dim, d_model]
+
+    // Hyper-Connection weights (Qwen4 / Qwen3.8 / DeepSeek-V4 / Tencent HY4 iHC)
     DeviceTensor hc_attn_norm;
     DeviceTensor hc_attn_down_inject;
     DeviceTensor hc_attn_down;
@@ -68,6 +85,13 @@ struct LayerWeights {
     DeviceTensor hc_ffn_down;
     DeviceTensor hc_ffn_inject;
     DeviceTensor hc_ffn_up;
+    // Tencent HY4 Independent Hyper-Connections (iHC)
+    DeviceTensor ihc_attn_fn;
+    DeviceTensor ihc_attn_scale;
+    DeviceTensor ihc_attn_base;
+    DeviceTensor ihc_mlp_fn;
+    DeviceTensor ihc_mlp_scale;
+    DeviceTensor ihc_mlp_base;
 
     // Gated DeltaNet (GDN) recurrent attention weights (Qwen3.5 / Qwen3.8 / Qwen4)
     DeviceTensor w_qkv_gate; // merged QKV+Z (Qwen4)
@@ -97,6 +121,9 @@ struct LayerWeights {
     DeviceTensor w_up_shexp;
     DeviceTensor w_down_shexp;
     DeviceTensor w_router_shexp;
+    // Tencent HY4-flash latent-routed MoE input/output bottleneck projections
+    DeviceTensor w_moe_in_proj;
+    DeviceTensor w_moe_out_proj;
 
     // Optional Per-Layer Embedding (PLE) weights (e.g., Qwen4 layer 1)
     bool         has_ple = false;
@@ -120,6 +147,9 @@ struct RankState {
     DeviceTensor  output_hc_norm;
     DeviceTensor  output_hc_down;
     DeviceTensor  output_hc_up;
+    DeviceTensor  ihc_head_fn;
+    DeviceTensor  ihc_head_scale;
+    DeviceTensor  ihc_head_base;
     DeviceTensor  lm_head;
 
     std::vector<LayerWeights> layers;
@@ -148,6 +178,12 @@ struct RankState {
     float * d_shexp_a   = nullptr; // [T, n_ff_shexp]
     float * d_shexp_b   = nullptr; // [T, n_ff_shexp]
     float * d_shexp_out = nullptr; // [T, n_embd]
+    // Optional MLA / HY4 iHC / HY4-flash latent-MoE scratch buffers (allocated only when used!)
+    float * d_mla_qa      = nullptr; // [T, q_lora_rank]
+    float * d_mla_kva     = nullptr; // [T, kv_lora_rank + qk_rope_head_dim]
+    float * d_ihc_mix     = nullptr; // [T, 2 * hc_count]
+    float * d_moe_lat_in  = nullptr; // [T, routed_expert_hidden_size]
+    float * d_moe_lat_out = nullptr; // [T, routed_expert_hidden_size]
     float * d_logits    = nullptr; // [max_verify_T, n_vocab]
     int32_t * d_tok_ids = nullptr; // [max_batch_tokens]
     int32_t * d_pos     = nullptr; // [1] device position scalar for zero-recapture HIP Graphs!
@@ -201,9 +237,10 @@ struct RankState {
     void *  d_dma_stage = nullptr;
     size_t  dma_stage_bytes = 0;
 
-    // KV Cache (FP16 or Q8_0 per-32) for full-attention layers + Conv/SSM state for recurrent layers
+    // KV Cache (FP16, Q8_0 per-32, or compressed MLA [c_kv | k_pe] FP16) + Conv/SSM state for recurrent layers
     std::vector<uint16_t *> kv_k;   // FP16 KV (when kv_type == F16)
     std::vector<uint16_t *> kv_v;
+    std::vector<uint16_t *> kv_mla; // Compressed MLA FP16 KV [max_seq, kv_lora_rank + qk_rope_head_dim]
     std::vector<int8_t *>   kv_k_q; // Q8_0 KV quants [n_head_kv, max_seq, head_dim]
     std::vector<uint16_t *> kv_k_s; // Q8_0 KV FP16 scales [n_head_kv, max_seq, head_dim/32]
     std::vector<int8_t *>   kv_v_q;

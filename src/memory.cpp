@@ -894,7 +894,7 @@ bool MemoryManager::load_tensor(const GgufFile & file,
     for (int d = 0; d < 4; ++d) out.ne[d] = ti.ne[d];
 
     const auto tr = get_type_traits(ti.type);
-    const bool has_custom = (world_size > 1 && custom_off >= 0 && custom_len > 0 &&
+    const bool has_custom = (custom_off >= 0 && custom_len > 0 &&
                              (shard_dim == 0 || shard_dim == 1));
 
     // Attach exact per-tensor Hadamard-256 sign vector (with exact symmetric or custom TP K-slice if shard_dim == 0).
@@ -972,10 +972,10 @@ bool MemoryManager::load_tensor(const GgufFile & file,
         const int64_t rows_pad_full = (ti.ne[1] + 15) & ~15ll;
         const size_t  plane_sw_full = (size_t) rows_pad_full * rb_full;
 
-        const bool swiz_d1_ok = (world_size > 1 && shard_dim == 1 && ti.n_dims >= 2) &&
+        const bool swiz_d1_ok = ((world_size > 1 || has_custom) && shard_dim == 1 && ti.n_dims >= 2) &&
             (has_custom ? (custom_off + custom_len <= ti.ne[1] && (custom_off % 16 == 0) && (custom_len % 16 == 0))
                         : ((ti.ne[1] % world_size == 0) && ((ti.ne[1] / world_size) % 16 == 0)));
-        const bool swiz_d0_ok = (world_size > 1 && shard_dim == 0 && ti.n_dims >= 2) &&
+        const bool swiz_d0_ok = ((world_size > 1 || has_custom) && shard_dim == 0 && ti.n_dims >= 2) &&
             (has_custom ? (custom_off + custom_len <= ti.ne[0] &&
                            (custom_off % tr.block_elems == 0) && (custom_len % tr.block_elems == 0))
                         : ((ti.ne[0] / tr.block_elems) % world_size == 0));
@@ -1070,9 +1070,9 @@ bool MemoryManager::load_tensor(const GgufFile & file,
         const uint8_t * src_base = unswiz_src ? unswiz_src : (const uint8_t *) file.mapped_ptr(ti);
         slice_bytes = unswiz_src ? unswiz_full.size() : ti.nbytes;
 
-        const bool raw_d1_ok = (world_size > 1 && shard_dim == 1 && ti.n_dims >= 2) &&
+        const bool raw_d1_ok = ((world_size > 1 || has_custom) && shard_dim == 1 && ti.n_dims >= 2) &&
             (has_custom ? (custom_off + custom_len <= ti.ne[1]) : (ti.ne[1] % world_size == 0));
-        const bool raw_d0_ok = (world_size > 1 && shard_dim == 0 && ti.n_dims >= 2) &&
+        const bool raw_d0_ok = ((world_size > 1 || has_custom) && shard_dim == 0 && ti.n_dims >= 1) &&
             (has_custom ? (custom_off + custom_len <= ti.ne[0] &&
                            (custom_off % tr.block_elems == 0) && (custom_len % tr.block_elems == 0))
                         : ((ti.ne[0] / tr.block_elems) % world_size == 0));

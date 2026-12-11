@@ -22,9 +22,16 @@ struct GgufTensorInfo {
     bool        is_preswizzled = false; // true when stored on disk in AMD_TILE16_SWIZ layout
 };
 
-// Model-agnostic architecture hyperparameters auto-detected from any GGUF file.
+enum class RopeScalingType : uint32_t {
+    NONE   = 0,
+    LINEAR = 1,
+    LLAMA3 = 2,
+    YARN   = 3,
+};
+
+// Model-agnostic architecture hyperparameters auto-detected from any GGUF or HF safetensors file.
 struct ModelConfig {
-    std::string architecture;   // e.g. "llama", "qwen2", "qwen3", "qwen35", "qwen4exp", "gemma2", "gemma3", "deepseek2"
+    std::string architecture;   // e.g. "llama", "qwen2", "qwen3", "qwen35", "qwen4exp", "gemma2", "gemma3", "deepseek2", "hy_v4", "hy_v4_flash"
     std::string name;
     uint32_t    n_layer         = 0; // trunk layers (excluding nextn MTP layers)
     uint32_t    n_layer_all     = 0; // total block_count in GGUF
@@ -39,17 +46,53 @@ struct ModelConfig {
     uint32_t    head_dim_v      = 0;
     uint32_t    rope_dim        = 0;
     float       rope_freq_base  = 10000.0f;
+    float       rope_local_freq_base = 0.0f; // Local/sliding-window layer RoPE base (Gemma3/HY4-flash)
+    RopeScalingType rope_scaling_type = RopeScalingType::NONE;
+    float       rope_factor          = 1.0f;
+    uint32_t    rope_orig_ctx        = 0;
+    float       rope_low_freq_factor = 1.0f;  // Llama-3 smoothstep low-freq factor
+    float       rope_high_freq_factor = 4.0f; // Llama-3 smoothstep high-freq factor
+    float       rope_beta_fast       = 32.0f; // YaRN beta_fast
+    float       rope_beta_slow       = 1.0f;  // YaRN beta_slow
+    float       rope_mscale          = 1.0f;  // YaRN mscale
+    float       rope_mscale_all_dim  = 0.0f;  // YaRN mscale_all_dim (0 => use mscale^2 directly)
+    bool        rope_interleaved     = false; // True for interleaved (2i, 2i+1) RoPE (DeepSeek MLA / GLM-4 / HY4)
     float       rms_eps         = 1e-6f;
-    bool        rms_weight_plus1 = false; // Gemma/Qwen3.5/Qwen4 check
+    bool        rms_weight_plus1 = false; // Gemma/Gemma2/Gemma3 (1 + w) RMSNorm
+
+    // Gemma 2 / Gemma 3 / general attention & activation options
+    float       embed_scale          = 1.0f;  // sqrt(n_embd) for Gemma2/Gemma3
+    bool        use_geglu            = false; // GeGLU (gelu_pytorch_tanh) for Gemma2/Gemma3
+    float       swiglu_limit         = 0.0f;  // Clamped SwiGLU limit (10.0 for Tencent HY4 / GPT-OSS)
+    float       query_pre_attn_scalar = 0.0f; // >0 => attn_scale = 1/sqrt(query_pre_attn_scalar)
+    float       attn_logit_softcap   = 0.0f;  // Gemma2 attention softcapping (e.g. 50.0)
+    float       final_logit_softcap  = 0.0f;  // Gemma2 final logit softcapping (e.g. 30.0)
+    uint32_t    sliding_window       = 0;     // Per-layer SWA window (0 = full causal)
+    uint32_t    sliding_window_pattern = 0;   // Gemma3 cadence (e.g. 6 => every 6th layer global)
+    std::vector<uint8_t> is_sliding_window;   // Per-layer SWA flag
+
+    // DeepSeek-V2/V3/R1 & Tencent HY4 Multi-Head Latent Attention (MLA) + Gated MLA + Learnable Sink
+    bool        use_mla          = false;
+    bool        gated_mla        = false; // HY4 elementwise sigmoid gate on MLA output (linear_gate)
+    bool        learnable_sink   = false; // HY4 / GPT-OSS per-head learnable attention sink
+    uint32_t    q_lora_rank      = 0;
+    uint32_t    kv_lora_rank     = 0;
+    uint32_t    qk_nope_head_dim = 0;
+    uint32_t    qk_rope_head_dim = 0;
+    uint32_t    v_head_dim       = 0;
 
     // MoE parameters (0 for dense models like Llama, Gemma, Qwen Dense, Qwen3.5-0.8B)
     uint32_t    n_expert          = 0;
     uint32_t    n_expert_used     = 0;
     uint32_t    n_ff_exp          = 0;
     uint32_t    n_ff_shexp        = 0;
-    bool        moe_use_sigmoid   = false; // Sigmoid + exp_probs_b routing (DeepSeek-V3 / MiniCPM5)
+    uint32_t    moe_n_group       = 1;     // DeepSeek-V3 group-limited routing (e.g. 8)
+    uint32_t    moe_topk_group    = 1;     // DeepSeek-V3 top-K groups (e.g. 4)
+    uint32_t    first_k_dense_replace = 0; // DeepSeek / HY4 leading dense layers before MoE
+    uint32_t    routed_expert_hidden_size = 0; // HY4-flash latent MoE input/output bottleneck (e.g. 1536)
+    bool        moe_use_sigmoid   = false; // Sigmoid + exp_probs_b routing (DeepSeek-V3 / MiniCPM5 / HY4)
     bool        moe_norm_topk_prob = true; // expert_weights_norm
-    float       moe_routed_scale  = 1.0f;  // expert_weights_scale (e.g. 3.66 for MiniCPM5)
+    float       moe_routed_scale  = 1.0f;  // expert_weights_scale (e.g. 3.66 MiniCPM5, 2.5 DS-V3, 2.827 HY4)
 
     // Hybrid recurrent / Gated DeltaNet (GDN) parameters (0 for pure-attention models)
     uint32_t    ssm_conv_kernel = 0;
@@ -60,9 +103,12 @@ struct ModelConfig {
     uint32_t    full_attn_interval = 0;
     std::vector<uint8_t> is_recurrent; // per-layer flag
 
-    // Hyper-Connections (Qwen4 / DeepSeek-V4)
+    // Hyper-Connections (Qwen4 / DeepSeek-V4 / Tencent HY4 iHC)
     uint32_t    hc_count        = 1;
     uint32_t    hc_low_rank     = 0;
+    bool        enable_ihc      = false; // Tencent HY4 Independent Hyper-Connections (hc_fn/hc_scale/hc_base)
+    float       hc_magnitude    = 2.0f;  // HY4 iHC post-gate magnitude multiplier
+    float       hc_eps          = 1e-6f; // HY4 iHC gate stability epsilon
 
     // Per-Layer Embeddings (PLE) n-gram hash table (Qwen4 / Gemma3n / Gemma4)
     int32_t     ple_layer           = -1;
@@ -182,6 +228,8 @@ private:
 
 // Helper: map Hugging Face weight tensor name -> ROCmFPX canonical tensor name (returns "" if unrecognized).
 std::string map_hf_tensor_name(const std::string & hf_name);
+// Helper: parse Hugging Face config.json string into ModelConfig (unwraps text_config for VLM checkpoints).
+bool        parse_hf_config_json_str(const std::string & json_str, ModelConfig & cfg);
 // Helper: serialize/deserialize ModelConfig to/from compact JSON for rocmfpx_v1 safetensors metadata.
 std::string serialize_model_config_json(const ModelConfig & cfg, bool tok_byte_level);
 bool        deserialize_model_config_json(const std::string & json_str, ModelConfig & cfg, bool & tok_byte_level);
