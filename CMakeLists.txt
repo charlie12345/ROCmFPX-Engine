@@ -55,7 +55,6 @@ set_source_files_properties(src/kernels.hip PROPERTIES LANGUAGE HIP)
 target_include_directories(rocmfpx_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     /opt/rocm/include
-    ${RCCL_INCLUDE_DIR}
 )
 
 target_compile_definitions(rocmfpx_core PUBLIC
@@ -75,6 +74,7 @@ target_link_libraries(rocmfpx_core PUBLIC
 )
 
 if(ROCMFPX_HAS_RCCL)
+    target_include_directories(rocmfpx_core PUBLIC ${RCCL_INCLUDE_DIR})
     target_link_libraries(rocmfpx_core PUBLIC ${RCCL_LIBRARY})
 endif()
 
