@@ -148,7 +148,7 @@ std::string render_content_field(const Json * content) {
                 out += item.sval;
             } else if (item.is_obj()) {
                 const std::string tp = item.str_or("type", "");
-                if (tp == "text" || tp.empty()) {
+                if (tp == "text" || tp == "input_text" || tp == "output_text" || tp.empty()) {
                     out += item.str_or("text", "");
                 }
             }
@@ -289,6 +289,15 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
     const bool is_minicpm5 = (cfg.architecture == "minicpm5_moe");
     const bool is_legacy_qwen4 = (cfg.architecture == "qwen4" || cfg.architecture == "qwen35");
 
+    const bool add_gen_prompt = req.bool_or("add_generation_prompt", true);
+    bool continue_final = req.bool_or("continue_final_message", false);
+    if (!continue_final && !add_gen_prompt) {
+        if (const Json * jm = req.get("messages"); jm && jm->is_arr() && !jm->arr.empty() &&
+            jm->arr.back().is_obj() && jm->arr.back().str_or("role") == "assistant") {
+            continue_final = true;
+        }
+    }
+
     // Use the model's real Jinja2 chat_template whenever embedded/custom, OR for any general LLM architecture!
     // (Legacy pre-packed rocmfpx_v1 files without an embedded template still use their exact built-in fast paths.)
     const bool use_jinja = (prof.family == "custom-jinja" || prof.family == "embedded-jinja") ||
@@ -307,6 +316,13 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
         }
         if (const Json * jr = req.get("reasoning_effort"); jr && !extra_kw.get("reasoning_effort")) {
             extra_kw.set("reasoning_effort", *jr);
+        } else if (const Json * jro = req.get("reasoning"); jro && jro->is_obj() && !extra_kw.get("reasoning_effort")) {
+            if (const Json * jeff = jro->get("effort"); jeff && jeff->is_str()) {
+                extra_kw.set("reasoning_effort", *jeff);
+                if (jeff->sval == "none" || jeff->sval == "off") {
+                    if (!extra_kw.get("enable_thinking")) extra_kw.set("enable_thinking", Json::make_bool(false));
+                }
+            }
         }
 
         const std::string bos_str = (cfg.bos_token_id >= 0 && (size_t) cfg.bos_token_id < tok.id_to_token.size())
@@ -315,9 +331,30 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
                                         ? tok.id_to_token[(size_t) cfg.eos_token_id] : "";
 
         JinjaRenderResult jres = render_chat_template(
-            prof.effective_tmpl, msgs_ref, req.get("tools"), /*add_generation_prompt=*/true,
+            prof.effective_tmpl, msgs_ref, req.get("tools"), /*add_generation_prompt=*/(!continue_final && add_gen_prompt),
             bos_str, eos_str, &extra_kw);
         if (jres.ok) {
+            if (continue_final) {
+                // Strip trailing assistant end-of-turn delimiter so generation continues the partial assistant reply.
+                static const char * kEotSuf[] = {
+                    "<|im_end|>\n", "<|im_end|>", "<|eot_id|>", "<end_of_turn>\n", "<end_of_turn>",
+                    "</s>\n", "</s>", "<|endoftext|>\n", "<|endoftext|>",
+                };
+                bool stripped = false;
+                for (const char * suf : kEotSuf) {
+                    const size_t slen = std::strlen(suf);
+                    if (jres.text.size() >= slen && jres.text.compare(jres.text.size() - slen, slen, suf) == 0) {
+                        jres.text.resize(jres.text.size() - slen);
+                        stripped = true;
+                        break;
+                    }
+                }
+                if (!stripped && !eos_str.empty() && jres.text.size() >= eos_str.size() &&
+                    jres.text.compare(jres.text.size() - eos_str.size(), eos_str.size(), eos_str) == 0) {
+                    jres.text.resize(jres.text.size() - eos_str.size());
+                }
+                jres.thinking_open = false;
+            }
             if (cfg.add_bos && cfg.bos_token_id >= 0 &&
                 (bos_str.empty() || jres.text.compare(0, bos_str.size(), bos_str) != 0)) {
                 res.tokens.push_back(cfg.bos_token_id);
@@ -371,12 +408,15 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
         res.tokens.push_back(cfg.bos_token_id);
     }
 
-    // Resolve enable_thinking & reasoning_effort (checking both top-level and chat_template_kwargs).
+    // Resolve enable_thinking & reasoning_effort (checking top-level, reasoning.effort, and chat_template_kwargs).
     const Json * ctk = req.get("chat_template_kwargs");
     const Json * j_et = (ctk && ctk->is_obj() && ctk->get("enable_thinking")) ? ctk->get("enable_thinking")
                                                                               : req.get("enable_thinking");
     const Json * j_re = (ctk && ctk->is_obj() && ctk->get("reasoning_effort")) ? ctk->get("reasoning_effort")
                                                                                : req.get("reasoning_effort");
+    if (!j_re) {
+        if (const Json * jro = req.get("reasoning"); jro && jro->is_obj()) j_re = jro->get("effort");
+    }
     bool preserve_thinking = true;
     if (ctk && ctk->is_obj() && ctk->get("preserve_thinking") && ctk->get("preserve_thinking")->is_bool()) {
         preserve_thinking = ctk->get("preserve_thinking")->bval;
@@ -523,6 +563,10 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
                         push_text(body, false);
                         push_ctrl(id_tc_e, "</tool_call>");
                     }
+                }
+                if (continue_final && i + 1 == msgs.size()) {
+                    res.thinking_active = false;
+                    return res;
                 }
                 push_ctrl(id_im_end, "<|im_end|>");
                 push_text("\n", false);
@@ -671,6 +715,10 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
                         }
                         push_ctrl(id_fn_e, "</function>");
                     }
+                }
+                if (continue_final && i + 1 == msgs.size()) {
+                    res.thinking_active = false;
+                    return res;
                 }
                 push_ctrl(id_im_end, "<|im_end|>");
                 push_text("\n", false);
@@ -834,6 +882,10 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
                     push_text(body, false);
                     push_ctrl(id_tc_e, "</tool_call>");
                 }
+            }
+            if (continue_final && idx + 1 == (int) ordered_msgs.size()) {
+                res.thinking_active = false;
+                return res;
             }
             push_ctrl(id_im_end, "<|im_end|>");
             push_text("\n", false);
@@ -1164,12 +1216,16 @@ public:
                       std::function<bool(const ParsedToolCall &)> on_tool_call,
                       std::function<bool(const ToolCallDelta &)> on_tool_delta = nullptr,
                       bool is_minicpm5 = false,
-                      const ChatTemplateProfile * prof = nullptr)
+                      const ChatTemplateProfile * prof = nullptr,
+                      bool allow_tool_calls = true,
+                      bool think_disabled = false)
         : state_(starts_in_think ? ST_THINK : ST_CONTENT),
           id_think_end_(id_think_end),
           id_tc_start_(id_tc_start),
           id_tc_end_(id_tc_end),
           is_minicpm5_(is_minicpm5),
+          allow_tool_calls_(allow_tool_calls),
+          think_closed_(think_disabled),
           think_start_tag_(prof ? prof->think_start : "<think>"),
           think_end_tag_(prof ? prof->think_end : "</think>"),
           uses_llama_py_(prof && prof->uses_llama_python),
@@ -1191,10 +1247,11 @@ public:
                 pending_.clear();
             }
             state_ = ST_CONTENT;
+            think_closed_ = true;
             strip_lead_nl_ = true;
             return true;
         }
-        if ((state_ == ST_CONTENT || state_ == ST_THINK) && id_tc_start_ >= 0 && tok_id == id_tc_start_) {
+        if (allow_tool_calls_ && (state_ == ST_CONTENT || state_ == ST_THINK) && id_tc_start_ >= 0 && tok_id == id_tc_start_) {
             const bool was_think = (state_ == ST_THINK);
             if (!flush_utf8_pending(true)) return false;
             if (!pending_.empty()) {
@@ -1303,6 +1360,9 @@ private:
             if (!s.empty()) strip_lead_nl_ = false;
         }
         if (s.empty()) return true;
+        for (char c : s) {
+            if (!std::isspace((unsigned char) c)) { think_closed_ = true; break; }
+        }
         return on_content_ ? on_content_(s) : true;
     }
 
@@ -1539,12 +1599,14 @@ private:
             const std::string & tag = think_end_tag_;
             // Detect closing think tag OR an unexpected direct tool call emitted without closing think tag!
             std::vector<std::pair<std::string, std::string>> direct_tc;
-            if (is_minicpm5_)      direct_tc.push_back({ "<function name=\"", "</function>" });
-            else                   direct_tc.push_back({ "<tool_call>\n<function=", "</tool_call>" });
-            if (uses_llama_py_)    direct_tc.push_back({ "<|python_tag|>", "" });
-            if (uses_mistral_tc_)  direct_tc.push_back({ "[TOOL_CALLS]", "" });
-            if (uses_deepseek_tc_) direct_tc.push_back({ "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>",
-                                                         "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>" });
+            if (allow_tool_calls_) {
+                if (is_minicpm5_)      direct_tc.push_back({ "<function name=\"", "</function>" });
+                else                   direct_tc.push_back({ "<tool_call>\n<function=", "</tool_call>" });
+                if (uses_llama_py_)    direct_tc.push_back({ "<|python_tag|>", "" });
+                if (uses_mistral_tc_)  direct_tc.push_back({ "[TOOL_CALLS]", "" });
+                if (uses_deepseek_tc_) direct_tc.push_back({ "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>",
+                                                             "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>" });
+            }
 
             size_t pos_th = pending_.find(tag);
             size_t best_tc = std::string::npos;
@@ -1558,6 +1620,7 @@ private:
                 std::string rest = pending_.substr(pos_th + tag.size());
                 pending_.clear();
                 state_ = ST_CONTENT;
+                think_closed_ = true;
                 strip_lead_nl_ = true;
                 return process_text(rest);
             }
@@ -1585,19 +1648,23 @@ private:
         }
         if (state_ == ST_CONTENT) {
             pending_ += s;
-            // Support opening a thinking block mid-response (for templates that don't prefill <think>) AND universal tool tags!
+            // Support opening a thinking block at start of response (for templates that don't prefill <think>)
+            // AND universal tool tags (only when the request actually supplied tools!).
             std::vector<std::pair<std::string, std::string>> tc_tags;
-            if (is_minicpm5_) {
-                tc_tags.push_back({ "<function name=\"", "</function>" });
-            } else {
-                tc_tags.push_back({ "<tool_call>", "</tool_call>" });
+            if (allow_tool_calls_) {
+                if (is_minicpm5_) {
+                    tc_tags.push_back({ "<function name=\"", "</function>" });
+                } else {
+                    tc_tags.push_back({ "<tool_call>", "</tool_call>" });
+                }
+                if (uses_llama_py_)    tc_tags.push_back({ "<|python_tag|>", "" });
+                if (uses_mistral_tc_)  tc_tags.push_back({ "[TOOL_CALLS]", "" });
+                if (uses_deepseek_tc_) tc_tags.push_back({ "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>",
+                                                           "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>" });
             }
-            if (uses_llama_py_)    tc_tags.push_back({ "<|python_tag|>", "" });
-            if (uses_mistral_tc_)  tc_tags.push_back({ "[TOOL_CALLS]", "" });
-            if (uses_deepseek_tc_) tc_tags.push_back({ "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>",
-                                                       "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>" });
 
-            size_t pos_ts = (!think_start_tag_.empty() && tool_count_ == 0) ? pending_.find(think_start_tag_) : std::string::npos;
+            const bool can_enter_think = (!think_closed_ && !think_start_tag_.empty() && tool_count_ == 0);
+            size_t pos_ts = can_enter_think ? pending_.find(think_start_tag_) : std::string::npos;
             size_t best_tc = std::string::npos;
             size_t best_idx = 0;
             for (size_t i = 0; i < tc_tags.size(); ++i) {
@@ -1623,7 +1690,7 @@ private:
                 if (is_minicpm5_ && open_t == "<function name=\"") tool_buf_ = open_t;
                 return process_text(rest);
             }
-            size_t hold = (!think_start_tag_.empty() && tool_count_ == 0) ? partial_tag_suffix(pending_, think_start_tag_) : 0;
+            size_t hold = can_enter_think ? partial_tag_suffix(pending_, think_start_tag_) : 0;
             for (const auto & tt : tc_tags) hold = std::max(hold, partial_tag_suffix(pending_, tt.first));
             if (pending_.size() > hold) {
                 const size_t emit_n = pending_.size() - hold;
@@ -1654,7 +1721,9 @@ private:
     int32_t id_think_end_ = -1;
     int32_t id_tc_start_  = -1;
     int32_t id_tc_end_    = -1;
-    bool    is_minicpm5_  = false;
+    bool    is_minicpm5_      = false;
+    bool    allow_tool_calls_ = true;
+    bool    think_closed_     = false;
     std::string think_start_tag_ = "<think>";
     std::string think_end_tag_   = "</think>";
     bool    uses_llama_py_       = false;
@@ -1725,9 +1794,18 @@ bool is_private_origin(const std::string & origin) {
     }
     size_t colon = s.rfind(':');
     if (colon != std::string::npos) s.resize(colon);
-    if (s == "localhost" || s == "::1") return true;
+    if (s == "localhost" || s == "::1" || s == "host.docker.internal" || s == "host.containers.internal") return true;
     if (s.size() > 7 && s.compare(s.size() - 7, 7, ".ts.net") == 0) return true;
     if (s.size() > 6 && s.compare(s.size() - 6, 6, ".local") == 0) return true;
+    if (s.size() > 9 && s.compare(s.size() - 9, 9, ".internal") == 0) return true;
+    // Allow single-label LAN/container hostnames (no dots, e.g. http://openwebui:8080 or http://myserver:3000)
+    if (!s.empty() && s.find('.') == std::string::npos) {
+        bool valid_label = true;
+        for (char c : s) {
+            if (!std::isalnum((unsigned char) c) && c != '-' && c != '_') { valid_label = false; break; }
+        }
+        if (valid_label) return true;
+    }
     in_addr ia{};
     if (fpx::inet_pton4(s.c_str(), &ia) == 1) {
         return is_lan_or_tailscale_ipv4(ntohl(ia.s_addr));
@@ -1735,17 +1813,30 @@ bool is_private_origin(const std::string & origin) {
     return false;
 }
 
+std::string sanitize_cors_headers(const std::string & raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (char c : raw) {
+        if (std::isalnum((unsigned char) c) || c == '-' || c == '_' || c == ',' || c == ' ') out.push_back(c);
+    }
+    return trim_ws(out);
+}
+
 void send_json_response(fpx::sock_t fd, int status, const char * reason, const std::string & body,
-                        const std::string & cors_origin = std::string()) {
+                        const std::string & cors_origin = std::string(),
+                        const std::string & cors_allow_headers = std::string()) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << reason << "\r\n"
         << "Content-Type: application/json\r\n"
         << "X-Content-Type-Options: nosniff\r\n"
         << "X-Frame-Options: DENY\r\n";
     if (!cors_origin.empty()) {
+        const std::string hdrs = cors_allow_headers.empty()
+            ? "Authorization, Content-Type, Accept, Cache-Control, X-Filename, X-OpenWebUI-User-Name, X-OpenWebUI-User-Id, X-OpenWebUI-User-Email, X-OpenWebUI-User-Role, X-OpenWebUI-Chat-Id, X-OpenWebUI-Message-Id"
+            : cors_allow_headers;
         oss << "Access-Control-Allow-Origin: " << cors_origin << "\r\n"
             << "Vary: Origin\r\n"
-            << "Access-Control-Allow-Headers: Authorization, Content-Type, X-Filename\r\n"
+            << "Access-Control-Allow-Headers: " << hdrs << "\r\n"
             << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
     }
     oss << "Content-Length: " << body.size() << "\r\n"
@@ -2026,7 +2117,7 @@ bool send_sse_headers(fpx::sock_t fd, const std::string & cors_origin = std::str
     if (!cors_origin.empty()) {
         oss << "Access-Control-Allow-Origin: " << cors_origin << "\r\n"
             << "Vary: Origin\r\n"
-            << "Access-Control-Allow-Headers: Authorization, Content-Type\r\n";
+            << "Access-Control-Allow-Headers: Authorization, Content-Type, Accept, Cache-Control, X-Filename, X-OpenWebUI-User-Name, X-OpenWebUI-User-Id, X-OpenWebUI-User-Email, X-OpenWebUI-User-Role, X-OpenWebUI-Chat-Id, X-OpenWebUI-Message-Id\r\n";
     }
     oss << "Connection: close\r\n\r\n";
     return send_str(fd, oss.str());
@@ -2116,7 +2207,13 @@ bool read_http_body(fpx::sock_t fd, HttpRequest & req) {
             }
             size_t chunk_sz = (size_t) std::strtoull(raw.substr(0, crlf).c_str(), nullptr, 16);
             raw.erase(0, crlf + 2);
-            if (chunk_sz == 0) break;
+            if (chunk_sz == 0) {
+                // Consume final empty trailer line (\r\n) so close() does not trigger TCP RST on unread bytes.
+                if (raw.size() < 2) {
+                    (void) ensure_bytes(2);
+                }
+                break;
+            }
             if (req.body.size() + chunk_sz > MAX_BODY_BYTES) return false;
             if (!ensure_bytes(chunk_sz + 2)) return false;
             req.body.append(raw, 0, chunk_sz);
@@ -2143,7 +2240,8 @@ bool read_http_body(fpx::sock_t fd, HttpRequest & req) {
 
 std::string make_sse_chunk(const std::string & id, int64_t created, const std::string & model,
                            const std::string & delta_json, const char * finish_reason,
-                           const std::string * usage_json = nullptr) {
+                           const std::string * usage_json = nullptr,
+                           const std::string * timings_json = nullptr) {
     std::string out = "data: {\"id\":";
     out += json_escape(id);
     out += ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created);
@@ -2160,8 +2258,26 @@ std::string make_sse_chunk(const std::string & id, int64_t created, const std::s
     if (usage_json && !usage_json->empty()) {
         out += ",\"usage\":" + *usage_json;
     }
+    if (timings_json && !timings_json->empty()) {
+        out += ",\"timings\":" + *timings_json;
+    }
     out += "}\n\n";
     return out;
+}
+
+Json make_timings_json(const RunMetrics & m) {
+    Json timings = Json::make_obj();
+    timings.set("prompt_n", Json::make_int(m.prompt_tokens));
+    timings.set("prompt_ms", Json::make_num(m.prefill_ms));
+    timings.set("prompt_per_second", Json::make_num(m.prefill_tok_s));
+    timings.set("predicted_n", Json::make_int(m.generated_tokens));
+    timings.set("predicted_ms", Json::make_num(m.decode_ms));
+    timings.set("predicted_per_second", Json::make_num(m.decode_tok_s));
+    timings.set("prefill_ms", Json::make_num(m.prefill_ms));
+    timings.set("prefill_tok_s", Json::make_num(m.prefill_tok_s));
+    timings.set("decode_ms", Json::make_num(m.decode_ms));
+    timings.set("decode_tok_s", Json::make_num(m.decode_tok_s));
+    return timings;
 }
 
 } // namespace
@@ -2235,10 +2351,17 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
 
     auto handle_client = [&](fpx::sock_t cfd) {
         fpx::set_nodelay(cfd);
+        // Override the 1-second accept timeout inherited from listen_fd on Linux so large/slow requests
+        // and Expect: 100-continue handshakes never time out prematurely!
+        fpx::set_recv_timeout(cfd, 60000);
         HttpRequest req;
         if (!read_http_headers(cfd, req)) {
             fpx::socket_close(cfd);
             return;
+        }
+        // Normalize trailing slash (e.g. /v1/models/ -> /v1/models)
+        if (req.path.size() > 1 && req.path.back() == '/') {
+            req.path.pop_back();
         }
 
         // Cross-origin defense: block public websites from making browser CSRF/CORS calls to local/LAN engine.
@@ -2257,7 +2380,11 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
         }
 
         if (req.method == "OPTIONS") {
-            send_json_response(cfd, 200, "OK", "{}", cors_origin);
+            std::string req_hdrs;
+            if (auto h = req.headers.find("access-control-request-headers"); h != req.headers.end()) {
+                req_hdrs = sanitize_cors_headers(h->second);
+            }
+            send_json_response(cfd, 200, "OK", "{}", cors_origin, req_hdrs);
             fpx::socket_close(cfd);
             return;
         }
@@ -2294,6 +2421,12 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 fpx::socket_close(cfd);
                 return;
             }
+        }
+
+        // Honor HTTP/1.1 Expect: 100-continue before reading request body (required by curl >1KB, aiohttp, proxies!)
+        if (auto exp_it = req.headers.find("expect");
+            exp_it != req.headers.end() && to_lower_ascii(exp_it->second).find("100-continue") != std::string::npos) {
+            (void) send_str(cfd, "HTTP/1.1 100 Continue\r\n\r\n");
         }
 
         // Direct-to-disk streaming upload for drag-and-drop .safetensors / .gguf (256 KiB constant RAM!)
@@ -2763,11 +2896,16 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             }
 
             int max_tokens = 16384;
+            int req_mt = 0;
             if (body.get("max_completion_tokens") && body.get("max_completion_tokens")->is_num()) {
-                max_tokens = (int) body.int_or("max_completion_tokens", 16384);
+                req_mt = (int) body.int_or("max_completion_tokens", 0);
             } else if (body.get("max_tokens") && body.get("max_tokens")->is_num()) {
-                max_tokens = (int) body.int_or("max_tokens", 16384);
+                req_mt = (int) body.int_or("max_tokens", 0);
+            } else if (body.get("num_predict") && body.get("num_predict")->is_num()) {
+                req_mt = (int) body.int_or("num_predict", 0);
             }
+            // Treat <= 0 (e.g. Open WebUI / Ollama max_tokens = -1 or 0 for "unlimited") as engine default!
+            if (req_mt > 0) max_tokens = req_mt;
             max_tokens = std::max(1, std::min(max_tokens, engine.max_seq_len() - 64));
 
             // Build exact model chat + tool-call token prompt first so we know whether thinking is active.
@@ -2794,7 +2932,10 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             sp.top_p              = (float) body.num_or("top_p", is_zero_t ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 0.95 : 0.80) : (has_temp ? 1.0 : 0.95)));
             sp.top_k              = (int)   body.int_or("top_k", is_zero_t ? 0   : (is_qwen38 ? 20 : (has_temp ? 0 : 20)));
             sp.min_p              = (float) body.num_or("min_p", 0.0);
-            sp.repetition_penalty = (float) body.num_or("repetition_penalty", 1.0);
+            const double rep_pen  = (body.get("repetition_penalty") && body.get("repetition_penalty")->is_num())
+                                        ? body.num_or("repetition_penalty", 1.0)
+                                        : body.num_or("repeat_penalty", 1.0);
+            sp.repetition_penalty = (float) rep_pen;
             sp.presence_penalty   = (float) body.num_or("presence_penalty",
                                                         (has_temp || is_minicpm5) ? 0.0 : (is_qwen38 ? (pbr.thinking_active ? 0.0 : 1.5) : 1.5));
             sp.frequency_penalty  = (float) body.num_or("frequency_penalty", 0.0);
@@ -2826,6 +2967,9 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             std::snprintf(cid_buf, sizeof(cid_buf), "chatcmpl-rocmfpx-%lld-%llu",
                           (long long) created, (unsigned long long) seq);
             const std::string cmpl_id = cid_buf;
+
+            const bool has_req_tools = (body.get("tools") && body.get("tools")->is_arr() && !body.get("tools")->arr.empty());
+            const bool think_disabled = !pbr.thinking_active;
 
             std::lock_guard<std::mutex> lk(gpu_mtx);
 
@@ -2876,7 +3020,9 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                         return sock_ok;
                     },
                     tmpl_profile.uses_minicpm_xml,
-                    &tmpl_profile);
+                    &tmpl_profile,
+                    has_req_tools,
+                    think_disabled);
 
                 RunMetrics m;
                 const bool gen_ok = engine.generate_tokens(
@@ -2898,7 +3044,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                         u.set("total_tokens", Json::make_num((double) (m.prompt_tokens + m.generated_tokens)));
                         u.set("prompt_tokens_details", std::move(ptd));
                         const std::string uj = json_dump(u);
-                        (void) send_str(cfd, make_sse_chunk(cmpl_id, created, req_model, "", nullptr, &uj));
+                        const std::string tj = json_dump(make_timings_json(m));
+                        (void) send_str(cfd, make_sse_chunk(cmpl_id, created, req_model, "", nullptr, &uj, &tj));
                     }
                     (void) send_str(cfd, "data: [DONE]\n\n");
                     record_run(m, fr);
@@ -2918,7 +3065,9 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                     [&](const ParsedToolCall & tc) -> bool { full_tools.push_back(tc); return true; },
                     nullptr,
                     tmpl_profile.uses_minicpm_xml,
-                    &tmpl_profile);
+                    &tmpl_profile,
+                    has_req_tools,
+                    think_disabled);
 
                 RunMetrics m;
                 const bool gen_ok = engine.generate_tokens(
@@ -2976,11 +3125,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 usage.set("total_tokens", Json::make_num((double) (m.prompt_tokens + m.generated_tokens)));
                 usage.set("prompt_tokens_details", std::move(ptd));
 
-                Json timings = Json::make_obj();
-                timings.set("prefill_ms", Json::make_num(m.prefill_ms));
-                timings.set("prefill_tok_s", Json::make_num(m.prefill_tok_s));
-                timings.set("decode_ms", Json::make_num(m.decode_ms));
-                timings.set("decode_tok_s", Json::make_num(m.decode_tok_s));
+                Json timings = make_timings_json(m);
 
                 Json resp = Json::make_obj();
                 resp.set("id", Json::make_str(cmpl_id));
@@ -2999,6 +3144,431 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                              m.prefill_tok_s, m.prefill_ms, m.decode_tok_s, full_tools.size(), fr.c_str());
             }
 
+            fpx::socket_close(cfd);
+            return;
+        }
+
+        // OpenAI Responses API endpoint (/v1/responses, used by Open WebUI "API Type: Responses" and newer SDKs!)
+        if (req.method == "POST" && (req.path == "/v1/responses" || req.path == "/responses")) {
+            Json body;
+            JsonParser jp(req.body);
+            if (!jp.parse(body) || !body.is_obj()) {
+                send_json_response(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}", cors_origin);
+                fpx::socket_close(cfd);
+                return;
+            }
+
+            // Translate Responses API payload (instructions + input + flat tools) into canonical Chat Completions JSON.
+            Json chat_req = body;
+            Json msgs = Json::make_arr();
+            if (const Json * inst = body.get("instructions"); inst && inst->is_str() && !inst->sval.empty()) {
+                Json sm = Json::make_obj();
+                sm.set("role", Json::make_str("system"));
+                sm.set("content", Json::make_str(inst->sval));
+                msgs.arr.push_back(std::move(sm));
+            }
+            if (const Json * inp = body.get("input")) {
+                if (inp->is_str()) {
+                    Json um = Json::make_obj();
+                    um.set("role", Json::make_str("user"));
+                    um.set("content", Json::make_str(inp->sval));
+                    msgs.arr.push_back(std::move(um));
+                } else if (inp->is_arr()) {
+                    for (const auto & item : inp->arr) {
+                        if (item.is_str()) {
+                            Json um = Json::make_obj();
+                            um.set("role", Json::make_str("user"));
+                            um.set("content", Json::make_str(item.sval));
+                            msgs.arr.push_back(std::move(um));
+                        } else if (item.is_obj()) {
+                            const std::string tp = item.str_or("type", "");
+                            if (tp == "function_call") {
+                                Json fn = Json::make_obj();
+                                fn.set("name", Json::make_str(item.str_or("name")));
+                                fn.set("arguments", Json::make_str(item.str_or("arguments", "{}")));
+                                Json tc = Json::make_obj();
+                                tc.set("id", Json::make_str(item.str_or("call_id", item.str_or("id"))));
+                                tc.set("type", Json::make_str("function"));
+                                tc.set("function", std::move(fn));
+                                if (!msgs.arr.empty() && msgs.arr.back().str_or("role") == "assistant" &&
+                                    msgs.arr.back().get("tool_calls") && msgs.arr.back().get("tool_calls")->is_arr()) {
+                                    Json tcs = *msgs.arr.back().get("tool_calls");
+                                    tcs.arr.push_back(std::move(tc));
+                                    msgs.arr.back().set("tool_calls", std::move(tcs));
+                                } else {
+                                    Json tcs = Json::make_arr();
+                                    tcs.arr.push_back(std::move(tc));
+                                    Json am = Json::make_obj();
+                                    am.set("role", Json::make_str("assistant"));
+                                    am.set("content", Json::make_str(""));
+                                    am.set("tool_calls", std::move(tcs));
+                                    msgs.arr.push_back(std::move(am));
+                                }
+                            } else if (tp == "function_call_output") {
+                                Json tm = Json::make_obj();
+                                tm.set("role", Json::make_str("tool"));
+                                tm.set("tool_call_id", Json::make_str(item.str_or("call_id")));
+                                tm.set("content", Json::make_str(render_content_field(item.get("output"))));
+                                msgs.arr.push_back(std::move(tm));
+                            } else if (tp == "reasoning") {
+                                continue;
+                            } else {
+                                Json m = Json::make_obj();
+                                m.set("role", Json::make_str(item.str_or("role", "user")));
+                                m.set("content", Json::make_str(render_content_field(item.get("content"))));
+                                msgs.arr.push_back(std::move(m));
+                            }
+                        }
+                    }
+                }
+            }
+            chat_req.set("messages", std::move(msgs));
+            if (const Json * rt = body.get("tools"); rt && rt->is_arr()) {
+                Json ctools = Json::make_arr();
+                for (const auto & t : rt->arr) {
+                    if (!t.is_obj()) continue;
+                    if (t.get("function") && t.get("function")->is_obj()) {
+                        ctools.arr.push_back(t);
+                    } else if (t.str_or("type") == "function" && !t.str_or("name").empty()) {
+                        Json fn = Json::make_obj();
+                        fn.set("name", Json::make_str(t.str_or("name")));
+                        if (t.get("description")) fn.set("description", *t.get("description"));
+                        if (t.get("parameters"))  fn.set("parameters",  *t.get("parameters"));
+                        Json wrapped = Json::make_obj();
+                        wrapped.set("type", Json::make_str("function"));
+                        wrapped.set("function", std::move(fn));
+                        ctools.arr.push_back(std::move(wrapped));
+                    }
+                }
+                if (!ctools.arr.empty()) chat_req.set("tools", std::move(ctools));
+            }
+
+            const std::string req_model = body.str_or("model", opts.model_alias);
+            const bool stream = body.bool_or("stream", false);
+            int max_tokens = 16384;
+            int req_mt = 0;
+            if (body.get("max_output_tokens") && body.get("max_output_tokens")->is_num()) {
+                req_mt = (int) body.int_or("max_output_tokens", 0);
+            } else if (body.get("max_tokens") && body.get("max_tokens")->is_num()) {
+                req_mt = (int) body.int_or("max_tokens", 0);
+            }
+            if (req_mt > 0) max_tokens = req_mt;
+            max_tokens = std::max(1, std::min(max_tokens, engine.max_seq_len() - 64));
+
+            const SimpleTokenizer & tok = engine.tokenizer();
+            PromptBuildResult pbr = build_chat_prompt(tok, engine.config(), tmpl_profile, chat_req);
+            if ((int) pbr.tokens.size() >= engine.max_seq_len() - 32) {
+                send_json_response(cfd, 400, "Bad Request",
+                                   "{\"error\":{\"message\":\"Prompt exceeds engine max_seq_len\"}}", cors_origin);
+                fpx::socket_close(cfd);
+                return;
+            }
+            max_tokens = std::min(max_tokens, std::max(1, engine.max_seq_len() - (int) pbr.tokens.size() - 32));
+
+            SamplingParams sp;
+            const bool is_minicpm5 = (engine.config().architecture == "minicpm5_moe");
+            const bool is_qwen38   = (engine.config().architecture == "qwen4exp");
+            const bool has_temp    = (body.get("temperature") && body.get("temperature")->is_num());
+            const double def_temp  = is_qwen38 ? (pbr.thinking_active ? 1.0 : 0.7) : 0.6;
+            const double req_temp  = body.num_or("temperature", def_temp);
+            const bool   is_zero_t = (has_temp && req_temp <= 1e-6);
+            sp.temperature        = (float) req_temp;
+            sp.top_p              = (float) body.num_or("top_p", is_zero_t ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 0.95 : 0.80) : (has_temp ? 1.0 : 0.95)));
+            sp.top_k              = (int)   body.int_or("top_k", is_zero_t ? 0   : (is_qwen38 ? 20 : (has_temp ? 0 : 20)));
+            sp.repetition_penalty = (float) body.num_or("repetition_penalty", body.num_or("repeat_penalty", 1.0));
+            sp.presence_penalty   = (float) body.num_or("presence_penalty", (has_temp || is_minicpm5) ? 0.0 : (is_qwen38 ? (pbr.thinking_active ? 0.0 : 1.5) : 1.5));
+            sp.seed               = (uint64_t) std::max<int64_t>(0, body.int_or("seed", 0));
+            sp.cache_prompt       = body.bool_or("cache_prompt", true);
+            for (int32_t sid : tmpl_profile.stop_token_ids) sp.stop_token_ids.push_back(sid);
+
+            const int32_t id_think_end = tmpl_profile.id_think_end;
+            const int32_t id_tc_start  = tmpl_profile.uses_minicpm_xml ? tok.find_token_id("<function") : tok.find_token_id("<tool_call>");
+            const int32_t id_tc_end    = tmpl_profile.uses_minicpm_xml ? tok.find_token_id("</function>") : tok.find_token_id("</tool_call>");
+            const bool has_req_tools   = (chat_req.get("tools") && chat_req.get("tools")->is_arr() && !chat_req.get("tools")->arr.empty());
+
+            const int64_t created = unix_now_s();
+            const uint64_t seq    = ++req_seq;
+            char rid_buf[64];
+            std::snprintf(rid_buf, sizeof(rid_buf), "resp_rocmfpx_%lld_%llu", (long long) created, (unsigned long long) seq);
+            const std::string resp_id = rid_buf;
+            const std::string rsn_id  = "rs_" + std::to_string(seq);
+            const std::string msg_id  = "msg_" + std::to_string(seq);
+
+            std::lock_guard<std::mutex> lk(gpu_mtx);
+            if (stream) {
+                if (!send_sse_headers(cfd, cors_origin)) { fpx::socket_close(cfd); return; }
+                bool sock_ok = true;
+                int out_idx = 0;
+                int rsn_idx = -1, msg_idx = -1;
+                std::string full_reasoning, full_content;
+                struct RespTc { int out_idx; std::string id; std::string name; std::string args; };
+                std::vector<RespTc> tcs_seen;
+
+                auto send_ev = [&](const std::string & etype, const Json & payload) -> bool {
+                    if (!sock_ok) return false;
+                    sock_ok = send_str(cfd, "event: " + etype + "\ndata: " + json_dump(payload) + "\n\n");
+                    return sock_ok;
+                };
+                {
+                    Json r0 = Json::make_obj();
+                    r0.set("id", Json::make_str(resp_id));
+                    r0.set("object", Json::make_str("response"));
+                    r0.set("created_at", Json::make_int(created));
+                    r0.set("status", Json::make_str("in_progress"));
+                    r0.set("model", Json::make_str(req_model));
+                    r0.set("output", Json::make_arr());
+                    Json ev = Json::make_obj();
+                    ev.set("type", Json::make_str("response.created"));
+                    ev.set("response", std::move(r0));
+                    (void) send_ev("response.created", ev);
+                }
+                Qwen4StreamParser parser(
+                    pbr.thinking_active, id_think_end, id_tc_start, id_tc_end, pbr.param_types,
+                    [&](const std::string & rtxt) -> bool {
+                        if (!sock_ok) return false;
+                        if (rsn_idx < 0) {
+                            rsn_idx = out_idx++;
+                            Json it = Json::make_obj();
+                            it.set("id", Json::make_str(rsn_id));
+                            it.set("type", Json::make_str("reasoning"));
+                            it.set("status", Json::make_str("in_progress"));
+                            it.set("summary", Json::make_arr());
+                            it.set("content", Json::make_arr());
+                            Json ev = Json::make_obj();
+                            ev.set("type", Json::make_str("response.output_item.added"));
+                            ev.set("output_index", Json::make_int(rsn_idx));
+                            ev.set("item", std::move(it));
+                            if (!send_ev("response.output_item.added", ev)) return false;
+                        }
+                        full_reasoning += rtxt;
+                        Json ev = Json::make_obj();
+                        ev.set("type", Json::make_str("response.reasoning_text.delta"));
+                        ev.set("item_id", Json::make_str(rsn_id));
+                        ev.set("output_index", Json::make_int(rsn_idx));
+                        ev.set("content_index", Json::make_int(0));
+                        ev.set("delta", Json::make_str(rtxt));
+                        return send_ev("response.reasoning_text.delta", ev);
+                    },
+                    [&](const std::string & ctxt) -> bool {
+                        if (!sock_ok) return false;
+                        if (msg_idx < 0) {
+                            msg_idx = out_idx++;
+                            Json it = Json::make_obj();
+                            it.set("id", Json::make_str(msg_id));
+                            it.set("type", Json::make_str("message"));
+                            it.set("status", Json::make_str("in_progress"));
+                            it.set("role", Json::make_str("assistant"));
+                            it.set("content", Json::make_arr());
+                            Json ev = Json::make_obj();
+                            ev.set("type", Json::make_str("response.output_item.added"));
+                            ev.set("output_index", Json::make_int(msg_idx));
+                            ev.set("item", std::move(it));
+                            if (!send_ev("response.output_item.added", ev)) return false;
+                            Json pt = Json::make_obj();
+                            pt.set("type", Json::make_str("output_text"));
+                            pt.set("text", Json::make_str(""));
+                            Json ev2 = Json::make_obj();
+                            ev2.set("type", Json::make_str("response.content_part.added"));
+                            ev2.set("item_id", Json::make_str(msg_id));
+                            ev2.set("output_index", Json::make_int(msg_idx));
+                            ev2.set("content_index", Json::make_int(0));
+                            ev2.set("part", std::move(pt));
+                            if (!send_ev("response.content_part.added", ev2)) return false;
+                        }
+                        full_content += ctxt;
+                        Json ev = Json::make_obj();
+                        ev.set("type", Json::make_str("response.output_text.delta"));
+                        ev.set("item_id", Json::make_str(msg_id));
+                        ev.set("output_index", Json::make_int(msg_idx));
+                        ev.set("content_index", Json::make_int(0));
+                        ev.set("delta", Json::make_str(ctxt));
+                        return send_ev("response.output_text.delta", ev);
+                    },
+                    nullptr,
+                    [&](const ToolCallDelta & td) -> bool {
+                        if (!sock_ok) return false;
+                        if (td.is_start) {
+                            int tidx = out_idx++;
+                            tcs_seen.push_back({ tidx, td.id, td.name, "" });
+                            Json it = Json::make_obj();
+                            it.set("id", Json::make_str(td.id));
+                            it.set("type", Json::make_str("function_call"));
+                            it.set("status", Json::make_str("in_progress"));
+                            it.set("call_id", Json::make_str(td.id));
+                            it.set("name", Json::make_str(td.name));
+                            it.set("arguments", Json::make_str(""));
+                            Json ev = Json::make_obj();
+                            ev.set("type", Json::make_str("response.output_item.added"));
+                            ev.set("output_index", Json::make_int(tidx));
+                            ev.set("item", std::move(it));
+                            if (!send_ev("response.output_item.added", ev)) return false;
+                        }
+                        if (!tcs_seen.empty() && !td.arguments.empty()) {
+                            auto & cur = tcs_seen.back();
+                            cur.args += td.arguments;
+                            Json ev = Json::make_obj();
+                            ev.set("type", Json::make_str("response.function_call_arguments.delta"));
+                            ev.set("item_id", Json::make_str(cur.id));
+                            ev.set("output_index", Json::make_int(cur.out_idx));
+                            ev.set("delta", Json::make_str(td.arguments));
+                            return send_ev("response.function_call_arguments.delta", ev);
+                        }
+                        return true;
+                    },
+                    tmpl_profile.uses_minicpm_xml, &tmpl_profile, has_req_tools, !pbr.thinking_active);
+
+                RunMetrics m;
+                const bool gen_ok = engine.generate_tokens(
+                    pbr.tokens, max_tokens, sp, m,
+                    [&](int32_t tid, const std::string & piece) -> bool { return parser.feed(tid, piece); },
+                    pbr.prefix_ckpt_len);
+                if (gen_ok && sock_ok) {
+                    (void) parser.finish();
+                    Json out_arr = Json::make_arr();
+                    if (rsn_idx >= 0) {
+                        Json rp = Json::make_obj();
+                        rp.set("type", Json::make_str("reasoning_text"));
+                        rp.set("text", Json::make_str(full_reasoning));
+                        Json rc = Json::make_arr(); rc.arr.push_back(std::move(rp));
+                        Json ri = Json::make_obj();
+                        ri.set("id", Json::make_str(rsn_id));
+                        ri.set("type", Json::make_str("reasoning"));
+                        ri.set("status", Json::make_str("completed"));
+                        ri.set("summary", Json::make_arr());
+                        ri.set("content", std::move(rc));
+                        out_arr.arr.push_back(std::move(ri));
+                    }
+                    if (msg_idx >= 0) {
+                        Json mp = Json::make_obj();
+                        mp.set("type", Json::make_str("output_text"));
+                        mp.set("text", Json::make_str(full_content));
+                        Json mc = Json::make_arr(); mc.arr.push_back(std::move(mp));
+                        Json mi = Json::make_obj();
+                        mi.set("id", Json::make_str(msg_id));
+                        mi.set("type", Json::make_str("message"));
+                        mi.set("status", Json::make_str("completed"));
+                        mi.set("role", Json::make_str("assistant"));
+                        mi.set("content", std::move(mc));
+                        out_arr.arr.push_back(std::move(mi));
+                    }
+                    for (const auto & tc : tcs_seen) {
+                        Json fi = Json::make_obj();
+                        fi.set("id", Json::make_str(tc.id));
+                        fi.set("type", Json::make_str("function_call"));
+                        fi.set("status", Json::make_str("completed"));
+                        fi.set("call_id", Json::make_str(tc.id));
+                        fi.set("name", Json::make_str(tc.name));
+                        fi.set("arguments", Json::make_str(tc.args));
+                        out_arr.arr.push_back(std::move(fi));
+                    }
+                    Json u = Json::make_obj();
+                    u.set("input_tokens", Json::make_int(m.prompt_tokens));
+                    u.set("output_tokens", Json::make_int(m.generated_tokens));
+                    u.set("total_tokens", Json::make_int(m.prompt_tokens + m.generated_tokens));
+                    const bool is_incomp = (m.finish_reason == "length" && parser.tool_call_count() == 0);
+                    const std::string fin_status = is_incomp ? "incomplete" : "completed";
+                    const std::string fin_ev     = is_incomp ? "response.incomplete" : "response.completed";
+                    Json fin = Json::make_obj();
+                    fin.set("id", Json::make_str(resp_id));
+                    fin.set("object", Json::make_str("response"));
+                    fin.set("created_at", Json::make_int(created));
+                    fin.set("status", Json::make_str(fin_status));
+                    if (is_incomp) {
+                        Json inc = Json::make_obj();
+                        inc.set("reason", Json::make_str("max_output_tokens"));
+                        fin.set("incomplete_details", std::move(inc));
+                    }
+                    fin.set("model", Json::make_str(req_model));
+                    fin.set("output", std::move(out_arr));
+                    fin.set("usage", std::move(u));
+                    fin.set("timings", make_timings_json(m));
+                    Json ev = Json::make_obj();
+                    ev.set("type", Json::make_str(fin_ev));
+                    ev.set("response", std::move(fin));
+                    (void) send_ev(fin_ev, ev);
+                    record_run(m, (parser.tool_call_count() > 0) ? "tool_calls" : m.finish_reason);
+                }
+            } else {
+                std::string full_reasoning, full_content;
+                std::vector<ParsedToolCall> full_tools;
+                Qwen4StreamParser parser(
+                    pbr.thinking_active, id_think_end, id_tc_start, id_tc_end, pbr.param_types,
+                    [&](const std::string & rtxt) -> bool { full_reasoning += rtxt; return true; },
+                    [&](const std::string & ctxt) -> bool { full_content   += ctxt; return true; },
+                    [&](const ParsedToolCall & tc) -> bool { full_tools.push_back(tc); return true; },
+                    nullptr, tmpl_profile.uses_minicpm_xml, &tmpl_profile, has_req_tools, !pbr.thinking_active);
+                RunMetrics m;
+                const bool gen_ok = engine.generate_tokens(
+                    pbr.tokens, max_tokens, sp, m,
+                    [&](int32_t tid, const std::string & piece) -> bool { return parser.feed(tid, piece); },
+                    pbr.prefix_ckpt_len);
+                if (!gen_ok) {
+                    send_json_response(cfd, 500, "Internal Server Error",
+                                       "{\"error\":{\"message\":\"Inference failed\"}}", cors_origin);
+                    fpx::socket_close(cfd);
+                    return;
+                }
+                (void) parser.finish();
+                Json out_arr = Json::make_arr();
+                if (!full_reasoning.empty()) {
+                    Json rp = Json::make_obj();
+                    rp.set("type", Json::make_str("reasoning_text"));
+                    rp.set("text", Json::make_str(full_reasoning));
+                    Json rc = Json::make_arr(); rc.arr.push_back(std::move(rp));
+                    Json ri = Json::make_obj();
+                    ri.set("id", Json::make_str(rsn_id));
+                    ri.set("type", Json::make_str("reasoning"));
+                    ri.set("status", Json::make_str("completed"));
+                    ri.set("summary", Json::make_arr());
+                    ri.set("content", std::move(rc));
+                    out_arr.arr.push_back(std::move(ri));
+                }
+                if (!full_content.empty() || full_tools.empty()) {
+                    Json mp = Json::make_obj();
+                    mp.set("type", Json::make_str("output_text"));
+                    mp.set("text", Json::make_str(full_content));
+                    Json mc = Json::make_arr(); mc.arr.push_back(std::move(mp));
+                    Json mi = Json::make_obj();
+                    mi.set("id", Json::make_str(msg_id));
+                    mi.set("type", Json::make_str("message"));
+                    mi.set("status", Json::make_str("completed"));
+                    mi.set("role", Json::make_str("assistant"));
+                    mi.set("content", std::move(mc));
+                    out_arr.arr.push_back(std::move(mi));
+                }
+                for (const auto & tc : full_tools) {
+                    Json fi = Json::make_obj();
+                    fi.set("id", Json::make_str(tc.id));
+                    fi.set("type", Json::make_str("function_call"));
+                    fi.set("status", Json::make_str("completed"));
+                    fi.set("call_id", Json::make_str(tc.id));
+                    fi.set("name", Json::make_str(tc.name));
+                    fi.set("arguments", Json::make_str(tc.arguments_json));
+                    out_arr.arr.push_back(std::move(fi));
+                }
+                Json u = Json::make_obj();
+                u.set("input_tokens", Json::make_int(m.prompt_tokens));
+                u.set("output_tokens", Json::make_int(m.generated_tokens));
+                u.set("total_tokens", Json::make_int(m.prompt_tokens + m.generated_tokens));
+                const bool is_incomp = (m.finish_reason == "length" && full_tools.empty());
+                Json resp = Json::make_obj();
+                resp.set("id", Json::make_str(resp_id));
+                resp.set("object", Json::make_str("response"));
+                resp.set("created_at", Json::make_int(created));
+                resp.set("status", Json::make_str(is_incomp ? "incomplete" : "completed"));
+                if (is_incomp) {
+                    Json inc = Json::make_obj();
+                    inc.set("reason", Json::make_str("max_output_tokens"));
+                    resp.set("incomplete_details", std::move(inc));
+                }
+                resp.set("model", Json::make_str(req_model));
+                resp.set("output_text", Json::make_str(full_content));
+                resp.set("output", std::move(out_arr));
+                resp.set("usage", std::move(u));
+                resp.set("timings", make_timings_json(m));
+                send_json_response(cfd, 200, "OK", json_dump(resp), cors_origin);
+                record_run(m, !full_tools.empty() ? "tool_calls" : m.finish_reason);
+            }
             fpx::socket_close(cfd);
             return;
         }

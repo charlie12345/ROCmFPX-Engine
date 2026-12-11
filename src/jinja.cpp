@@ -2246,6 +2246,21 @@ Json normalize_messages_for_jinja(const Json & messages, const std::string & tmp
             } else if (k == "content" && v.is_null()) {
                 // Keep empty string when content is null (prevents NoneType errors in simple templates)
                 nm.set(k, Json::make_str(""));
+            } else if (k == "content" && v.is_arr()) {
+                // Flatten OpenAI multimodal content part arrays ([{"type":"text","text":"..."}, {"type":"image_url",...}])
+                // into plain text so text-only chat templates never crash or dump base64 image payloads into the prompt!
+                std::string flat;
+                for (const auto & part : v.arr) {
+                    if (part.is_str()) {
+                        flat += part.sval;
+                    } else if (part.is_obj()) {
+                        const std::string tp = part.str_or("type", "");
+                        if (tp == "text" || tp == "input_text" || tp == "output_text" || tp.empty()) {
+                            flat += part.str_or("text", "");
+                        }
+                    }
+                }
+                nm.set(k, Json::make_str(std::move(flat)));
             } else {
                 nm.set(k, v);
             }
