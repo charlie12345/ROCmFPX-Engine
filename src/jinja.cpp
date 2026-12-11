@@ -1,6 +1,8 @@
 // Copyright (c) ROCmFPX-Engine contributors. MIT License.
 // Standalone, zero-dependency Jinja2 chat-template renderer for Hugging Face & GGUF LLMs.
 
+#include "win_compat.h"
+
 #include "rocmfpx/jinja.hpp"
 
 #include <algorithm>
@@ -2183,8 +2185,7 @@ private:
         if (fn == "strftime_now") {
             std::string fmt = !args.empty() ? args[0].to_string() : "%Y-%m-%d";
             std::time_t t = std::time(nullptr);
-            std::tm tm_buf{};
-            localtime_r(&t, &tm_buf);
+            std::tm tm_buf = fpx::localtime_local(t);
             char buf[256] = {};
             std::strftime(buf, sizeof(buf), fmt.c_str(), &tm_buf);
             return JVal::make_str(buf);

@@ -7,16 +7,16 @@
 #include "rocmfpx/speculative.hpp"
 #include "rocmfpx/usb4.hpp"
 
+#include "win_compat.h"
+
 #include <hip/hip_runtime.h>
-#include <fcntl.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <thread>
 #include <vector>
@@ -995,13 +995,13 @@ bool test_usb4_transport_and_hip_graph(int dev_id) {
     // Create 4 duplex socketpairs emulating 4 /dev/tbstream* channels (2 USB4 cables x 2 streams).
     std::vector<int> fds0, fds1_raw;
     for (int i = 0; i < 4; ++i) {
-        int sv[2] = { -1, -1 };
-        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        fpx::sock_t sv[2] = { (fpx::sock_t) -1, (fpx::sock_t) -1 };
+        if (fpx::make_socketpair(sv) != 0) {
             std::printf("  socketpair failed | FAIL\n");
             return false;
         }
-        fds0.push_back(sv[0]);
-        fds1_raw.push_back(sv[1]);
+        fds0.push_back((int) sv[0]);
+        fds1_raw.push_back((int) sv[1]);
     }
     // Scramble Rank 1's fd order to verify automatic cable/stream nonce reordering!
     std::vector<int> fds1 = { fds1_raw[3], fds1_raw[1], fds1_raw[2], fds1_raw[0] };
@@ -1439,11 +1439,15 @@ bool test_gqa12_dflash2_splitkv_and_gpu_topk_parity(int dev_id) {
         for (auto & x : h_q)  x = nd(rng);
         for (auto & x : h_kb) x = nd(rng);
         for (auto & x : h_vb) x = nd(rng);
+        auto f32_to_f16 = [](float x) -> uint16_t {
+            _Float16 h = (_Float16) x;
+            uint16_t u;
+            std::memcpy(&u, &h, 2);
+            return u;
+        };
         for (size_t i = 0; i < h_kc.size(); ++i) {
-            const __half hk = __float2half(nd(rng));
-            const __half hv = __float2half(nd(rng));
-            std::memcpy(&h_kc[i], &hk, 2);
-            std::memcpy(&h_vc[i], &hv, 2);
+            h_kc[i] = f32_to_f16(nd(rng));
+            h_vc[i] = f32_to_f16(nd(rng));
         }
         float * d_q = nullptr, * d_kb = nullptr, * d_vb = nullptr, * d_o_ref = nullptr, * d_o_fast = nullptr;
         uint16_t * d_kc = nullptr, * d_vc = nullptr;
@@ -1704,11 +1708,15 @@ bool test_splitkv_fa2_dflash2_graph_nvme_and_ngram12(int dev) {
         for (auto & x : h_q0) x = nd(rng);
         for (auto & x : h_k0) x = nd(rng);
         for (auto & x : h_vb) x = nd(rng);
+        auto f32_to_f16 = [](float x) -> uint16_t {
+            _Float16 h = (_Float16) x;
+            uint16_t u;
+            std::memcpy(&u, &h, 2);
+            return u;
+        };
         for (size_t i = 0; i < h_kc.size(); ++i) {
-            const __half hk = __float2half(nd(rng));
-            const __half hv = __float2half(nd(rng));
-            std::memcpy(&h_kc[i], &hk, 2);
-            std::memcpy(&h_vc[i], &hv, 2);
+            h_kc[i] = f32_to_f16(nd(rng));
+            h_vc[i] = f32_to_f16(nd(rng));
         }
 
         float * d_q = nullptr, * d_k = nullptr, * d_v = nullptr, * d_qn = nullptr, * d_kn = nullptr;
@@ -1790,8 +1798,8 @@ bool test_splitkv_fa2_dflash2_graph_nvme_and_ngram12(int dev) {
     // 3. Parallel Work-Stealing SsdRowCache + Async Background Prefetch (bit-exact across misses, dupes & evictions!)
     bool nvme_cache_ok = false;
     {
-        char tmp_path[] = "/tmp/rocmfpx_ssd_test_XXXXXX";
-        const int fd = ::mkstemp(tmp_path);
+        std::string tmp_path;
+        const int fd = fpx::make_temp_file(tmp_path);
         if (fd >= 0) {
             constexpr size_t N_ROWS = 2048;
             constexpr size_t ROW_B  = 256;
@@ -1803,7 +1811,7 @@ bool test_splitkv_fa2_dflash2_graph_nvme_and_ngram12(int dev) {
             }
             size_t wr = 0;
             while (wr < blob.size()) {
-                ssize_t n = ::write(fd, blob.data() + wr, blob.size() - wr);
+                ssize_t n = fpx::write_some(fd, blob.data() + wr, blob.size() - wr);
                 if (n <= 0) break;
                 wr += (size_t) n;
             }
@@ -1841,8 +1849,8 @@ bool test_splitkv_fa2_dflash2_graph_nvme_and_ngram12(int dev) {
                     nvme_cache_ok = ok_io && (cache.misses() > 1000) && (cache.hits() >= 1);
                 }
             }
-            ::close(fd);
-            ::unlink(tmp_path);
+            fpx::close_file(fd);
+            std::filesystem::remove(tmp_path);
         }
     }
 

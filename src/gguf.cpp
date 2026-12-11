@@ -1,16 +1,13 @@
+#include "win_compat.h"
+
 #include "rocmfpx/gguf.hpp"
 #include "rocmfpx/json.hpp"
-
-#include <dirent.h>
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <mutex>
@@ -364,10 +361,8 @@ GgufFile::~GgufFile() {
 
 void GgufFile::close() {
     for (auto & s : shards_) {
-        if (s.mmap_base && s.mmap_base != MAP_FAILED) {
-            munmap(s.mmap_base, s.map_len);
-        }
-        if (s.fd >= 0) ::close(s.fd);
+        fpx::unmap(s.mmap_base, s.map_len);
+        fpx::close_file(s.fd);
     }
     shards_.clear();
     mmap_base_ = nullptr;
@@ -385,8 +380,9 @@ static bool has_suffix(const std::string & s, const std::string & suf) {
 }
 
 static std::string dirname_of(const std::string & p) {
-    auto pos = p.find_last_of('/');
-    return (pos == std::string::npos) ? "." : p.substr(0, pos);
+    std::filesystem::path pp(p);
+    auto parent = pp.parent_path();
+    return parent.empty() ? std::string(".") : parent.string();
 }
 
 static bool read_text_file(const std::string & path, std::string & out) {
@@ -1032,26 +1028,26 @@ bool GgufFile::open(const std::string & path, bool use_mmap) {
     close();
     path_ = path;
 
-    struct stat st{};
-    if (::stat(path.c_str(), &st) != 0) {
+    std::error_code ec;
+    if (!std::filesystem::exists(std::filesystem::path(path), ec)) {
         std::fprintf(stderr, "rocmfpx: path not found: %s\n", path.c_str());
         return false;
     }
-    if (S_ISDIR(st.st_mode)) {
+    if (std::filesystem::is_directory(std::filesystem::path(path), ec)) {
         return open_safetensors(path, use_mmap);
     }
     if (has_suffix(path, ".safetensors")) {
         return open_safetensors(path, use_mmap);
     }
     // Sniff magic bytes: "GGUF" -> GGUF, otherwise try safetensors.
-    int probe = ::open(path.c_str(), O_RDONLY);
+    int probe = fpx::open_read(path.c_str());
     if (probe < 0) {
         std::fprintf(stderr, "rocmfpx: failed to open %s\n", path.c_str());
         return false;
     }
     char hdr[16] = {};
-    ssize_t nr = ::read(probe, hdr, sizeof(hdr));
-    ::close(probe);
+    ssize_t nr = fpx::read_some(probe, hdr, sizeof(hdr));
+    fpx::close_file(probe);
     if (nr >= 4 && std::memcmp(hdr, "GGUF", 4) == 0) {
         return open_gguf(path, use_mmap);
     }
@@ -1066,12 +1062,12 @@ bool GgufFile::open(const std::string & path, bool use_mmap) {
 }
 
 bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
-    struct stat st{};
-    if (::stat(path.c_str(), &st) != 0) return false;
+    std::error_code ec;
+    if (!std::filesystem::exists(std::filesystem::path(path), ec)) return false;
 
     std::vector<std::string> shard_paths;
     std::string base_dir;
-    if (S_ISDIR(st.st_mode)) {
+    if (std::filesystem::is_directory(std::filesystem::path(path), ec)) {
         base_dir = path;
         std::string idx_raw;
         if (read_text_file(base_dir + "/model.safetensors.index.json", idx_raw)) {
@@ -1090,15 +1086,13 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
             }
         }
         if (shard_paths.empty()) {
-            DIR * d = ::opendir(base_dir.c_str());
-            if (d) {
-                while (dirent * ent = ::readdir(d)) {
-                    std::string fn = ent->d_name;
-                    if (has_suffix(fn, ".safetensors")) shard_paths.push_back(base_dir + "/" + fn);
-                }
-                ::closedir(d);
-                std::sort(shard_paths.begin(), shard_paths.end());
+            std::error_code dec;
+            for (const auto & ent : std::filesystem::directory_iterator(std::filesystem::path(base_dir), dec)) {
+                if (!ent.is_regular_file()) continue;
+                const std::string fn = ent.path().filename().string();
+                if (has_suffix(fn, ".safetensors")) shard_paths.push_back(base_dir + "/" + fn);
             }
+            std::sort(shard_paths.begin(), shard_paths.end());
         }
     } else {
         base_dir = dirname_of(path);
@@ -1118,27 +1112,26 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
     for (size_t si = 0; si < shard_paths.size(); ++si) {
         ShardFile sf;
         sf.path = shard_paths[si];
-        sf.fd   = ::open(sf.path.c_str(), O_RDONLY);
+        sf.fd   = fpx::open_read(sf.path.c_str());
         if (sf.fd < 0) { close(); return false; }
-        struct stat sst{};
-        if (fstat(sf.fd, &sst) != 0 || sst.st_size < 16) { ::close(sf.fd); close(); return false; }
-        sf.file_size = (size_t) sst.st_size;
+        const int64_t sst_size = fpx::file_size(sf.fd);
+        if (sst_size < 16) { fpx::close_file(sf.fd); close(); return false; }
+        sf.file_size = (size_t) sst_size;
 
         uint64_t header_len = 0;
-        if (::pread(sf.fd, &header_len, 8, 0) != 8 || header_len < 2 || header_len > 256ull * 1024 * 1024 ||
+        if (fpx::pread_some(sf.fd, &header_len, 8, 0) != 8 || header_len < 2 || header_len > 256ull * 1024 * 1024 ||
             8 + header_len > sf.file_size) {
             std::fprintf(stderr, "rocmfpx: invalid safetensors header length in %s\n", sf.path.c_str());
-            ::close(sf.fd);
+            fpx::close_file(sf.fd);
             close();
             return false;
         }
         const uint64_t shard_data_off = 8 + header_len;
 
         sf.map_len = use_mmap ? sf.file_size : std::min<size_t>(sf.file_size, (size_t) shard_data_off);
-        sf.mmap_base = mmap(nullptr, sf.map_len, PROT_READ, MAP_PRIVATE, sf.fd, 0);
-        if (sf.mmap_base == MAP_FAILED) {
-            sf.mmap_base = nullptr;
-            ::close(sf.fd);
+        sf.mmap_base = fpx::map_read(sf.fd, sf.map_len);
+        if (!sf.mmap_base) {
+            fpx::close_file(sf.fd);
             close();
             return false;
         }
@@ -1277,7 +1270,7 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
 
     if (!use_mmap) {
         for (auto & s : shards_) {
-            if (s.mmap_base) { munmap(s.mmap_base, s.map_len); s.mmap_base = nullptr; s.map_len = 0; }
+            if (s.mmap_base) { fpx::unmap(s.mmap_base, s.map_len); s.mmap_base = nullptr; s.map_len = 0; }
         }
         mmap_base_ = nullptr;
     }
@@ -1286,25 +1279,24 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
 
 bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
     container_format_ = "gguf";
-    fd_ = ::open(path.c_str(), O_RDONLY);
+    fd_ = fpx::open_read(path.c_str());
     if (fd_ < 0) {
         std::fprintf(stderr, "rocmfpx: failed to open %s\n", path.c_str());
         return false;
     }
-    struct stat st{};
-    if (fstat(fd_, &st) != 0 || st.st_size < 24) {
-        ::close(fd_);
+    const int64_t st_size = fpx::file_size(fd_);
+    if (st_size < 24) {
+        fpx::close_file(fd_);
         fd_ = -1;
         return false;
     }
-    file_size_ = (size_t) st.st_size;
+    file_size_ = (size_t) st_size;
 
     // Always mmap header (and whole file when use_mmap == true) for fast zero-copy parsing.
     size_t map_len = use_mmap ? file_size_ : std::min<size_t>(file_size_, 128ull * 1024 * 1024);
-    mmap_base_ = mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fd_, 0);
-    if (mmap_base_ == MAP_FAILED) {
-        mmap_base_ = nullptr;
-        ::close(fd_);
+    mmap_base_ = fpx::map_read(fd_, map_len);
+    if (!mmap_base_) {
+        fpx::close_file(fd_);
         fd_ = -1;
         return false;
     }
@@ -1641,7 +1633,7 @@ bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
                          byte_level, std::move(vocab_special_flags));
 
     if (!use_mmap && mmap_base_) {
-        munmap(mmap_base_, map_len);
+        fpx::unmap(mmap_base_, map_len);
         mmap_base_ = nullptr;
         if (!shards_.empty()) { shards_[0].mmap_base = nullptr; shards_[0].map_len = 0; }
     }
@@ -1671,7 +1663,7 @@ bool GgufFile::read_slice(uint64_t abs_off, void * dst, size_t nbytes, int shard
     uint8_t * out = (uint8_t *) dst;
     size_t done = 0;
     while (done < nbytes) {
-        ssize_t n = ::pread(s.fd, out + done, nbytes - done, (off_t) (abs_off + done));
+        ssize_t n = fpx::pread_some(s.fd, out + done, nbytes - done, (int64_t) (abs_off + done));
         if (n <= 0) return false;
         done += (size_t) n;
     }

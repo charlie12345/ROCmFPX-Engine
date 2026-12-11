@@ -1,7 +1,6 @@
-#include "rocmfpx/memory.hpp"
+#include "win_compat.h"
 
-#include <fcntl.h>
-#include <unistd.h>
+#include "rocmfpx/memory.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -70,10 +69,10 @@ void SsdRowCache::start_pool(int n_threads) {
                 for (;;) {
                     const size_t j = cur_next_.fetch_add(1, std::memory_order_relaxed);
                     if (j >= cnt) break;
-                    const off_t off = (off_t) (base_offset_ + reqs[j].row_idx * row_bytes_);
+                    const int64_t off = (int64_t) (base_offset_ + reqs[j].row_idx * row_bytes_);
                     size_t done = 0;
                     while (done < row_bytes_) {
-                        ssize_t r = ::pread(fd_, reqs[j].dst + done, row_bytes_ - done, off + (off_t) done);
+                        ssize_t r = fpx::pread_some(fd_, reqs[j].dst + done, row_bytes_ - done, off + (int64_t) done);
                         if (r <= 0) break;
                         done += (size_t) r;
                     }
@@ -104,7 +103,7 @@ void SsdRowCache::start_pool(int n_threads) {
                     pf_offsets_.pop_back();
                 }
                 if (fd_ >= 0 && !scratch.empty()) {
-                    const ssize_t r = ::pread(fd_, scratch.data(), scratch.size(), (off_t) off_u);
+                    const ssize_t r = fpx::pread_some(fd_, scratch.data(), scratch.size(), (int64_t) off_u);
                     (void) r;
                 }
             }
@@ -166,10 +165,10 @@ const void * SsdRowCache::get_row(uint64_t row_idx, bool & hit) {
     }
 
     uint8_t * dst = pool_ + slot_id * row_bytes_;
-    const off_t off = (off_t) (base_offset_ + row_idx * row_bytes_);
+    const int64_t off = (int64_t) (base_offset_ + row_idx * row_bytes_);
     size_t done = 0;
     while (done < row_bytes_) {
-        ssize_t n = ::pread(fd_, dst + done, row_bytes_ - done, off + (off_t) done);
+        ssize_t n = fpx::pread_some(fd_, dst + done, row_bytes_ - done, off + (int64_t) done);
         if (n <= 0) break;
         done += (size_t) n;
     }
@@ -192,8 +191,8 @@ void SsdRowCache::prefetch_rows(const uint64_t * row_ids, size_t n) {
     }
     for (size_t i = 0; i < n; ++i) {
         if (index_.find(row_ids[i]) != index_.end()) continue;
-        const off_t off = (off_t) (base_offset_ + row_ids[i] * row_bytes_);
-        (void) ::posix_fadvise(fd_, off, (off_t) row_bytes_, POSIX_FADV_WILLNEED);
+        const int64_t off = (int64_t) (base_offset_ + row_ids[i] * row_bytes_);
+        fpx::advise_willneed(fd_, off, (int64_t) row_bytes_);
     }
 }
 
@@ -208,7 +207,7 @@ void SsdRowCache::clear(bool drop_os_pagecache) {
     hits_       = 0;
     misses_     = 0;
     if (drop_os_pagecache && fd_ >= 0) {
-        (void) ::posix_fadvise(fd_, (off_t) base_offset_, 0, POSIX_FADV_DONTNEED);
+        fpx::advise_dontneed(fd_, (int64_t) base_offset_, 0);
     }
 }
 
@@ -265,10 +264,10 @@ void SsdRowCache::get_rows_batch(const uint64_t * row_ids, size_t n, const void 
         for (;;) {
             const size_t j = cur_next_.fetch_add(1, std::memory_order_relaxed);
             if (j >= misses.size()) break;
-            const off_t off = (off_t) (base_offset_ + misses[j].row_idx * row_bytes_);
+            const int64_t off = (int64_t) (base_offset_ + misses[j].row_idx * row_bytes_);
             size_t done = 0;
             while (done < row_bytes_) {
-                ssize_t r = ::pread(fd_, misses[j].dst + done, row_bytes_ - done, off + (off_t) done);
+                ssize_t r = fpx::pread_some(fd_, misses[j].dst + done, row_bytes_ - done, off + (int64_t) done);
                 if (r <= 0) break;
                 done += (size_t) r;
             }
@@ -279,10 +278,10 @@ void SsdRowCache::get_rows_batch(const uint64_t * row_ids, size_t n, const void 
         }
     } else {
         for (const auto & m : misses) {
-            const off_t off = (off_t) (base_offset_ + m.row_idx * row_bytes_);
+            const int64_t off = (int64_t) (base_offset_ + m.row_idx * row_bytes_);
             size_t done = 0;
             while (done < row_bytes_) {
-                ssize_t r = ::pread(fd_, m.dst + done, row_bytes_ - done, off + (off_t) done);
+                ssize_t r = fpx::pread_some(fd_, m.dst + done, row_bytes_ - done, off + (int64_t) done);
                 if (r <= 0) break;
                 done += (size_t) r;
             }

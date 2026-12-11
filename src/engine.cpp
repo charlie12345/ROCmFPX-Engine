@@ -1,12 +1,13 @@
-#include "rocmfpx/engine.hpp"
+#include "win_compat.h"
 
-#include <unistd.h>
+#include "rocmfpx/engine.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <random>
@@ -163,7 +164,8 @@ bool InferenceEngine::load(const EngineOptions & opts) {
         if (!comm_.init_distributed(opts_.mem.device_ids[0], opts_.dist)) return false;
 
         if (opts_.dist.sync_model) {
-            const uint64_t have_local = (::access(opts_.model_path.c_str(), R_OK) == 0) ? 1ull : 0ull;
+            std::error_code exists_ec;
+            const uint64_t have_local = std::filesystem::exists(std::filesystem::path(opts_.model_path), exists_ec) ? 1ull : 0ull;
             uint64_t have_peer = 0;
             if (!comm_.ctrl().exchange_u64(have_local, have_peer)) {
                 std::fprintf(stderr, "rocmfpx: failed exchanging model presence flag with peer\n");

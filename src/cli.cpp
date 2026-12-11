@@ -1,13 +1,14 @@
+#include "win_compat.h"
+
 #include "rocmfpx/engine.hpp"
 #include "rocmfpx/server.hpp"
-
-#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -293,16 +294,14 @@ int main(int argc, char ** argv) {
         if (!ctx_explicit && opts.max_seq_len < 65536) opts.max_seq_len = 65536;
         if (!batch_explicit && opts.max_batch_tokens < 4096) opts.max_batch_tokens = 4096;
         if (srv_opts.model_dir.empty()) {
-            auto sl = opts.model_path.find_last_of('/');
-            srv_opts.model_dir = (sl != std::string::npos) ? opts.model_path.substr(0, sl) : ".";
+            const std::filesystem::path mp(opts.model_path);
+            srv_opts.model_dir = mp.has_parent_path() ? mp.parent_path().string() : ".";
         }
         if (srv_opts.quantizer_bin.empty()) {
-            char exe_buf[4096] = {};
-            ssize_t n = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
-            if (n > 0) {
-                std::string exe_p(exe_buf, (size_t) n);
-                auto sl = exe_p.find_last_of('/');
-                if (sl != std::string::npos) srv_opts.quantizer_bin = exe_p.substr(0, sl) + "/rocmfpx-quantize";
+            const std::string exe_p = fpx::executable_path();
+            if (!exe_p.empty()) {
+                const std::filesystem::path qbin = std::filesystem::path(exe_p).parent_path() / "rocmfpx-quantize";
+                srv_opts.quantizer_bin = qbin.string();
             }
             if (srv_opts.quantizer_bin.empty()) srv_opts.quantizer_bin = "rocmfpx-quantize";
         }
