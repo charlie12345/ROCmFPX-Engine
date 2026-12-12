@@ -5185,7 +5185,7 @@ __global__ void k_gdn_gates_sk16(const float * __restrict__ split_buf,
                                  const float * __restrict__ ssm_a,
                                  float * __restrict__ out_g,
                                  float * __restrict__ out_beta,
-                                 int64_t n_v_heads, float scale_w) {
+                                 int64_t n_v_heads, float scale_b, float scale_a) {
     const int64_t tok = blockIdx.y;
     const int64_t h   = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (h >= n_v_heads) return;
@@ -5196,22 +5196,22 @@ __global__ void k_gdn_gates_sk16(const float * __restrict__ split_buf,
         b_acc += split_buf[(tok * 16 + sk) * M + h];
         a_acc += split_buf[(tok * 16 + sk) * M + n_v_heads + h];
     }
-    const float ab = a_acc * scale_w + ssm_dt[h];
+    const float ab = a_acc * scale_a + ssm_dt[h];
     const float sp = ab > 20.0f ? ab : log1pf(__expf(ab));
     out_g[tok * n_v_heads + h]    = sp * ssm_a[h];
-    out_beta[tok * n_v_heads + h] = 1.0f / (1.0f + __expf(-(b_acc * scale_w)));
+    out_beta[tok * n_v_heads + h] = 1.0f / (1.0f + __expf(-(b_acc * scale_b)));
 }
 
 __global__ void k_gdn_gates(const float * __restrict__ alpha, const float * __restrict__ beta,
                             const float * __restrict__ ssm_dt, const float * __restrict__ ssm_a,
                             float * __restrict__ out_g, float * __restrict__ out_beta,
-                            int64_t n_tokens, int64_t n_v_heads, bool interleaved_ba) {
+                            int64_t n_tokens, int64_t n_v_heads, bool interleaved_ba, float alpha_ratio) {
     const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t tot = n_tokens * n_v_heads;
     if (idx >= tot) return;
     const int64_t tok = idx / n_v_heads;
     const int64_t h   = idx - tok * n_v_heads;
-    const float a_val = interleaved_ba ? alpha[tok * (2 * n_v_heads) + n_v_heads + h] : alpha[idx];
+    const float a_val = (interleaved_ba ? alpha[tok * (2 * n_v_heads) + n_v_heads + h] : alpha[idx]) * alpha_ratio;
     const float b_val = interleaved_ba ? beta[tok * (2 * n_v_heads) + h]              : beta[idx];
     const float ab    = a_val + ssm_dt[h];
     // Numerically stable softplus
@@ -6829,9 +6829,10 @@ __global__ void k_moe_shexp_gate_up_to_q8(const uint8_t * __restrict__ W_gate_ex
     }
 }
 
-// ZERO-ATOMIC 9-Warp MoE + Shared Expert Down (warps 0..7 = routed experts, warp 8 = shared expert!)
+// ZERO-ATOMIC Single-Wave MoE + Shared Expert Down (warps 0..N_WARPS-2 = routed experts, warp N_WARPS-1 = shared expert!)
+// N_WARPS=9 for K<=8, N_WARPS=11 for K=10 (Qwen3.8 executes all 10 experts + shexp in 1 parallel wave!), N_WARPS=16 for K>10!
 // Supports asymmetric TP (K_exp != K_sh) and mixed Q4_0_ROCMI4 / Q2_0_ROCME8 across all AMD architectures!
-template <bool routed_is_e8, bool shexp_is_e8>
+template <bool routed_is_e8, bool shexp_is_e8, int N_WARPS = 9>
 __global__ void k_moe_shexp_down_q8(const uint8_t * __restrict__ W_down_exps,
                                     const uint8_t * __restrict__ W_down_shexp,
                                     const int32_t * __restrict__ h_qs,
@@ -6844,7 +6845,8 @@ __global__ void k_moe_shexp_down_q8(const uint8_t * __restrict__ W_down_exps,
                                     float * __restrict__ Y_out,
                                     int64_t M, int64_t K_exp, int64_t K_sh, int64_t K_stride,
                                     int n_expert_used, size_t exp_byte_stride) {
-    // Grid: (M/16, 1, n_tokens), Block: (32, 9)
+    // Grid: (M/16, 1, n_tokens), Block: (32, N_WARPS)
+    constexpr int R_WARPS = N_WARPS - 1;
     const int64_t n_blocks_k_exp = K_exp / 32;
     const int64_t n_blocks_k_sh  = K_sh  / 32;
     const int64_t q_stride       = K_stride / 4;
@@ -6852,7 +6854,7 @@ __global__ void k_moe_shexp_down_q8(const uint8_t * __restrict__ W_down_exps,
     const int64_t tile  = blockIdx.x;
     const int     tok   = (int) blockIdx.z;
     const int     lane  = threadIdx.x;
-    const int     warp  = threadIdx.y; // 0..8
+    const int     warp  = threadIdx.y; // 0..N_WARPS-1
     const int     r     = lane & 15;
     const int     half  = lane >> 4;
     const int64_t row   = tile * 16 + r;
@@ -6895,9 +6897,9 @@ __global__ void k_moe_shexp_down_q8(const uint8_t * __restrict__ W_down_exps,
 
     float acc_tot = 0.0f;
     if (row < M) {
-        if (warp < 8) {
+        if (warp < R_WARPS) {
             constexpr float r_mul = routed_is_e8 ? ROCME8_SCALE_SHIFT : 1.0f;
-            for (int slot = warp; slot < n_expert_used; slot += 8) {
+            for (int slot = warp; slot < n_expert_used; slot += R_WARPS) {
                 const int tslot = tok * n_expert_used + slot;
                 const int hslot = tok * (n_expert_used + 1) + slot;
                 const int e     = topk_ids[tslot];
@@ -6920,14 +6922,228 @@ __global__ void k_moe_shexp_down_q8(const uint8_t * __restrict__ W_down_exps,
             acc_tot = acc_e * ew;
         }
     }
-    __shared__ float s_acc[9][32];
+    __shared__ float s_acc[N_WARPS][32];
     s_acc[warp][lane] = acc_tot;
     __syncthreads();
     if (warp == 0 && lane < 16 && row < M) {
         float tot = 0.0f;
 #pragma unroll
-        for (int w = 0; w < 9; ++w) tot += s_acc[w][r] + s_acc[w][r + 16];
+        for (int w = 0; w < N_WARPS; ++w) tot += s_acc[w][r] + s_acc[w][r + 16];
         Y_out[(int64_t) tok * M + row] = tot;
+    }
+}
+
+// =============================================================================
+// Zero-Sync GPU-Side Expert Deduplication + Multi-Token MoE+Shexp Verify (T=2..16)
+// Eliminates redundant Shared Expert reads (Tx -> 1x!) AND duplicate Routed Expert
+// weight reads across speculative verification tokens! 100% HIP-Graph capturable.
+// =============================================================================
+__global__ void k_moe_dedup_t16(const int32_t * __restrict__ topk_ids,
+                                int n_tokens, int n_experts, int n_expert_used,
+                                int32_t * __restrict__ uniq_eids,
+                                uint32_t * __restrict__ uniq_tmask,
+                                uint8_t * __restrict__ uniq_slots,
+                                int32_t * __restrict__ d_n_uniq) {
+    // Grid: (1), Block: (256). Preconditions: n_tokens <= 16, n_experts <= 1024, n_tokens * n_expert_used <= 256.
+    __shared__ int16_t  s_e2u[1024];
+    __shared__ int32_t  s_in_e[256];
+    __shared__ int32_t  s_eids[256];
+    __shared__ uint32_t s_tmask[256];
+    alignas(4) __shared__ uint8_t s_slots[256 * 16];
+    __shared__ int32_t  s_nu;
+
+    const int tid = (int) threadIdx.x;
+    const int n_entries = n_tokens * n_expert_used;
+    for (int i = tid; i < n_experts; i += 256) s_e2u[i] = -1;
+    if (tid < n_entries) s_in_e[tid] = topk_ids[tid];
+    __syncthreads();
+
+    if (tid == 0) {
+        int nu = 0;
+        for (int idx = 0; idx < n_entries; ++idx) {
+            const int e = s_in_e[idx];
+            if (e < 0 || e >= n_experts) continue;
+            int u = (int) s_e2u[e];
+            if (u < 0) {
+                u = nu++;
+                s_e2u[e]   = (int16_t) u;
+                s_eids[u]  = e;
+                s_tmask[u] = 0u;
+            }
+            const int tok  = idx / n_expert_used;
+            const int slot = idx - tok * n_expert_used;
+            s_tmask[u] |= (1u << tok);
+            s_slots[u * 16 + tok] = (uint8_t) slot;
+        }
+        s_nu = nu;
+        d_n_uniq[0] = nu;
+    }
+    __syncthreads();
+
+    const int nu = s_nu;
+    if (tid < nu) {
+        uniq_eids[tid]  = s_eids[tid];
+        uniq_tmask[tid] = s_tmask[tid];
+        const uint32_t * src4 = (const uint32_t *) (s_slots + tid * 16);
+        uint32_t *       dst4 = (uint32_t *) (uniq_slots + tid * 16);
+        dst4[0] = src4[0];
+        dst4[1] = src4[1];
+        dst4[2] = src4[2];
+        dst4[3] = src4[3];
+    }
+}
+
+template <bool routed_is_e8, bool shexp_is_e8, int MAX_T>
+__global__ void k_moe_dedup_gate_up_to_q8(const uint8_t * __restrict__ W_gate_exps,
+                                          const uint8_t * __restrict__ W_up_exps,
+                                          const uint8_t * __restrict__ W_gate_shexp,
+                                          const uint8_t * __restrict__ W_up_shexp,
+                                          const int32_t * __restrict__ x_qs,
+                                          const float * __restrict__ x_d,
+                                          const int32_t * __restrict__ uniq_eids,
+                                          const uint32_t * __restrict__ uniq_tmask,
+                                          const uint8_t * __restrict__ uniq_slots,
+                                          const int32_t * __restrict__ d_n_uniq,
+                                          const float * __restrict__ sc_gate_arr,
+                                          const float * __restrict__ sc_up_arr,
+                                          float sc_gate_scalar, float sc_up_scalar,
+                                          float sc_gate_shexp, float sc_up_shexp,
+                                          int32_t * __restrict__ out_qs,
+                                          float * __restrict__ out_d,
+                                          int64_t M_exp, int64_t M_sh, int64_t M_stride,
+                                          int64_t K, int n_tokens, int n_expert_used, size_t exp_byte_stride) {
+    // Grid: (M_stride/32, n_entries + 1), Block: (32, 8). u==0 is Shared Expert; u=1..n_uniq are unique routed experts!
+    const int u = (int) blockIdx.y;
+    const bool is_sh = (u == 0);
+    if (!is_sh) {
+        const int nu = d_n_uniq[0];
+        if (u > nu) return;
+    }
+    const int64_t blk_m = blockIdx.x;
+    const int64_t M_cur = is_sh ? M_sh : M_exp;
+    if (blk_m * 32 >= M_cur) return;
+
+    const int e = is_sh ? 0 : uniq_eids[u - 1];
+    const uint32_t tmask = is_sh ? ((1u << n_tokens) - 1u) : uniq_tmask[u - 1];
+    int act_tok[MAX_T];
+    int n_act = 0;
+    {
+        uint32_t m = tmask;
+        while (m && n_act < MAX_T) {
+            const int t = __ffs(m) - 1;
+            act_tok[n_act++] = t;
+            m &= (m - 1u);
+        }
+    }
+    if (n_act == 0) return;
+
+    const int64_t n_blocks_k = K / 32;
+    const int64_t xq_stride  = K / 4;
+    const int64_t xd_stride  = K / 32;
+    const int lane = (int) threadIdx.x;
+    const int warp = (int) threadIdx.y;
+    const int ti   = warp >> 2;
+    const int kw   = warp & 3;
+    const int r    = lane & 15;
+    const int half = lane >> 4;
+    const int64_t tile = blk_m * 2 + ti;
+    const int64_t row  = tile * 16 + r;
+
+    const uint8_t * wg_e = is_sh ? W_gate_shexp : (W_gate_exps + (size_t) e * exp_byte_stride);
+    const uint8_t * wu_e = is_sh ? W_up_shexp   : (W_up_exps   + (size_t) e * exp_byte_stride);
+    const bool use_e8 = is_sh ? shexp_is_e8 : routed_is_e8;
+
+    float acc_g[MAX_T];
+    float acc_u[MAX_T];
+#pragma unroll
+    for (int a = 0; a < MAX_T; ++a) { acc_g[a] = 0.0f; acc_u[a] = 0.0f; }
+
+    if (row < M_cur) {
+        if (use_e8) {
+            const int sh0 = half * 16;
+            const int sh1 = half * 16 + 8;
+            for (int64_t bk = kw; bk < n_blocks_k; bk += 4) {
+                const size_t tb_off = ((size_t) tile * (size_t) n_blocks_k + (size_t) bk) * (16 * 9);
+                const uint8_t * tbg = wg_e + tb_off;
+                const uint8_t * tbu = wu_e + tb_off;
+                const float wdg = dev_ue4m3_to_f32(tbg[128 + r]);
+                const float wdu = dev_ue4m3_to_f32(tbu[128 + r]);
+                const uint32_t sg = ((const uint32_t *) tbg)[r], ig_w = ((const uint32_t *) (tbg + 64))[r];
+                const uint32_t su = ((const uint32_t *) tbu)[r], iu_w = ((const uint32_t *) (tbu + 64))[r];
+                const int2 vg0 = dev_rocme8_unpack8((uint8_t) ((sg >> sh0) & 0xFFu), (uint8_t) ((ig_w >> sh0) & 0xFFu));
+                const int2 vg1 = dev_rocme8_unpack8((uint8_t) ((sg >> sh1) & 0xFFu), (uint8_t) ((ig_w >> sh1) & 0xFFu));
+                const int2 vu0 = dev_rocme8_unpack8((uint8_t) ((su >> sh0) & 0xFFu), (uint8_t) ((iu_w >> sh0) & 0xFFu));
+                const int2 vu1 = dev_rocme8_unpack8((uint8_t) ((su >> sh1) & 0xFFu), (uint8_t) ((iu_w >> sh1) & 0xFFu));
+                for (int a = 0; a < n_act; ++a) {
+                    const int tok = act_tok[a];
+                    const float dx = x_d[(int64_t) tok * xd_stride + bk];
+                    const int32_t * xq = x_qs + (int64_t) tok * xq_stride + bk * 8 + half * 4;
+                    const int32_t x0 = xq[0], x1 = xq[1], x2 = xq[2], x3 = xq[3];
+                    int ig = dev_sdot4(vg0.x, x0, 0); ig = dev_sdot4(vg0.y, x1, ig);
+                    ig     = dev_sdot4(vg1.x, x2, ig); ig = dev_sdot4(vg1.y, x3, ig);
+                    int iu = dev_sdot4(vu0.x, x0, 0); iu = dev_sdot4(vu0.y, x1, iu);
+                    iu     = dev_sdot4(vu1.x, x2, iu); iu = dev_sdot4(vu1.y, x3, iu);
+                    acc_g[a] += (wdg * dx) * (float) ig;
+                    acc_u[a] += (wdu * dx) * (float) iu;
+                }
+            }
+        } else {
+            for (int64_t bk = kw; bk < n_blocks_k; bk += 4) {
+                const size_t tb_off = ((size_t) tile * (size_t) n_blocks_k + (size_t) bk) * (16 * 17);
+                const uint8_t * tbg = wg_e + tb_off;
+                const uint8_t * tbu = wu_e + tb_off;
+                const float wdg = dev_ue4m3_to_f32(tbg[256 + r]);
+                const float wdu = dev_ue4m3_to_f32(tbu[256 + r]);
+                const uint32_t * qg32 = (const uint32_t *) tbg;
+                const uint32_t * qu32 = (const uint32_t *) tbu;
+                const int w0 = half * 2;
+                const int w1 = w0 + 1;
+                const int2 vg0 = dev_rocmi4_unpack_nibbles(qg32[w0 * 16 + r]);
+                const int2 vg1 = dev_rocmi4_unpack_nibbles(qg32[w1 * 16 + r]);
+                const int2 vu0 = dev_rocmi4_unpack_nibbles(qu32[w0 * 16 + r]);
+                const int2 vu1 = dev_rocmi4_unpack_nibbles(qu32[w1 * 16 + r]);
+                for (int a = 0; a < n_act; ++a) {
+                    const int tok = act_tok[a];
+                    const float dx = x_d[(int64_t) tok * xd_stride + bk];
+                    const int32_t * xq = x_qs + (int64_t) tok * xq_stride + bk * 8;
+                    const int32_t xl0 = xq[w0], xh0 = xq[w0 + 4];
+                    const int32_t xl1 = xq[w1], xh1 = xq[w1 + 4];
+                    int ig = dev_sdot4(vg0.x, xl0, 0); ig = dev_sdot4(vg0.y, xh0, ig);
+                    ig     = dev_sdot4(vg1.x, xl1, ig); ig = dev_sdot4(vg1.y, xh1, ig);
+                    int iu = dev_sdot4(vu0.x, xl0, 0); iu = dev_sdot4(vu0.y, xh0, iu);
+                    iu     = dev_sdot4(vu1.x, xl1, iu); iu = dev_sdot4(vu1.y, xh1, iu);
+                    acc_g[a] += (wdg * dx) * (float) ig;
+                    acc_u[a] += (wdu * dx) * (float) iu;
+                }
+            }
+        }
+    }
+
+    __shared__ float s_g[8][32];
+    __shared__ float s_u[8][32];
+    const float e8_mul = use_e8 ? ROCME8_SCALE_SHIFT : 1.0f;
+    const float scg = (is_sh ? sc_gate_shexp : (sc_gate_arr ? sc_gate_arr[e] : sc_gate_scalar)) * e8_mul;
+    const float scu = (is_sh ? sc_up_shexp   : (sc_up_arr   ? sc_up_arr[e]   : sc_up_scalar))   * e8_mul;
+    const int wb = (lane >> 4) * 4;
+    const int rl = lane & 15;
+
+    for (int a = 0; a < n_act; ++a) {
+        s_g[warp][lane] = acc_g[a];
+        s_u[warp][lane] = acc_u[a];
+        __syncthreads();
+        if (warp == 0) {
+            const float gv = ((s_g[wb+0][rl] + s_g[wb+0][rl+16]) + (s_g[wb+1][rl] + s_g[wb+1][rl+16]) +
+                              (s_g[wb+2][rl] + s_g[wb+2][rl+16]) + (s_g[wb+3][rl] + s_g[wb+3][rl+16])) * scg;
+            const float uv = ((s_u[wb+0][rl] + s_u[wb+0][rl+16]) + (s_u[wb+1][rl] + s_u[wb+1][rl+16]) +
+                              (s_u[wb+2][rl] + s_u[wb+2][rl+16]) + (s_u[wb+3][rl] + s_u[wb+3][rl+16])) * scu;
+            const float val = (gv / (1.0f + __expf(-gv))) * uv;
+            const int tok   = act_tok[a];
+            const int slot  = is_sh ? n_expert_used : (int) uniq_slots[(u - 1) * 16 + tok];
+            const int hslot = tok * (n_expert_used + 1) + slot;
+            const int64_t qblk = (int64_t) hslot * (M_stride / 32) + blk_m;
+            dev_warp_quant_f32_to_q8(val, lane, out_qs + qblk * 8, out_d + qblk);
+        }
+        __syncthreads();
     }
 }
 
@@ -8774,7 +8990,7 @@ __global__ void k_wmma_i8_hc_reduce_up_mix_q8_t16(const float * __restrict__ spl
                                                   float * __restrict__ out_d,
                                                   int64_t d_model, bool has_inject,
                                                   int64_t n_tokens, int SK,
-                                                  float scale_dn, float scale_up) {
+                                                  float scale_dn, float scale_up, float scale_inj) {
     // Grid: (d_model / 32), Block: (32, 8) -> 8 warps = 2 warps per HC stream c (HALF VGPRs, 2x occupancy!)
     constexpr int hc = 4;
     constexpr int lr_dim = LR_DIM;
@@ -8786,8 +9002,9 @@ __global__ void k_wmma_i8_hc_reduce_up_mix_q8_t16(const float * __restrict__ spl
     const int     warp  = threadIdx.y; // 0..7
     const int     r     = lane & 15;
     const int     h     = lane >> 4;
-    const int64_t tot_dn    = lr_dim + (has_inject ? hc : 0);
-    const float   sc_dn_eff = scale_dn * 0.25f;
+    const int64_t tot_dn     = lr_dim + (has_inject ? hc : 0);
+    const float   sc_dn_eff  = scale_dn  * 0.25f;
+    const float   sc_inj_eff = scale_inj * 0.25f;
 
     __shared__ int32_t sLoQ[n_blocks_k][16][9];
     __shared__ float   sLoD[n_blocks_k][16];
@@ -8816,7 +9033,7 @@ __global__ void k_wmma_i8_hc_reduce_up_mix_q8_t16(const float * __restrict__ spl
         for (int tok = 0; tok < n_tokens; ++tok) {
             float acc = 0.0f;
             for (int sk = 0; sk < SK; ++sk) acc += split_buf[(tok * SK + sk) * tot_dn + (lr_dim + lane)];
-            inject[tok * hc + lane] = acc * sc_dn_eff;
+            inject[tok * hc + lane] = acc * sc_inj_eff;
         }
     }
     __syncthreads();
@@ -10169,7 +10386,7 @@ __global__ void k_hc_norm(const float * __restrict__ res_hc, const float * __res
 
 __global__ void k_hc_split_silu(const float * __restrict__ lo_inj,
                                 float * __restrict__ lo, float * __restrict__ inject,
-                                int64_t n_tokens, int64_t lr_dim, int hc, bool has_inject) {
+                                int64_t n_tokens, int64_t lr_dim, int hc, bool has_inject, float inj_ratio) {
     const int64_t tok = blockIdx.y;
     const int64_t i   = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t tot = lr_dim + (has_inject ? hc : 0);
@@ -10179,7 +10396,7 @@ __global__ void k_hc_split_silu(const float * __restrict__ lo_inj,
     if (i < lr_dim) {
         lo[tok * lr_dim + i] = v / (1.0f + __expf(-v));
     } else if (has_inject) {
-        inject[tok * hc + (i - lr_dim)] = v;
+        inject[tok * hc + (i - lr_dim)] = v * inj_ratio;
     }
 }
 
@@ -10243,7 +10460,7 @@ __global__ void k_hc_norm_bf16(const float * __restrict__ res_hc, const float * 
 
 __global__ void k_hc_split_silu_bf16(const float * __restrict__ lo_inj,
                                      uint16_t * __restrict__ lo_bf16, float * __restrict__ inject,
-                                     int64_t n_tokens, int64_t lr_dim, int hc, bool has_inject) {
+                                     int64_t n_tokens, int64_t lr_dim, int hc, bool has_inject, float inj_ratio) {
     const int64_t tok = blockIdx.y;
     const int64_t i   = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t tot = lr_dim + (has_inject ? hc : 0);
@@ -10253,7 +10470,7 @@ __global__ void k_hc_split_silu_bf16(const float * __restrict__ lo_inj,
     if (i < lr_dim) {
         lo_bf16[tok * lr_dim + i] = dev_f32_to_bf16_bits(v / (1.0f + __expf(-v)));
     } else if (has_inject) {
-        inject[tok * hc + (i - lr_dim)] = v;
+        inject[tok * hc + (i - lr_dim)] = v * inj_ratio;
     }
 }
 
@@ -10452,13 +10669,14 @@ __global__ void k_hc_norm_to_q8(const float * __restrict__ res_hc, const float *
 __global__ void k_hc_reduce_split_silu_q8(const float * __restrict__ split_buf,
                                           int32_t * __restrict__ lo_qs, float * __restrict__ lo_d,
                                           float * __restrict__ inject,
-                                          int64_t lr_dim, int hc, bool has_inject, int SK, float scale_w) {
+                                          int64_t lr_dim, int hc, bool has_inject, int SK, float scale_w, float scale_inj) {
     const int64_t tok  = blockIdx.x;
     const int     lane = threadIdx.x; // 0..31
     const int     warp = threadIdx.y; // 0..7
     const int     tid  = warp * 32 + lane;
     const int64_t tot  = lr_dim + (has_inject ? hc : 0);
-    const float   sc   = scale_w / (float) hc;
+    const float   sc     = scale_w   / (float) hc;
+    const float   sc_inj = scale_inj / (float) hc;
     const int64_t nblk = lr_dim / 32;
     const int64_t bbase = tok * nblk;
 
@@ -10473,7 +10691,7 @@ __global__ void k_hc_reduce_split_silu_q8(const float * __restrict__ split_buf,
     if (has_inject && tid < hc) {
         float acc = 0.0f;
         for (int sk = 0; sk < SK; ++sk) acc += split_buf[(tok * SK + sk) * tot + (lr_dim + tid)];
-        inject[tok * hc + tid] = acc * sc;
+        inject[tok * hc + tid] = acc * sc_inj;
     }
 }
 
@@ -10825,7 +11043,7 @@ __global__ void k_hc_reduce_up_mix_q8(const float * __restrict__ split_buf,
                                       int32_t * __restrict__ out_qs,
                                       float * __restrict__ out_d,
                                       int64_t d_model, int64_t lr_dim, int hc, bool has_inject,
-                                      int64_t n_tokens, int SK, float scale_dn, float scale_up) {
+                                      int64_t n_tokens, int SK, float scale_dn, float scale_up, float scale_inj) {
     // Grid: (d_model/32, multi_t ? (n_tokens+3)/4 : 1), Block: (32, 4)
     const int64_t blk_d = blockIdx.x;
     const int64_t d0    = blk_d * 32;
@@ -10837,7 +11055,8 @@ __global__ void k_hc_reduce_up_mix_q8(const float * __restrict__ split_buf,
     const int     half  = lane >> 4;
     const int64_t n_blocks_k = lr_dim / 32;
     const int64_t tot_dn     = lr_dim + (has_inject ? hc : 0);
-    const float   sc_dn_eff  = scale_dn / (float) hc;
+    const float   sc_dn_eff  = scale_dn  / (float) hc;
+    const float   sc_inj_eff = scale_inj / (float) hc;
     constexpr int NT_MAX     = multi_t ? 4 : 1;
     constexpr size_t tile_bytes = is_q8 ? (16 * 34) : (16 * 17);
 
@@ -10857,7 +11076,7 @@ __global__ void k_hc_reduce_up_mix_q8(const float * __restrict__ split_buf,
         if (has_inject && blk_d == 0 && warp == 0 && lane < hc) {
             float acc = 0.0f;
             for (int sk = 0; sk < SK; ++sk) acc += split_buf[(tok * SK + sk) * tot_dn + (lr_dim + lane)];
-            inject[tok * hc + lane] = acc * sc_dn_eff;
+            inject[tok * hc + lane] = acc * sc_inj_eff;
         }
     }
     __syncthreads();
@@ -10979,7 +11198,7 @@ __global__ void k_hc_reduce_up_mix_q8_16w(const float * __restrict__ split_buf,
                                           int32_t * __restrict__ out_qs,
                                           float * __restrict__ out_d,
                                           int64_t d_model, bool has_inject,
-                                          int64_t n_tokens, int SK, float scale_dn, float scale_up) {
+                                          int64_t n_tokens, int SK, float scale_dn, float scale_up, float scale_inj) {
     // Grid: (d_model/32, multi_t ? (n_tokens+3)/4 : 1), Block: (32, 16)
     constexpr int hc = 4;
     constexpr int lr_dim = 256;
@@ -10992,9 +11211,10 @@ __global__ void k_hc_reduce_up_mix_q8_16w(const float * __restrict__ split_buf,
     const int     warp  = threadIdx.y; // 0..15
     const int     r     = lane & 15;
     const int     half  = lane >> 4;
-    const int64_t tot_dn    = lr_dim + (has_inject ? hc : 0);
-    const float   sc_dn_eff = scale_dn * 0.25f;
-    constexpr int NT_MAX    = multi_t ? 4 : 1;
+    const int64_t tot_dn     = lr_dim + (has_inject ? hc : 0);
+    const float   sc_dn_eff  = scale_dn  * 0.25f;
+    const float   sc_inj_eff = scale_inj * 0.25f;
+    constexpr int NT_MAX     = multi_t ? 4 : 1;
     constexpr size_t tile_bytes = is_q8 ? (16 * 34) : (16 * 17);
 
     // Phase 1: Warps 0..7 reduce all 8 K-blocks in 1 parallel step; Warp 8 writes inject!
@@ -11012,7 +11232,7 @@ __global__ void k_hc_reduce_up_mix_q8_16w(const float * __restrict__ split_buf,
         } else if (has_inject && blk_d == 0 && warp == 8 && lane < hc) {
             float acc = 0.0f;
             for (int sk = 0; sk < SK; ++sk) acc += split_buf[(tok * SK + sk) * tot_dn + (lr_dim + lane)];
-            inject[tok * hc + lane] = acc * sc_dn_eff;
+            inject[tok * hc + lane] = acc * sc_inj_eff;
         }
     }
     __syncthreads();
@@ -13354,43 +13574,99 @@ bool launch_moe_ffn(KernelContext & kctx,
 
         // ULTRA-FUSED PATH: Routed Experts + Shared Expert in 2 launches total (ZERO intermediate F32 DRAM,
         // supports pure ROCmI4, pure ROCME8, AND HYBRID-I4-E8 on single-GPU, symmetric TP, AND asymmetric TP)!
+        // For T=2..16: bit-exact deduplicated Gate+Up (1x Shared Expert + unique routed experts) + single-wave Down!
         if (fuse_shexp) {
             const int d_ff_stride = std::max(d_ff_exp, d_ff_sh);
             const bool r_gu_e8 = (W_gate_exps.type == TensorType::Q2_0_ROCME8);
             const bool r_dn_e8 = (W_down_exps.type == TensorType::Q2_0_ROCME8);
             const bool sh_e8   = (W_gate_shexp->type == TensorType::Q2_0_ROCME8);
+            static const bool no_dedup_env    = (std::getenv("ROCMFPX_NO_MOE_DEDUP") != nullptr);
+            static const bool force_dedup_env = (std::getenv("ROCMFPX_FORCE_MOE_DEDUP") != nullptr);
+            // Only deduplicate MoE Gate+Up when expected expert reuse across the verify batch is high
+            // (n_entries >= n_experts, e.g., 8-64 expert MoEs where experts are shared across multiple tokens).
+            // On ultra-sparse 512-expert MoEs (like Qwen3.8), per-token dispatch avoids the extra dedup barrier
+            // and VGPR pressure while L2/Infinity Cache already retains the small shared expert cleanly!
+            const bool high_reuse = (n_entries >= n_experts);
+            const bool use_dedup_gu =
+                (!no_dedup_env && (high_reuse || force_dedup_env) &&
+                 n_tokens >= 2 && n_tokens <= 16 && n_experts <= 1024 && n_entries <= 256 &&
+                 kctx.moe_batch_eids != nullptr && kctx.moe_batch_meta_d != nullptr &&
+                 kctx.moe_expert_offs != nullptr && kctx.moe_tile_desc != nullptr &&
+                 kctx.moe_max_tiles * 3 * sizeof(int32_t) >= (size_t) n_entries * 16);
 
-            dim3 grid_gu_sh((uint32_t) (d_ff_stride / 32), (uint32_t) (n_expert_used + 1), (uint32_t) n_tokens);
-            auto launch_gu = [&](auto r_tag, auto s_tag) {
-                hipLaunchKernelGGL((k_moe_shexp_gate_up_to_q8<decltype(r_tag)::value, decltype(s_tag)::value>),
-                    grid_gu_sh, dim3(32, 8), 0, stream,
-                    (const uint8_t *) W_gate_exps.ptr, (const uint8_t *) W_up_exps.ptr,
-                    (const uint8_t *) W_gate_shexp->ptr, (const uint8_t *) W_up_shexp->ptr,
-                    in_qs, in_d, kctx.moe_topk_ids,
-                    W_gate_exps.expert_scales_dev, W_up_exps.expert_scales_dev,
-                    W_gate_exps.tensor_scale, W_up_exps.tensor_scale,
-                    W_gate_shexp->tensor_scale, W_up_shexp->tensor_scale,
-                    h_qs, h_d, d_ff_exp, d_ff_sh, d_ff_stride, d_model, n_expert_used, gate_exp_bytes);
-            };
-            if (r_gu_e8 && sh_e8)       launch_gu(std::true_type{},  std::true_type{});
-            else if (r_gu_e8 && !sh_e8) launch_gu(std::true_type{},  std::false_type{});
-            else if (!r_gu_e8 && sh_e8) launch_gu(std::false_type{}, std::true_type{});
-            else                        launch_gu(std::false_type{}, std::false_type{});
+            if (use_dedup_gu) {
+                int32_t *  d_uniq_eids  = kctx.moe_batch_eids;
+                uint32_t * d_uniq_tmask = (uint32_t *) kctx.moe_expert_offs;
+                uint8_t *  d_uniq_slots = (uint8_t *)  kctx.moe_tile_desc;
+                int32_t *  d_n_uniq     = kctx.moe_batch_meta_d;
 
+                hipLaunchKernelGGL(k_moe_dedup_t16, dim3(1u), dim3(256u), 0, stream,
+                                   kctx.moe_topk_ids, (int) n_tokens, n_experts, n_expert_used,
+                                   d_uniq_eids, d_uniq_tmask, d_uniq_slots, d_n_uniq);
+
+                dim3 grid_gu_d((uint32_t) (d_ff_stride / 32), (uint32_t) (n_entries + 1));
+                auto dispatch_gu_dedup = [&](auto mt_tag) {
+                    constexpr int MT = decltype(mt_tag)::value;
+                    auto launch_gu_d = [&](auto r_tag, auto s_tag) {
+                        hipLaunchKernelGGL((k_moe_dedup_gate_up_to_q8<decltype(r_tag)::value, decltype(s_tag)::value, MT>),
+                            grid_gu_d, dim3(32, 8), 0, stream,
+                            (const uint8_t *) W_gate_exps.ptr, (const uint8_t *) W_up_exps.ptr,
+                            (const uint8_t *) W_gate_shexp->ptr, (const uint8_t *) W_up_shexp->ptr,
+                            in_qs, in_d, d_uniq_eids, d_uniq_tmask, d_uniq_slots, d_n_uniq,
+                            W_gate_exps.expert_scales_dev, W_up_exps.expert_scales_dev,
+                            W_gate_exps.tensor_scale, W_up_exps.tensor_scale,
+                            W_gate_shexp->tensor_scale, W_up_shexp->tensor_scale,
+                            h_qs, h_d, d_ff_exp, d_ff_sh, d_ff_stride, d_model,
+                            (int) n_tokens, n_expert_used, gate_exp_bytes);
+                    };
+                    if (r_gu_e8 && sh_e8)       launch_gu_d(std::true_type{},  std::true_type{});
+                    else if (r_gu_e8 && !sh_e8) launch_gu_d(std::true_type{},  std::false_type{});
+                    else if (!r_gu_e8 && sh_e8) launch_gu_d(std::false_type{}, std::true_type{});
+                    else                        launch_gu_d(std::false_type{}, std::false_type{});
+                };
+                if (n_tokens <= 8) dispatch_gu_dedup(std::integral_constant<int, 8>{});
+                else               dispatch_gu_dedup(std::integral_constant<int, 16>{});
+            } else {
+                dim3 grid_gu_sh((uint32_t) (d_ff_stride / 32), (uint32_t) (n_expert_used + 1), (uint32_t) n_tokens);
+                auto launch_gu = [&](auto r_tag, auto s_tag) {
+                    hipLaunchKernelGGL((k_moe_shexp_gate_up_to_q8<decltype(r_tag)::value, decltype(s_tag)::value>),
+                        grid_gu_sh, dim3(32, 8), 0, stream,
+                        (const uint8_t *) W_gate_exps.ptr, (const uint8_t *) W_up_exps.ptr,
+                        (const uint8_t *) W_gate_shexp->ptr, (const uint8_t *) W_up_shexp->ptr,
+                        in_qs, in_d, kctx.moe_topk_ids,
+                        W_gate_exps.expert_scales_dev, W_up_exps.expert_scales_dev,
+                        W_gate_exps.tensor_scale, W_up_exps.tensor_scale,
+                        W_gate_shexp->tensor_scale, W_up_shexp->tensor_scale,
+                        h_qs, h_d, d_ff_exp, d_ff_sh, d_ff_stride, d_model, n_expert_used, gate_exp_bytes);
+                };
+                if (r_gu_e8 && sh_e8)       launch_gu(std::true_type{},  std::true_type{});
+                else if (r_gu_e8 && !sh_e8) launch_gu(std::true_type{},  std::false_type{});
+                else if (!r_gu_e8 && sh_e8) launch_gu(std::false_type{}, std::true_type{});
+                else                        launch_gu(std::false_type{}, std::false_type{});
+            }
+
+            // Single-wave Down: N_WARPS=11 for 10-expert Qwen3.8 (runs all 10 experts + shexp in 1 parallel wave!),
+            // N_WARPS=9 for <=8-expert models, N_WARPS=16 for >10-expert models.
             dim3 grid_dn((uint32_t) (d_model / 16), 1u, (uint32_t) n_tokens);
-            auto launch_dn = [&](auto r_tag, auto s_tag) {
-                hipLaunchKernelGGL((k_moe_shexp_down_q8<decltype(r_tag)::value, decltype(s_tag)::value>),
-                    grid_dn, dim3(32, 9), 0, stream,
-                    (const uint8_t *) W_down_exps.ptr, (const uint8_t *) W_down_shexp->ptr,
-                    h_qs, h_d, kctx.moe_topk_ids, kctx.moe_topk_weights,
-                    kctx.d_splitk_buf, W_down_exps.expert_scales_dev,
-                    W_down_exps.tensor_scale, W_down_shexp->tensor_scale,
-                    Y_f32, d_model, d_ff_exp, d_ff_sh, d_ff_stride, n_expert_used, down_exp_bytes);
+            auto dispatch_dn = [&](auto nw_tag) {
+                constexpr int NW = decltype(nw_tag)::value;
+                auto launch_dn = [&](auto r_tag, auto s_tag) {
+                    hipLaunchKernelGGL((k_moe_shexp_down_q8<decltype(r_tag)::value, decltype(s_tag)::value, NW>),
+                        grid_dn, dim3(32, NW), 0, stream,
+                        (const uint8_t *) W_down_exps.ptr, (const uint8_t *) W_down_shexp->ptr,
+                        h_qs, h_d, kctx.moe_topk_ids, kctx.moe_topk_weights,
+                        kctx.d_splitk_buf, W_down_exps.expert_scales_dev,
+                        W_down_exps.tensor_scale, W_down_shexp->tensor_scale,
+                        Y_f32, d_model, d_ff_exp, d_ff_sh, d_ff_stride, n_expert_used, down_exp_bytes);
+                };
+                if (r_dn_e8 && sh_e8)       launch_dn(std::true_type{},  std::true_type{});
+                else if (r_dn_e8 && !sh_e8) launch_dn(std::true_type{},  std::false_type{});
+                else if (!r_dn_e8 && sh_e8) launch_dn(std::false_type{}, std::true_type{});
+                else                        launch_dn(std::false_type{}, std::false_type{});
             };
-            if (r_dn_e8 && sh_e8)       launch_dn(std::true_type{},  std::true_type{});
-            else if (r_dn_e8 && !sh_e8) launch_dn(std::true_type{},  std::false_type{});
-            else if (!r_dn_e8 && sh_e8) launch_dn(std::false_type{}, std::true_type{});
-            else                        launch_dn(std::false_type{}, std::false_type{});
+            if (n_expert_used <= 8)       dispatch_dn(std::integral_constant<int, 9>{});
+            else if (n_expert_used <= 10) dispatch_dn(std::integral_constant<int, 11>{});
+            else                          dispatch_dn(std::integral_constant<int, 16>{});
             return true;
         }
 
@@ -14481,16 +14757,16 @@ void launch_gdn_gates(const float * alpha, const float * beta,
                       const float * ssm_dt, const float * ssm_a,
                       float * out_g, float * out_beta,
                       int64_t n_tokens, int64_t n_v_heads, hipStream_t stream,
-                      bool interleaved_ba) {
+                      bool interleaved_ba, float alpha_ratio) {
     const int64_t tot = n_tokens * n_v_heads;
     hipLaunchKernelGGL(k_gdn_gates, dim3((uint32_t) ((tot + 255) / 256)), dim3(256), 0, stream,
-                       alpha, beta, ssm_dt, ssm_a, out_g, out_beta, n_tokens, n_v_heads, interleaved_ba);
+                       alpha, beta, ssm_dt, ssm_a, out_g, out_beta, n_tokens, n_v_heads, interleaved_ba, alpha_ratio);
 }
 
 bool launch_gdn_ba_gates_t1(KernelContext & kctx, const DeviceTensor & W_ba,
                             const float * X_norm, const float * ssm_dt, const float * ssm_a,
                             float * out_g, float * out_beta, int64_t n_v_heads,
-                            bool reuse_q8, hipStream_t stream, int64_t n_tokens) {
+                            bool reuse_q8, hipStream_t stream, int64_t n_tokens, float alpha_scale) {
     const int64_t K = W_ba.ne[0], M = W_ba.ne[1];
     if (n_tokens < 1 || n_tokens > 16 ||
         M != 2 * n_v_heads || (K % 32 != 0) || W_ba.tier != MemoryTier::VRAM ||
@@ -14520,8 +14796,10 @@ bool launch_gdn_ba_gates_t1(KernelContext & kctx, const DeviceTensor & W_ba,
         if (n_tokens == 1) hipLaunchKernelGGL((k_gemv_swiz_splitk_tn<false, false>), dim3(tiles_m, 16u, 1u), dim3(32, 4), 0, stream, (const uint8_t *) W_ba.ptr, kctx.q8_x_qs, kctx.q8_x_d, kctx.d_splitk_buf, M, K, 1, 16);
         else               hipLaunchKernelGGL((k_gemv_swiz_splitk_tn<false, true>),  dim3(tiles_m, 16u, gz), dim3(32, 4), 0, stream, (const uint8_t *) W_ba.ptr, kctx.q8_x_qs, kctx.q8_x_d, kctx.d_splitk_buf, M, K, n_tokens, 16);
     }
+    const float scale_b = W_ba.tensor_scale;
+    const float scale_a = (alpha_scale > 0.0f) ? alpha_scale : scale_b;
     hipLaunchKernelGGL(k_gdn_gates_sk16, dim3((uint32_t) ((n_v_heads + 31) / 32), (uint32_t) n_tokens), dim3(WAVE_SIZE), 0, stream,
-                       kctx.d_splitk_buf, ssm_dt, ssm_a, out_g, out_beta, n_v_heads, W_ba.tensor_scale);
+                       kctx.d_splitk_buf, ssm_dt, ssm_a, out_g, out_beta, n_v_heads, scale_b, scale_a);
     return true;
 }
 
@@ -14684,10 +14962,11 @@ void launch_hc_norm(const float * res_hc, const float * w_norm, float * xn,
 }
 
 void launch_hc_split_silu(const float * lo_inj, float * lo, float * inject,
-                          int64_t n_tokens, int64_t lr_dim, int hc, bool has_inject, hipStream_t stream) {
+                          int64_t n_tokens, int64_t lr_dim, int hc, bool has_inject, hipStream_t stream,
+                          float inj_ratio) {
     const int64_t tot = lr_dim + (has_inject ? hc : 0);
     dim3 grid((uint32_t) ((tot + 255) / 256), (uint32_t) n_tokens);
-    hipLaunchKernelGGL(k_hc_split_silu, grid, dim3(256), 0, stream, lo_inj, lo, inject, n_tokens, lr_dim, hc, has_inject);
+    hipLaunchKernelGGL(k_hc_split_silu, grid, dim3(256), 0, stream, lo_inj, lo, inject, n_tokens, lr_dim, hc, has_inject, inj_ratio);
 }
 
 void launch_hc_pre_mix(const float * xn, const float * gate, float * mixed,
@@ -14708,10 +14987,11 @@ bool launch_hc_mix_fast(KernelContext & kctx, const float * res_hc,
                         float * d_hc_xn, float * d_hc_lo_inj, float * d_hc_lo, float * d_hc_inject,
                         float * d_hc_gate, float * out_mixed, hipStream_t stream,
                         bool norm_q8_ready, bool norm_bf16_ready, uint16_t * out_mixed_bf16,
-                        const DeviceTensor * w_inject) {
+                        const DeviceTensor * w_inject, float inj_scale) {
     const int64_t K_dn = w_down.ne[0], M_dn = w_down.ne[1];
     const int64_t K_up = w_up.ne[0],   M_up = w_up.ne[1];
     const bool sep_inject = (!has_inject && w_inject != nullptr && w_inject->ptr != nullptr);
+    const float inj_ratio = (inj_scale > 0.0f && w_down.tensor_scale != 0.0f) ? (inj_scale / w_down.tensor_scale) : 1.0f;
 
     // 1. ULTRA-FUSED Decode & Spec-Verify HC Path (T=1..16, Q4_0_ROCMI4, Q8_0, Q6_0_ROCMFPX, & Q2_0_ROCME8 swiz):
     //    2-3 kernels when norm_q8_ready, uniform SK=7 for bit-exact T=1 vs T=2..16 parity!
@@ -14737,8 +15017,10 @@ bool launch_hc_mix_fast(KernelContext & kctx, const float * res_hc,
             }
 
             const uint32_t tiles_dn = (uint32_t) ((M_dn + 15) / 16);
-            const float sc_dn_eff = (w_down.type == TensorType::Q2_0_ROCME8) ? (w_down.tensor_scale * ROCME8_SCALE_SHIFT) : w_down.tensor_scale;
-            const float sc_up_eff = (w_up.type == TensorType::Q2_0_ROCME8)   ? (w_up.tensor_scale   * ROCME8_SCALE_SHIFT) : w_up.tensor_scale;
+            const float dn_e8_mul  = (w_down.type == TensorType::Q2_0_ROCME8) ? ROCME8_SCALE_SHIFT : 1.0f;
+            const float sc_dn_eff  = w_down.tensor_scale * dn_e8_mul;
+            const float sc_inj_eff = (inj_scale > 0.0f) ? (inj_scale * dn_e8_mul) : sc_dn_eff;
+            const float sc_up_eff  = (w_up.type == TensorType::Q2_0_ROCME8)   ? (w_up.tensor_scale * ROCME8_SCALE_SHIFT) : w_up.tensor_scale;
             if (w_down.type == TensorType::Q2_0_ROCME8) {
                 const uint32_t gz_dn = (n_tokens == 1) ? 1u : (uint32_t) ((n_tokens + 3) / 4);
                 if (n_tokens == 1) hipLaunchKernelGGL((k_gemv_rocme8_swiz_splitk_tn<false>), dim3(tiles_dn, (uint32_t) SK, 1u),    dim3(32, 4), 0, stream, (const uint8_t *) w_down.ptr, kctx.q8_x_qs, kctx.q8_x_d, kctx.d_splitk_buf, M_dn, K_dn, 1, SK);
@@ -14751,9 +15033,9 @@ bool launch_hc_mix_fast(KernelContext & kctx, const float * res_hc,
                 if (hc == 4 && (lr_dim == 256 || lr_dim == 320) && w_up.type != TensorType::Q2_0_ROCME8) {
                     auto run_wmma_hc = [&](auto lr_tag) {
                         constexpr int LRD = decltype(lr_tag)::value;
-                        if (w_up.type == TensorType::Q8_0)              hipLaunchKernelGGL((k_wmma_i8_hc_reduce_up_mix_q8_t16<1, LRD>), dim3((uint32_t) (d_model / 32)), dim3(32, 8), 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff);
-                        else if (w_up.type == TensorType::Q6_0_ROCMFPX) hipLaunchKernelGGL((k_wmma_i8_hc_reduce_up_mix_q8_t16<2, LRD>), dim3((uint32_t) (d_model / 32)), dim3(32, 8), 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff);
-                        else                                            hipLaunchKernelGGL((k_wmma_i8_hc_reduce_up_mix_q8_t16<0, LRD>), dim3((uint32_t) (d_model / 32)), dim3(32, 8), 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff);
+                        if (w_up.type == TensorType::Q8_0)              hipLaunchKernelGGL((k_wmma_i8_hc_reduce_up_mix_q8_t16<1, LRD>), dim3((uint32_t) (d_model / 32)), dim3(32, 8), 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff, sc_inj_eff);
+                        else if (w_up.type == TensorType::Q6_0_ROCMFPX) hipLaunchKernelGGL((k_wmma_i8_hc_reduce_up_mix_q8_t16<2, LRD>), dim3((uint32_t) (d_model / 32)), dim3(32, 8), 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff, sc_inj_eff);
+                        else                                            hipLaunchKernelGGL((k_wmma_i8_hc_reduce_up_mix_q8_t16<0, LRD>), dim3((uint32_t) (d_model / 32)), dim3(32, 8), 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff, sc_inj_eff);
                     };
                     if (lr_dim == 256) run_wmma_hc(std::integral_constant<int, 256>{});
                     else               run_wmma_hc(std::integral_constant<int, 320>{});
@@ -14780,26 +15062,26 @@ bool launch_hc_mix_fast(KernelContext & kctx, const float * res_hc,
                 // HIGH-OCCUPANCY 16-warp (512-thread = 4 waves/SIMD32!) LDS-fused Reduce + SiLU + HC_up + Pre-Mix + Q8!
                 dim3 blk16(32, 16);
                 if (w_up.type == TensorType::Q8_0) {
-                    if (n_tokens == 1) hipLaunchKernelGGL((k_hc_reduce_up_mix_q8_16w<true,  false>), g_up, blk16, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff);
-                    else               hipLaunchKernelGGL((k_hc_reduce_up_mix_q8_16w<true,  true>),  g_up, blk16, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff);
+                    if (n_tokens == 1) hipLaunchKernelGGL((k_hc_reduce_up_mix_q8_16w<true,  false>), g_up, blk16, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff, sc_inj_eff);
+                    else               hipLaunchKernelGGL((k_hc_reduce_up_mix_q8_16w<true,  true>),  g_up, blk16, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff, sc_inj_eff);
                 } else {
-                    if (n_tokens == 1) hipLaunchKernelGGL((k_hc_reduce_up_mix_q8_16w<false, false>), g_up, blk16, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff);
-                    else               hipLaunchKernelGGL((k_hc_reduce_up_mix_q8_16w<false, true>),  g_up, blk16, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff);
+                    if (n_tokens == 1) hipLaunchKernelGGL((k_hc_reduce_up_mix_q8_16w<false, false>), g_up, blk16, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff, sc_inj_eff);
+                    else               hipLaunchKernelGGL((k_hc_reduce_up_mix_q8_16w<false, true>),  g_up, blk16, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff, sc_inj_eff);
                 }
             } else if (lr_dim <= 256 && up_is_i4_q8) {
                 // Fused LDS-resident Reduce + SiLU + HC_up + Pre-Mix + Q8 (ZERO lo_qs DRAM, ZERO extra kernel!)
                 if (w_up.type == TensorType::Q8_0) {
-                    if (n_tokens == 1) hipLaunchKernelGGL((k_hc_reduce_up_mix_q8<true,  false>), g_up, blk, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, lr_dim, hc, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff);
-                    else               hipLaunchKernelGGL((k_hc_reduce_up_mix_q8<true,  true>),  g_up, blk, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, lr_dim, hc, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff);
+                    if (n_tokens == 1) hipLaunchKernelGGL((k_hc_reduce_up_mix_q8<true,  false>), g_up, blk, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, lr_dim, hc, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff, sc_inj_eff);
+                    else               hipLaunchKernelGGL((k_hc_reduce_up_mix_q8<true,  true>),  g_up, blk, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, lr_dim, hc, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff, sc_inj_eff);
                 } else {
-                    if (n_tokens == 1) hipLaunchKernelGGL((k_hc_reduce_up_mix_q8<false, false>), g_up, blk, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, lr_dim, hc, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff);
-                    else               hipLaunchKernelGGL((k_hc_reduce_up_mix_q8<false, true>),  g_up, blk, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, lr_dim, hc, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff);
+                    if (n_tokens == 1) hipLaunchKernelGGL((k_hc_reduce_up_mix_q8<false, false>), g_up, blk, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, lr_dim, hc, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff, sc_inj_eff);
+                    else               hipLaunchKernelGGL((k_hc_reduce_up_mix_q8<false, true>),  g_up, blk, 0, stream, kctx.d_splitk_buf, (const uint8_t *) w_up.ptr, d_hc_xn, d_hc_inject, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, lr_dim, hc, has_inject, n_tokens, SK, sc_dn_eff, sc_up_eff, sc_inj_eff);
                 }
             } else {
                 int32_t * lo_qs = kctx.q8_x_qs + 65536;
                 float *   lo_d  = kctx.q8_x_d  + 8192;
                 hipLaunchKernelGGL(k_hc_reduce_split_silu_q8, dim3((uint32_t) n_tokens), dim3(32, 8), 0, stream,
-                                   kctx.d_splitk_buf, lo_qs, lo_d, d_hc_inject, lr_dim, hc, has_inject, SK, sc_dn_eff);
+                                   kctx.d_splitk_buf, lo_qs, lo_d, d_hc_inject, lr_dim, hc, has_inject, SK, sc_dn_eff, sc_inj_eff);
                 if (w_up.type == TensorType::Q2_0_ROCME8) {
                     if (n_tokens == 1) hipLaunchKernelGGL((k_hc_up_pre_mix_rocme8_q8<false>), g_up, blk, 0, stream, (const uint8_t *) w_up.ptr, lo_qs, lo_d, d_hc_xn, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, K_up, hc, n_tokens, sc_up_eff);
                     else               hipLaunchKernelGGL((k_hc_up_pre_mix_rocme8_q8<true>),  g_up, blk, 0, stream, (const uint8_t *) w_up.ptr, lo_qs, lo_d, d_hc_xn, out_mixed, kctx.q8_x_qs, kctx.q8_x_d, d_model, K_up, hc, n_tokens, sc_up_eff);
@@ -14868,7 +15150,7 @@ bool launch_hc_mix_fast(KernelContext & kctx, const float * res_hc,
 
         const int64_t tot = lr_dim + (has_inject ? hc : 0);
         hipLaunchKernelGGL(k_hc_split_silu_bf16, dim3((uint32_t) ((tot + 255) / 256), (uint32_t) n_tokens), dim3(256), 0, stream,
-                           d_hc_lo_inj, lo_bf16, d_hc_inject, n_tokens, lr_dim, hc, has_inject);
+                           d_hc_lo_inj, lo_bf16, d_hc_inject, n_tokens, lr_dim, hc, has_inject, inj_ratio);
 
         const void * wu_bf16 = (w_up.type == TensorType::BF16 && w_up.layout == WeightLayout::GGUF_ROW_MAJOR)
                                ? w_up.ptr : (void *) kctx.bf16_weight_buf;
@@ -14910,7 +15192,7 @@ bool launch_hc_mix_fast(KernelContext & kctx, const float * res_hc,
                                 w_down.type != TensorType::BF16);
         launch_linear(kctx, wi, d_hc_xn, d_hc_inject, n_tokens, nullptr, stream, false, inj_reuse);
     }
-    launch_hc_split_silu(d_hc_lo_inj, d_hc_lo, d_hc_inject, n_tokens, lr_dim, hc, has_inject, stream);
+    launch_hc_split_silu(d_hc_lo_inj, d_hc_lo, d_hc_inject, n_tokens, lr_dim, hc, has_inject, stream, inj_ratio);
     launch_linear(kctx, w_up, d_hc_lo, d_hc_gate, n_tokens, nullptr, stream);
     launch_hc_pre_mix(d_hc_xn, d_hc_gate, out_mixed, n_tokens, d_model, hc, stream);
     if (out_mixed_bf16) {

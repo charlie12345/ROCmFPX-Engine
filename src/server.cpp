@@ -1822,9 +1822,10 @@ std::string sanitize_cors_headers(const std::string & raw) {
     return trim_ws(out);
 }
 
-void send_json_response(fpx::sock_t fd, int status, const char * reason, const std::string & body,
+bool send_json_response(fpx::sock_t fd, int status, const char * reason, const std::string & body,
                         const std::string & cors_origin = std::string(),
-                        const std::string & cors_allow_headers = std::string()) {
+                        const std::string & cors_allow_headers = std::string(),
+                        bool keep_alive = false) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << reason << "\r\n"
         << "Content-Type: application/json\r\n"
@@ -1839,13 +1840,18 @@ void send_json_response(fpx::sock_t fd, int status, const char * reason, const s
             << "Access-Control-Allow-Headers: " << hdrs << "\r\n"
             << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
     }
-    oss << "Content-Length: " << body.size() << "\r\n"
-        << "Connection: close\r\n\r\n"
-        << body;
-    (void) send_str(fd, oss.str());
+    oss << "Content-Length: " << body.size() << "\r\n";
+    if (keep_alive) {
+        oss << "Connection: keep-alive\r\n"
+            << "Keep-Alive: timeout=15, max=256\r\n\r\n";
+    } else {
+        oss << "Connection: close\r\n\r\n";
+    }
+    oss << body;
+    return send_str(fd, oss.str());
 }
 
-void send_html_response(fpx::sock_t fd, const char * html) {
+bool send_html_response(fpx::sock_t fd, const char * html, bool keep_alive = false) {
     const size_t len = std::strlen(html);
     std::ostringstream oss;
     oss << "HTTP/1.1 200 OK\r\n"
@@ -1853,11 +1859,15 @@ void send_html_response(fpx::sock_t fd, const char * html) {
         << "Cache-Control: no-cache\r\n"
         << "X-Content-Type-Options: nosniff\r\n"
         << "X-Frame-Options: DENY\r\n"
-        << "Content-Length: " << len << "\r\n"
-        << "Connection: close\r\n\r\n";
+        << "Content-Length: " << len << "\r\n";
+    if (keep_alive) {
+        oss << "Connection: keep-alive\r\n"
+            << "Keep-Alive: timeout=15, max=256\r\n\r\n";
+    } else {
+        oss << "Connection: close\r\n\r\n";
+    }
     const std::string hdr = oss.str();
-    (void) send_all(fd, hdr.data(), hdr.size());
-    (void) send_all(fd, html, len);
+    return send_all(fd, hdr.data(), hdr.size()) && send_all(fd, html, len);
 }
 
 // ============================================================================================================
@@ -2126,9 +2136,10 @@ bool send_sse_headers(fpx::sock_t fd, const std::string & cors_origin = std::str
 struct HttpRequest {
     std::string method;
     std::string path;
+    std::string http_version;
     std::unordered_map<std::string, std::string> headers; // lowercased keys
     std::string body;
-    std::string initial_rest; // buffered bytes after \r\n\r\n (for streaming uploads)
+    std::string initial_rest; // buffered bytes after \r\n\r\n (for streaming uploads / pipelining)
 };
 
 std::string to_lower_ascii(std::string s) {
@@ -2136,13 +2147,14 @@ std::string to_lower_ascii(std::string s) {
     return s;
 }
 
-bool read_http_headers(fpx::sock_t fd, HttpRequest & req) {
+bool read_http_headers(fpx::sock_t fd, HttpRequest & req, std::string & carry) {
     constexpr size_t MAX_HDR_BYTES = 64ull * 1024;
-    std::string buf;
+    std::string buf = std::move(carry);
+    carry.clear();
     buf.reserve(4096);
     char tmp[4096];
 
-    size_t hdr_end = std::string::npos;
+    size_t hdr_end = buf.find("\r\n\r\n");
     while (hdr_end == std::string::npos) {
         ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
         if (n <= 0) return false;
@@ -2159,8 +2171,9 @@ bool read_http_headers(fpx::sock_t fd, HttpRequest & req) {
     size_t sp1 = req_line.find(' ');
     size_t sp2 = (sp1 == std::string::npos) ? std::string::npos : req_line.find(' ', sp1 + 1);
     if (sp1 == std::string::npos || sp2 == std::string::npos) return false;
-    req.method = req_line.substr(0, sp1);
-    req.path   = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+    req.method       = req_line.substr(0, sp1);
+    req.path         = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+    req.http_version = trim_ws(req_line.substr(sp2 + 1));
     size_t qpos = req.path.find('?');
     if (qpos != std::string::npos) req.path.resize(qpos);
 
@@ -2178,7 +2191,7 @@ bool read_http_headers(fpx::sock_t fd, HttpRequest & req) {
     return true;
 }
 
-bool read_http_body(fpx::sock_t fd, HttpRequest & req) {
+bool read_http_body(fpx::sock_t fd, HttpRequest & req, std::string & carry) {
     constexpr size_t MAX_HDR_BYTES  = 64ull * 1024;
     constexpr size_t MAX_BODY_BYTES = 32ull * 1024 * 1024;
     char tmp[4096];
@@ -2208,10 +2221,24 @@ bool read_http_body(fpx::sock_t fd, HttpRequest & req) {
             size_t chunk_sz = (size_t) std::strtoull(raw.substr(0, crlf).c_str(), nullptr, 16);
             raw.erase(0, crlf + 2);
             if (chunk_sz == 0) {
-                // Consume final empty trailer line (\r\n) so close() does not trigger TCP RST on unread bytes.
+                // Consume final empty trailer line (\r\n) or trailing headers (\r\n\r\n) cleanly for keep-alive reuse.
                 if (raw.size() < 2) {
-                    (void) ensure_bytes(2);
+                    if (!ensure_bytes(2)) return false;
                 }
+                if (raw.compare(0, 2, "\r\n") == 0) {
+                    raw.erase(0, 2);
+                } else {
+                    size_t tr_end = raw.find("\r\n\r\n");
+                    while (tr_end == std::string::npos) {
+                        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+                        if (n <= 0) return false;
+                        raw.append(tmp, (size_t) n);
+                        if (raw.size() > MAX_HDR_BYTES) return false;
+                        tr_end = raw.find("\r\n\r\n");
+                    }
+                    raw.erase(0, tr_end + 4);
+                }
+                carry = std::move(raw);
                 break;
             }
             if (req.body.size() + chunk_sz > MAX_BODY_BYTES) return false;
@@ -2234,7 +2261,10 @@ bool read_http_body(fpx::sock_t fd, HttpRequest & req) {
         if (n <= 0) return false;
         req.body.append(tmp, (size_t) n);
     }
-    if (req.body.size() > content_len) req.body.resize(content_len);
+    if (req.body.size() > content_len) {
+        carry = req.body.substr(content_len);
+        req.body.resize(content_len);
+    }
     return true;
 }
 
@@ -2349,30 +2379,48 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
         if (recent_runs.size() > 32) recent_runs.pop_front();
     };
 
-    auto handle_client = [&](fpx::sock_t cfd) {
-        fpx::set_nodelay(cfd);
+    auto handle_one = [&](fpx::sock_t cfd, std::string & carry, bool is_reused, bool allow_ka) -> bool {
         // Override the 1-second accept timeout inherited from listen_fd on Linux so large/slow requests
-        // and Expect: 100-continue handshakes never time out prematurely!
-        fpx::set_recv_timeout(cfd, 60000);
+        // and Expect: 100-continue handshakes never time out prematurely; idle keep-alive waits up to 15s!
+        fpx::set_recv_timeout(cfd, is_reused ? 15000 : 60000);
         HttpRequest req;
-        if (!read_http_headers(cfd, req)) {
-            fpx::socket_close(cfd);
-            return;
+        if (!read_http_headers(cfd, req, carry)) {
+            return false;
+        }
+        if (is_reused) {
+            fpx::set_recv_timeout(cfd, 60000);
         }
         // Normalize trailing slash (e.g. /v1/models/ -> /v1/models)
         if (req.path.size() > 1 && req.path.back() == '/') {
             req.path.pop_back();
         }
 
+        // Determine HTTP/1.1 persistent connection eligibility (disabled for SSE, uploads, and error paths).
+        bool wants_ka = false;
+        if (allow_ka && !g_stop_server.load(std::memory_order_relaxed)) {
+            std::string conn_hdr;
+            if (auto cit = req.headers.find("connection"); cit != req.headers.end()) {
+                conn_hdr = to_lower_ascii(cit->second);
+            }
+            const bool has_close = (conn_hdr.find("close") != std::string::npos);
+            const bool has_ka    = (conn_hdr.find("keep-alive") != std::string::npos);
+            if (req.http_version == "HTTP/1.1") wants_ka = !has_close;
+            else if (req.http_version == "HTTP/1.0") wants_ka = has_ka && !has_close;
+        }
+        auto has_no_req_body = [&]() -> bool {
+            if (req.headers.count("transfer-encoding")) return false;
+            auto cl = req.headers.find("content-length");
+            return (cl == req.headers.end() || std::strtoull(cl->second.c_str(), nullptr, 10) == 0);
+        };
+
         // Cross-origin defense: block public websites from making browser CSRF/CORS calls to local/LAN engine.
         std::string cors_origin;
         auto oit = req.headers.find("origin");
         if (oit != req.headers.end() && !oit->second.empty()) {
             if (!opts.allow_public && !is_private_origin(oit->second)) {
-                send_json_response(cfd, 403, "Forbidden",
-                                   "{\"error\":{\"message\":\"Cross-origin access from public origins is blocked (LAN & Tailscale only)\"}}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 403, "Forbidden",
+                                          "{\"error\":{\"message\":\"Cross-origin access from public origins is blocked (LAN & Tailscale only)\"}}");
+                return false;
             }
             cors_origin = oit->second;
         } else if (opts.allow_public) {
@@ -2384,32 +2432,30 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             if (auto h = req.headers.find("access-control-request-headers"); h != req.headers.end()) {
                 req_hdrs = sanitize_cors_headers(h->second);
             }
-            send_json_response(cfd, 200, "OK", "{}", cors_origin, req_hdrs);
-            fpx::socket_close(cfd);
-            return;
+            const bool ka_ok = wants_ka && has_no_req_body();
+            if (ka_ok) carry = std::move(req.initial_rest);
+            return send_json_response(cfd, 200, "OK", "{}", cors_origin, req_hdrs, ka_ok) && ka_ok;
         }
 
         // Embedded Alpha Web Dashboard (served at GET / without requiring Bearer header; disabled via --no-webui)
         if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
             if (!opts.enable_webui) {
-                send_json_response(cfd, 404, "Not Found",
-                                   "{\"error\":{\"message\":\"Web Dashboard is disabled (--no-webui). OpenAI API is available at /v1 and /health.\"}}",
-                                   cors_origin);
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 404, "Not Found",
+                                          "{\"error\":{\"message\":\"Web Dashboard is disabled (--no-webui). OpenAI API is available at /v1 and /health.\"}}",
+                                          cors_origin);
+                return false;
             }
-            send_html_response(cfd, ROCMFPX_WEBUI_HTML);
-            fpx::socket_close(cfd);
-            return;
+            const bool ka_ok = wants_ka && has_no_req_body();
+            if (ka_ok) carry = std::move(req.initial_rest);
+            return send_html_response(cfd, ROCMFPX_WEBUI_HTML, ka_ok) && ka_ok;
         }
 
         // Disable all dashboard management endpoints (/api/*) when --no-webui is active
         if (!opts.enable_webui && req.path.rfind("/api/", 0) == 0) {
-            send_json_response(cfd, 404, "Not Found",
-                               "{\"error\":{\"message\":\"Web Dashboard /api endpoints are disabled (--no-webui).\"}}",
-                               cors_origin);
-            fpx::socket_close(cfd);
-            return;
+            (void) send_json_response(cfd, 404, "Not Found",
+                                      "{\"error\":{\"message\":\"Web Dashboard /api endpoints are disabled (--no-webui).\"}}",
+                                      cors_origin);
+            return false;
         }
 
         // Optional API key check
@@ -2417,9 +2463,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             auto ait = req.headers.find("authorization");
             const std::string expected = "Bearer " + opts.api_key;
             if (ait == req.headers.end() || ait->second != expected) {
-                send_json_response(cfd, 401, "Unauthorized", "{\"error\":{\"message\":\"Invalid API key\"}}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 401, "Unauthorized", "{\"error\":{\"message\":\"Invalid API key\"}}");
+                return false;
             }
         }
 
@@ -2436,32 +2481,29 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             auto sl = raw_fn.find_last_of("/\\");
             std::string fname = (sl != std::string::npos) ? raw_fn.substr(sl + 1) : raw_fn;
             if (!is_safe_rel_filename(fname)) {
-                send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Invalid filename\"}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Invalid filename\"}");
+                return false;
             }
             size_t content_len = 0;
             if (auto cl = req.headers.find("content-length"); cl != req.headers.end()) {
                 content_len = (size_t) std::strtoull(cl->second.c_str(), nullptr, 10);
             }
             if (content_len == 0) {
-                send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Missing Content-Length\"}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Missing Content-Length\"}");
+                return false;
             }
             const std::string up_dir = (opts.model_dir.empty() ? "." : opts.model_dir) + "/uploads";
             mkdir_p(up_dir);
             const std::string dst_path = up_dir + "/" + fname;
             FILE * fp = std::fopen(dst_path.c_str(), "wb");
             if (!fp) {
-                send_json_response(cfd, 500, "Internal Server Error", "{\"error\":\"Cannot open destination file\"}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 500, "Internal Server Error", "{\"error\":\"Cannot open destination file\"}");
+                return false;
             }
             size_t written = 0;
             if (!req.initial_rest.empty()) {
                 size_t w0 = std::min(req.initial_rest.size(), content_len);
-                if (std::fwrite(req.initial_rest.data(), 1, w0, fp) != w0) { std::fclose(fp); fpx::socket_close(cfd); return; }
+                if (std::fwrite(req.initial_rest.data(), 1, w0, fp) != w0) { std::fclose(fp); return false; }
                 written += w0;
             }
             std::vector<char> chunk(256 * 1024);
@@ -2474,26 +2516,22 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             }
             std::fclose(fp);
             if (written != content_len) {
-                send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Upload interrupted\"}");
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Upload interrupted\"}");
             } else {
                 Json resp = Json::make_obj();
                 resp.set("path", Json::make_str(dst_path));
                 resp.set("bytes", Json::make_int((int64_t) written));
-                send_json_response(cfd, 200, "OK", json_dump(resp));
+                (void) send_json_response(cfd, 200, "OK", json_dump(resp));
             }
-            fpx::socket_close(cfd);
-            return;
+            return false;
         }
 
-        if (!read_http_body(cfd, req)) {
-            fpx::socket_close(cfd);
-            return;
+        if (!read_http_body(cfd, req, carry)) {
+            return false;
         }
 
         if (req.method == "GET" && req.path == "/api/gpus") {
-            send_json_response(cfd, 200, "OK", json_dump(collect_gpu_telemetry()), cors_origin);
-            fpx::socket_close(cfd);
-            return;
+            return send_json_response(cfd, 200, "OK", json_dump(collect_gpu_telemetry()), cors_origin, "", wants_ka) && wants_ka;
         }
 
         if (req.method == "GET" && req.path == "/api/status") {
@@ -2534,9 +2572,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 }
             }
             st.set("recent_runs", std::move(runs));
-            send_json_response(cfd, 200, "OK", json_dump(st), cors_origin);
-            fpx::socket_close(cfd);
-            return;
+            return send_json_response(cfd, 200, "OK", json_dump(st), cors_origin, "", wants_ka) && wants_ka;
         }
 
         if (req.method == "GET" && req.path == "/api/models/local") {
@@ -2549,25 +2585,21 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             Json root = Json::make_obj();
             root.set("dirs", std::move(dirs));
             root.set("models", std::move(models));
-            send_json_response(cfd, 200, "OK", json_dump(root), cors_origin);
-            fpx::socket_close(cfd);
-            return;
+            return send_json_response(cfd, 200, "OK", json_dump(root), cors_origin, "", wants_ka) && wants_ka;
         }
 
         if (req.method == "POST" && req.path == "/api/hf/inspect") {
             Json body;
             JsonParser jp(req.body);
             if (!jp.parse(body) || !body.is_obj()) {
-                send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Invalid JSON\"}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Invalid JSON\"}");
+                return false;
             }
             std::string repo = trim_ws(body.str_or("repo_id"));
             std::string tok  = trim_ws(body.str_or("token"));
             if (!is_safe_hf_repo(repo)) {
-                send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Invalid Hugging Face repo_id (expected org/name)\"}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Invalid Hugging Face repo_id (expected org/name)\"}");
+                return false;
             }
             std::vector<std::string> cmd = { "curl", "-sS", "-f", "--max-time", "20" };
             if (!tok.empty()) { cmd.push_back("-H"); cmd.push_back("Authorization: Bearer " + tok); }
@@ -2575,16 +2607,14 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             std::string out;
             int rc = -1;
             if (!run_exec_capture(cmd, out, rc) || rc != 0) {
-                send_json_response(cfd, 502, "Bad Gateway", "{\"error\":\"Failed to fetch repo metadata from Hugging Face\"}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 502, "Bad Gateway", "{\"error\":\"Failed to fetch repo metadata from Hugging Face\"}");
+                return false;
             }
             Json meta;
             JsonParser mp(out);
             if (!mp.parse(meta) || !meta.is_obj()) {
-                send_json_response(cfd, 502, "Bad Gateway", "{\"error\":\"Malformed Hugging Face API response\"}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 502, "Bad Gateway", "{\"error\":\"Malformed Hugging Face API response\"}");
+                return false;
             }
             Json files = Json::make_arr();
             if (const Json * sibs = meta.get("siblings"); sibs && sibs->is_arr()) {
@@ -2607,27 +2637,23 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             Json resp = Json::make_obj();
             resp.set("repo_id", Json::make_str(repo));
             resp.set("files", std::move(files));
-            send_json_response(cfd, 200, "OK", json_dump(resp));
-            fpx::socket_close(cfd);
-            return;
+            return send_json_response(cfd, 200, "OK", json_dump(resp), "", "", wants_ka) && wants_ka;
         }
 
         if (req.method == "POST" && req.path == "/api/hf/download") {
             Json body;
             JsonParser jp(req.body);
             if (!jp.parse(body) || !body.is_obj()) {
-                send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Invalid JSON\"}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Invalid JSON\"}");
+                return false;
             }
             std::string repo = trim_ws(body.str_or("repo_id"));
             std::string fn   = trim_ws(body.str_or("filename"));
             std::string dest = trim_ws(body.str_or("dest_dir", opts.model_dir));
             std::string tok  = trim_ws(body.str_or("token"));
             if (!is_safe_hf_repo(repo) || !is_safe_rel_filename(fn) || dest.empty()) {
-                send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Invalid download parameters\"}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Invalid download parameters\"}");
+                return false;
             }
             mkdir_p(dest);
             auto sl = fn.find_last_of('/');
@@ -2713,18 +2739,15 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
 
             Json resp = Json::make_obj();
             resp.set("job_id", Json::make_str(job->id));
-            send_json_response(cfd, 200, "OK", json_dump(resp));
-            fpx::socket_close(cfd);
-            return;
+            return send_json_response(cfd, 200, "OK", json_dump(resp), "", "", wants_ka) && wants_ka;
         }
 
         if (req.method == "POST" && req.path == "/api/quantize") {
             Json body;
             JsonParser jp(req.body);
             if (!jp.parse(body) || !body.is_obj()) {
-                send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Invalid JSON\"}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Invalid JSON\"}");
+                return false;
             }
             const std::string in_p   = trim_ws(body.str_or("input_path"));
             const std::string out_p  = trim_ws(body.str_or("output_path"));
@@ -2732,9 +2755,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             const bool preswizzle    = body.bool_or("preswizzle", true);
             const int  hadamard      = (int) body.int_or("hadamard", 0);
             if (in_p.empty() || out_p.empty()) {
-                send_json_response(cfd, 400, "Bad Request", "{\"error\":\"input_path and output_path required\"}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":\"input_path and output_path required\"}");
+                return false;
             }
             auto job = job_mgr.create("quantize", out_p);
             const std::string qbin = opts.quantizer_bin.empty() ? "rocmfpx-quantize" : opts.quantizer_bin;
@@ -2802,9 +2824,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
 
             Json resp = Json::make_obj();
             resp.set("job_id", Json::make_str(job->id));
-            send_json_response(cfd, 200, "OK", json_dump(resp));
-            fpx::socket_close(cfd);
-            return;
+            return send_json_response(cfd, 200, "OK", json_dump(resp), "", "", wants_ka) && wants_ka;
         }
 
         // SSE live job progress stream: GET /api/jobs/<id>/stream
@@ -2813,11 +2833,10 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             std::string jid = req.path.substr(10, req.path.size() - 17);
             auto job = job_mgr.find(jid);
             if (!job) {
-                send_json_response(cfd, 404, "Not Found", "{\"error\":\"Unknown job_id\"}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 404, "Not Found", "{\"error\":\"Unknown job_id\"}");
+                return false;
             }
-            if (!send_sse_headers(cfd, cors_origin)) { fpx::socket_close(cfd); return; }
+            if (!send_sse_headers(cfd, cors_origin)) return false;
             for (;;) {
                 std::string snap = job->snapshot_json();
                 if (!send_str(cfd, "data: " + snap + "\n\n")) break;
@@ -2829,8 +2848,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 if (done) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
             }
-            fpx::socket_close(cfd);
-            return;
+            return false;
         }
 
         // Cancel running job: POST /api/jobs/<id>/cancel
@@ -2839,18 +2857,15 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             std::string jid = req.path.substr(10, req.path.size() - 17);
             auto job = job_mgr.find(jid);
             if (!job) {
-                send_json_response(cfd, 404, "Not Found", "{\"error\":\"Unknown job_id\"}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 404, "Not Found", "{\"error\":\"Unknown job_id\"}");
+                return false;
             }
             {
                 std::lock_guard<std::mutex> lk(job->mtx);
                 job->status = "cancelled";
                 if (job->child_pid != 0) fpx::terminate_process(job->child_pid);
             }
-            send_json_response(cfd, 200, "OK", "{\"status\":\"cancelled\"}");
-            fpx::socket_close(cfd);
-            return;
+            return send_json_response(cfd, 200, "OK", "{\"status\":\"cancelled\"}", "", "", wants_ka) && wants_ka;
         }
 
         if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
@@ -2858,9 +2873,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             h.set("status", Json::make_str("ok"));
             h.set("model", Json::make_str(opts.model_alias));
             h.set("max_seq_len", Json::make_num((double) engine.max_seq_len()));
-            send_json_response(cfd, 200, "OK", json_dump(h), cors_origin);
-            fpx::socket_close(cfd);
-            return;
+            return send_json_response(cfd, 200, "OK", json_dump(h), cors_origin, "", wants_ka) && wants_ka;
         }
 
         if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
@@ -2874,18 +2887,15 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             Json root = Json::make_obj();
             root.set("object", Json::make_str("list"));
             root.set("data", std::move(data));
-            send_json_response(cfd, 200, "OK", json_dump(root), cors_origin);
-            fpx::socket_close(cfd);
-            return;
+            return send_json_response(cfd, 200, "OK", json_dump(root), cors_origin, "", wants_ka) && wants_ka;
         }
 
         if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/chat/completions")) {
             Json body;
             JsonParser jp(req.body);
             if (!jp.parse(body) || !body.is_obj()) {
-                send_json_response(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}");
+                return false;
             }
 
             const std::string req_model = body.str_or("model", opts.model_alias);
@@ -2912,10 +2922,9 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             const SimpleTokenizer & tok = engine.tokenizer();
             PromptBuildResult pbr = build_chat_prompt(tok, engine.config(), tmpl_profile, body);
             if ((int) pbr.tokens.size() >= engine.max_seq_len() - 32) {
-                send_json_response(cfd, 400, "Bad Request",
-                                   "{\"error\":{\"message\":\"Prompt exceeds engine max_seq_len\"}}");
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 400, "Bad Request",
+                                          "{\"error\":{\"message\":\"Prompt exceeds engine max_seq_len\"}}");
+                return false;
             }
             const int avail = std::max(1, engine.max_seq_len() - (int) pbr.tokens.size() - 32);
             max_tokens = std::min(max_tokens, avail);
@@ -2974,12 +2983,11 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             std::lock_guard<std::mutex> lk(gpu_mtx);
 
             if (stream) {
-                if (!send_sse_headers(cfd, cors_origin)) { fpx::socket_close(cfd); return; }
+                if (!send_sse_headers(cfd, cors_origin)) return false;
                 // Opening role delta (standard OpenAI SSE convention expected by pi / OpenAI SDKs)
                 if (!send_str(cfd, make_sse_chunk(cmpl_id, created, req_model,
                                                   "{\"role\":\"assistant\",\"content\":\"\"}", nullptr))) {
-                    fpx::socket_close(cfd);
-                    return;
+                    return false;
                 }
 
                 bool sock_ok = true;
@@ -3077,10 +3085,9 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                     },
                     pbr.prefix_ckpt_len);
                 if (!gen_ok) {
-                    send_json_response(cfd, 500, "Internal Server Error",
-                                       "{\"error\":{\"message\":\"Inference failed\"}}");
-                    fpx::socket_close(cfd);
-                    return;
+                    (void) send_json_response(cfd, 500, "Internal Server Error",
+                                              "{\"error\":{\"message\":\"Inference failed\"}}");
+                    return false;
                 }
                 (void) parser.finish();
                 const std::string fr = (!full_tools.empty()) ? "tool_calls" : m.finish_reason;
@@ -3136,16 +3143,16 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 resp.set("usage", std::move(usage));
                 resp.set("timings", std::move(timings));
 
-                send_json_response(cfd, 200, "OK", json_dump(resp), cors_origin);
+                const bool sent_ok = send_json_response(cfd, 200, "OK", json_dump(resp), cors_origin, "", wants_ka);
                 record_run(m, fr);
                 std::fprintf(stderr,
                              "[HTTP] POST %s | prompt=%d (cached=%d) | gen=%d | prefill=%.0f tok/s (%.1f ms) | decode=%.1f tok/s | tools=%zu | finish=%s\n",
                              req.path.c_str(), m.prompt_tokens, m.cached_prefix_tokens, m.generated_tokens,
                              m.prefill_tok_s, m.prefill_ms, m.decode_tok_s, full_tools.size(), fr.c_str());
+                return sent_ok && wants_ka;
             }
 
-            fpx::socket_close(cfd);
-            return;
+            return false;
         }
 
         // OpenAI Responses API endpoint (/v1/responses, used by Open WebUI "API Type: Responses" and newer SDKs!)
@@ -3153,9 +3160,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             Json body;
             JsonParser jp(req.body);
             if (!jp.parse(body) || !body.is_obj()) {
-                send_json_response(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}", cors_origin);
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}", cors_origin);
+                return false;
             }
 
             // Translate Responses API payload (instructions + input + flat tools) into canonical Chat Completions JSON.
@@ -3258,10 +3264,9 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             const SimpleTokenizer & tok = engine.tokenizer();
             PromptBuildResult pbr = build_chat_prompt(tok, engine.config(), tmpl_profile, chat_req);
             if ((int) pbr.tokens.size() >= engine.max_seq_len() - 32) {
-                send_json_response(cfd, 400, "Bad Request",
-                                   "{\"error\":{\"message\":\"Prompt exceeds engine max_seq_len\"}}", cors_origin);
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 400, "Bad Request",
+                                          "{\"error\":{\"message\":\"Prompt exceeds engine max_seq_len\"}}", cors_origin);
+                return false;
             }
             max_tokens = std::min(max_tokens, std::max(1, engine.max_seq_len() - (int) pbr.tokens.size() - 32));
 
@@ -3296,7 +3301,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
 
             std::lock_guard<std::mutex> lk(gpu_mtx);
             if (stream) {
-                if (!send_sse_headers(cfd, cors_origin)) { fpx::socket_close(cfd); return; }
+                if (!send_sse_headers(cfd, cors_origin)) return false;
                 bool sock_ok = true;
                 int out_idx = 0;
                 int rsn_idx = -1, msg_idx = -1;
@@ -3503,10 +3508,9 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                     [&](int32_t tid, const std::string & piece) -> bool { return parser.feed(tid, piece); },
                     pbr.prefix_ckpt_len);
                 if (!gen_ok) {
-                    send_json_response(cfd, 500, "Internal Server Error",
-                                       "{\"error\":{\"message\":\"Inference failed\"}}", cors_origin);
-                    fpx::socket_close(cfd);
-                    return;
+                    (void) send_json_response(cfd, 500, "Internal Server Error",
+                                              "{\"error\":{\"message\":\"Inference failed\"}}", cors_origin);
+                    return false;
                 }
                 (void) parser.finish();
                 Json out_arr = Json::make_arr();
@@ -3566,11 +3570,11 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 resp.set("output", std::move(out_arr));
                 resp.set("usage", std::move(u));
                 resp.set("timings", make_timings_json(m));
-                send_json_response(cfd, 200, "OK", json_dump(resp), cors_origin);
+                const bool sent_ok = send_json_response(cfd, 200, "OK", json_dump(resp), cors_origin, "", wants_ka);
                 record_run(m, !full_tools.empty() ? "tool_calls" : m.finish_reason);
+                return sent_ok && wants_ka;
             }
-            fpx::socket_close(cfd);
-            return;
+            return false;
         }
 
         // Exact model BPE tokenizer helper (for scientific log-likelihood evaluation & token boundary alignment)
@@ -3578,9 +3582,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             Json body;
             JsonParser jp(req.body);
             if (!jp.parse(body) || !body.is_obj()) {
-                send_json_response(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}", cors_origin);
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}", cors_origin);
+                return false;
             }
             const std::string text = body.str_or("content", body.str_or("text", body.str_or("prompt", "")));
             const bool add_special = body.bool_or("add_special", false);
@@ -3591,9 +3594,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             Json out = Json::make_obj();
             out.set("tokens", std::move(arr));
             out.set("count", Json::make_num((double) ids.size()));
-            send_json_response(cfd, 200, "OK", json_dump(out), cors_origin);
-            fpx::socket_close(cfd);
-            return;
+            return send_json_response(cfd, 200, "OK", json_dump(out), cors_origin, "", wants_ka) && wants_ka;
         }
 
         // Standard OpenAI /v1/completions endpoint (supports echo=true, logprobs, max_tokens=0 for lm-evaluation-harness!)
@@ -3601,9 +3602,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             Json body;
             JsonParser jp(req.body);
             if (!jp.parse(body) || !body.is_obj()) {
-                send_json_response(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}", cors_origin);
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON body\"}}", cors_origin);
+                return false;
             }
 
             const std::string req_model = body.str_or("model", opts.model_alias);
@@ -3663,11 +3663,10 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 }
             }
             if (!prompt_ok || items.empty()) {
-                send_json_response(cfd, 400, "Bad Request",
-                                   "{\"error\":{\"message\":\"prompt must be a string, token array, or list of prompts\"}}",
-                                   cors_origin);
-                fpx::socket_close(cfd);
-                return;
+                (void) send_json_response(cfd, 400, "Bad Request",
+                                          "{\"error\":{\"message\":\"prompt must be a string, token array, or list of prompts\"}}",
+                                          cors_origin);
+                return false;
             }
             if (const Json * jef = body.get("eval_from")) {
                 if (jef->is_num()) {
@@ -3693,10 +3692,9 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             for (size_t ci = 0; ci < items.size(); ++ci) {
                 auto & pi = items[ci];
                 if ((int) pi.tokens.size() >= engine.max_seq_len() - 16) {
-                    send_json_response(cfd, 400, "Bad Request",
-                                       "{\"error\":{\"message\":\"Prompt exceeds engine max_seq_len\"}}", cors_origin);
-                    fpx::socket_close(cfd);
-                    return;
+                    (void) send_json_response(cfd, 400, "Bad Request",
+                                              "{\"error\":{\"message\":\"Prompt exceeds engine max_seq_len\"}}", cors_origin);
+                    return false;
                 }
                 total_prompt_toks += (int) pi.tokens.size();
 
@@ -3719,10 +3717,9 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                             return true;
                         });
                     if (!gok) {
-                        send_json_response(cfd, 500, "Internal Server Error",
-                                           "{\"error\":{\"message\":\"Completion generation failed\"}}", cors_origin);
-                        fpx::socket_close(cfd);
-                        return;
+                        (void) send_json_response(cfd, 500, "Internal Server Error",
+                                                  "{\"error\":{\"message\":\"Completion generation failed\"}}", cors_origin);
+                        return false;
                     }
                     total_comp_toks += m.generated_tokens;
                     finish_reason = m.finish_reason;
@@ -3737,10 +3734,9 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                     const int ef = echo ? pi.eval_from : std::max(1, (int) pi.tokens.size());
                     InferenceEngine::TokenLogprobResult lpr;
                     if (!engine.eval_token_logprobs(all_toks, ef, lpr)) {
-                        send_json_response(cfd, 500, "Internal Server Error",
-                                           "{\"error\":{\"message\":\"Logprob evaluation failed\"}}", cors_origin);
-                        fpx::socket_close(cfd);
-                        return;
+                        (void) send_json_response(cfd, 500, "Internal Server Error",
+                                                  "{\"error\":{\"message\":\"Logprob evaluation failed\"}}", cors_origin);
+                        return false;
                     }
                     const size_t start_i = echo ? 0 : pi.tokens.size();
                     Json j_toks = Json::make_arr();
@@ -3791,12 +3787,19 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             resp.set("model", Json::make_str(req_model));
             resp.set("choices", std::move(choices));
             resp.set("usage", std::move(usage));
-            send_json_response(cfd, 200, "OK", json_dump(resp), cors_origin);
-            fpx::socket_close(cfd);
-            return;
+            return send_json_response(cfd, 200, "OK", json_dump(resp), cors_origin, "", wants_ka) && wants_ka;
         }
 
-        send_json_response(cfd, 404, "Not Found", "{\"error\":{\"message\":\"Not found\"}}");
+        (void) send_json_response(cfd, 404, "Not Found", "{\"error\":{\"message\":\"Not found\"}}");
+        return false;
+    };
+
+    auto handle_client = [&](fpx::sock_t cfd) {
+        fpx::set_nodelay(cfd);
+        std::string carry;
+        for (int req_i = 0; req_i < 256 && !g_stop_server.load(std::memory_order_relaxed); ++req_i) {
+            if (!handle_one(cfd, carry, req_i > 0, req_i < 255)) break;
+        }
         fpx::socket_close(cfd);
     };
 

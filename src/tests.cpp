@@ -3082,6 +3082,267 @@ bool test_universal_architectures_and_hy4(int dev) {
     return ok;
 }
 
+bool test_dedup_multitoken_moe_shexp(int dev) {
+    std::printf("[TEST 16] Deduplicated Multi-Token MoE+Shexp Verify (T=8 & T=15, I4/E8/HYBRID, Asymmetric, HIP Graph) on GPU[%d]\n", dev);
+    if (hipSetDevice(dev) != hipSuccess) return false;
+    hipStream_t st = nullptr;
+    (void) hipStreamCreate(&st);
+    KernelContext kctx;
+    if (!kctx.init(dev, 4096ull * 1024, 16ull * 4096, st, false)) { (void) hipStreamDestroy(st); return false; }
+    if (!kctx.init_moe(16, 64, 10, 512, 512)) { kctx.destroy(); (void) hipStreamDestroy(st); return false; }
+
+    std::mt19937 rng(20261212);
+    std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+    auto rel_l2 = [](const std::vector<float> & a, const std::vector<float> & b) -> double {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double d = (double) a[i] - (double) b[i];
+            num += d * d;
+            den += (double) b[i] * (double) b[i];
+        }
+        return (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
+    };
+
+    auto make_swiz = [&](TensorType tt, int64_t M, int64_t K, int64_t E, float tscale) -> DeviceTensor {
+        const size_t rb = row_nbytes(tt, K);
+        const size_t exp_b = (size_t) M * rb;
+        std::vector<uint8_t> raw(exp_b * (size_t) E), swiz(exp_b * (size_t) E);
+        std::uniform_int_distribution<int> bdist(0, 255);
+        for (uint8_t & b : raw) b = (uint8_t) bdist(rng);
+        // Clamp UE4M3 scales to reasonable exponent range [0x28..0x58] so outputs stay well-conditioned
+        const size_t nblk = (size_t) K / 32;
+        for (int64_t e = 0; e < E; ++e) {
+            for (int64_t r = 0; r < M; ++r) {
+                uint8_t * rowp = raw.data() + (size_t) e * exp_b + (size_t) r * rb;
+                for (size_t bk = 0; bk < nblk; ++bk) {
+                    if (tt == TensorType::Q2_0_ROCME8) rowp[bk * 9 + 8] = (uint8_t) (0x38 + (bdist(rng) & 0x1F));
+                    else if (tt == TensorType::Q4_0_ROCMI4) rowp[bk * 17 + 16] = (uint8_t) (0x38 + (bdist(rng) & 0x1F));
+                }
+            }
+            MemoryManager::preswizzle_tile16(raw.data() + (size_t) e * exp_b,
+                                             swiz.data() + (size_t) e * exp_b, tt, M, K);
+        }
+        void * d_ptr = nullptr;
+        (void) hipMalloc(&d_ptr, swiz.size());
+        (void) hipMemcpy(d_ptr, swiz.data(), swiz.size(), hipMemcpyHostToDevice);
+        DeviceTensor dt{};
+        dt.ptr = d_ptr; dt.type = tt; dt.layout = WeightLayout::AMD_TILE16_SWIZ;
+        dt.tier = MemoryTier::VRAM; dt.device_id = dev;
+        dt.ne[0] = K; dt.ne[1] = M; dt.ne[2] = E; dt.ne[3] = 1;
+        dt.nbytes = swiz.size(); dt.tensor_scale = tscale;
+        return dt;
+    };
+
+    const int64_t D = 512, E = 24, K_used = 10, d_exp = 384, d_sh = 512;
+    auto run_case = [&](int64_t T, TensorType t_gu, TensorType t_dn, TensorType t_sh, bool test_graph) -> double {
+        std::vector<float> h_x((size_t) (T * D)), h_r((size_t) (E * D)), h_rs((size_t) D);
+        for (float & v : h_x)  v = ud(rng);
+        for (float & v : h_r)  v = ud(rng);
+        for (float & v : h_rs) v = ud(rng);
+        // Make several tokens share strong router overlap (realistic speculative verify!)
+        for (int64_t t = 1; t < T; ++t) {
+            if ((t & 1) == 0) {
+                for (int64_t d = 0; d < D; ++d) h_x[(size_t) t * D + d] = h_x[d] + 0.05f * ud(rng);
+            }
+        }
+        float * d_x = nullptr, * d_r = nullptr, * d_rs = nullptr, * d_yd = nullptr, * d_yr = nullptr;
+        (void) hipMalloc(&d_x,  h_x.size() * 4);
+        (void) hipMalloc(&d_r,  h_r.size() * 4);
+        (void) hipMalloc(&d_rs, h_rs.size() * 4);
+        (void) hipMalloc(&d_yd, (size_t) (T * D) * 4);
+        (void) hipMalloc(&d_yr, (size_t) (T * D) * 4);
+        (void) hipMemcpy(d_x,  h_x.data(),  h_x.size() * 4,  hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_r,  h_r.data(),  h_r.size() * 4,  hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_rs, h_rs.data(), h_rs.size() * 4, hipMemcpyHostToDevice);
+
+        DeviceTensor W_router{};
+        W_router.ptr = d_r; W_router.type = TensorType::F32; W_router.layout = WeightLayout::GGUF_ROW_MAJOR;
+        W_router.tier = MemoryTier::VRAM; W_router.ne[0] = D; W_router.ne[1] = E; W_router.tensor_scale = 1.0f;
+
+        DeviceTensor W_ge = make_swiz(t_gu, d_exp, D,     E, 0.25f);
+        DeviceTensor W_ue = make_swiz(t_gu, d_exp, D,     E, 0.25f);
+        DeviceTensor W_de = make_swiz(t_dn, D,     d_exp, E, 0.25f);
+        DeviceTensor W_gs = make_swiz(t_sh, d_sh,  D,     1, 0.25f);
+        DeviceTensor W_us = make_swiz(t_sh, d_sh,  D,     1, 0.25f);
+        DeviceTensor W_ds = make_swiz(t_sh, D,     d_sh,  1, 0.25f);
+
+        // Reference: token-by-token T=1 fused MoE+Shexp (strictly non-dedup path!)
+        for (int64_t t = 0; t < T; ++t) {
+            (void) launch_moe_ffn(kctx, W_router, W_ge, W_ue, W_de, d_x + t * D, d_yr + t * D, 1,
+                                  (int) E, (int) K_used, nullptr, nullptr, true, st, false,
+                                  &W_gs, &W_us, &W_ds, d_rs);
+        }
+
+        // Candidate: deduplicated multi-token T=2..16 path (optionally captured into a HIP Graph!)
+        bool fired = false;
+        if (test_graph) {
+            (void) hipStreamSynchronize(st);
+            hipGraph_t g = nullptr;
+            hipGraphExec_t ge = nullptr;
+            if (hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+                fired = launch_moe_ffn(kctx, W_router, W_ge, W_ue, W_de, d_x, d_yd, T,
+                                       (int) E, (int) K_used, nullptr, nullptr, true, st, false,
+                                       &W_gs, &W_us, &W_ds, d_rs);
+                if (hipStreamEndCapture(st, &g) == hipSuccess && g) {
+                    if (hipGraphInstantiate(&ge, g, nullptr, nullptr, 0) == hipSuccess && ge) {
+                        (void) hipGraphLaunch(ge, st);
+                    } else {
+                        fired = false;
+                    }
+                    (void) hipGraphDestroy(g);
+                } else {
+                    fired = false;
+                }
+            }
+            (void) hipStreamSynchronize(st);
+            if (ge) (void) hipGraphExecDestroy(ge);
+        } else {
+            fired = launch_moe_ffn(kctx, W_router, W_ge, W_ue, W_de, d_x, d_yd, T,
+                                   (int) E, (int) K_used, nullptr, nullptr, true, st, false,
+                                   &W_gs, &W_us, &W_ds, d_rs);
+            (void) hipStreamSynchronize(st);
+        }
+
+        std::vector<float> yd((size_t) (T * D)), yr((size_t) (T * D));
+        (void) hipMemcpy(yd.data(), d_yd, yd.size() * 4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(yr.data(), d_yr, yr.size() * 4, hipMemcpyDeviceToHost);
+
+        (void) hipFree(W_ge.ptr); (void) hipFree(W_ue.ptr); (void) hipFree(W_de.ptr);
+        (void) hipFree(W_gs.ptr); (void) hipFree(W_us.ptr); (void) hipFree(W_ds.ptr);
+        (void) hipFree(d_x); (void) hipFree(d_r); (void) hipFree(d_rs);
+        (void) hipFree(d_yd); (void) hipFree(d_yr);
+        return fired ? rel_l2(yd, yr) : 1.0;
+    };
+
+    const double err_t8_hyb  = run_case(8,  TensorType::Q2_0_ROCME8, TensorType::Q4_0_ROCMI4, TensorType::Q4_0_ROCMI4, true);
+    const double err_t8_e8   = run_case(8,  TensorType::Q2_0_ROCME8, TensorType::Q2_0_ROCME8, TensorType::Q2_0_ROCME8, false);
+    const double err_t8_i4   = run_case(8,  TensorType::Q4_0_ROCMI4, TensorType::Q4_0_ROCMI4, TensorType::Q4_0_ROCMI4, false);
+    const double err_t15_hyb = run_case(15, TensorType::Q2_0_ROCME8, TensorType::Q4_0_ROCMI4, TensorType::Q4_0_ROCMI4, true);
+    const double err_t15_mix = run_case(15, TensorType::Q4_0_ROCMI4, TensorType::Q2_0_ROCME8, TensorType::Q2_0_ROCME8, false);
+
+    // Also verify load-time fused HC (320+4 Q6_0_ROCMFPX distinct scales) AND fused GDN BA (24+24 Q6_0_ROCMFPX distinct scales)
+    double err_hc_inj = 1.0, err_hc_mix = 1.0, err_ba_g = 1.0, err_ba_b = 1.0;
+    {
+        const int64_t T = 8, D_hc = 256, hc = 4, lr = 320, K_hc = hc * D_hc;
+        const size_t rb_hc = row_nbytes(TensorType::Q6_0_ROCMFPX, K_hc);
+        std::uniform_int_distribution<int> bdist(0, 255);
+        auto make_raw_fp6 = [&](int64_t M, int64_t K) {
+            const size_t rb = row_nbytes(TensorType::Q6_0_ROCMFPX, K);
+            std::vector<uint8_t> raw((size_t) M * rb);
+            for (uint8_t & b : raw) b = (uint8_t) bdist(rng);
+            for (int64_t r = 0; r < M; ++r) {
+                uint8_t * rp = raw.data() + (size_t) r * rb;
+                for (int64_t bk = 0; bk < K / 32; ++bk) {
+                    rp[bk * 26 + 24] = (uint8_t) (0x38 + (bdist(rng) & 0x1F));
+                    rp[bk * 26 + 25] = (uint8_t) (0x38 + (bdist(rng) & 0x1F));
+                }
+            }
+            return raw;
+        };
+        auto raw_dn = make_raw_fp6(lr, K_hc);
+        auto raw_in = make_raw_fp6(hc, K_hc);
+        auto raw_up = make_raw_fp6(K_hc, lr);
+        std::vector<uint8_t> sw_dn(raw_dn.size()), sw_up(raw_up.size()), sw_di(raw_dn.size() + 16 * rb_hc, 0);
+        MemoryManager::preswizzle_tile16(raw_dn.data(), sw_dn.data(), TensorType::Q6_0_ROCMFPX, lr, K_hc);
+        MemoryManager::preswizzle_tile16(raw_up.data(), sw_up.data(), TensorType::Q6_0_ROCMFPX, K_hc, lr);
+        std::memcpy(sw_di.data(), sw_dn.data(), sw_dn.size());
+        MemoryManager::preswizzle_tile16(raw_in.data(), sw_di.data() + sw_dn.size(), TensorType::Q6_0_ROCMFPX, hc, K_hc);
+
+        auto upload = [&](const std::vector<uint8_t> & buf, int64_t M, int64_t K, WeightLayout lay, float sc) {
+            DeviceTensor dt{};
+            (void) hipMalloc(&dt.ptr, buf.size());
+            (void) hipMemcpy(dt.ptr, buf.data(), buf.size(), hipMemcpyHostToDevice);
+            dt.type = TensorType::Q6_0_ROCMFPX; dt.layout = lay; dt.tier = MemoryTier::VRAM;
+            dt.device_id = dev; dt.ne[0] = K; dt.ne[1] = M; dt.ne[2] = 1; dt.ne[3] = 1;
+            dt.nbytes = buf.size(); dt.tensor_scale = sc;
+            return dt;
+        };
+        const float sc_dn = 0.00032f, sc_in = 0.000078f, sc_up = 0.0011f;
+        DeviceTensor W_dn = upload(sw_dn, lr,      K_hc, WeightLayout::AMD_TILE16_SWIZ, sc_dn);
+        DeviceTensor W_in = upload(raw_in, hc,     K_hc, WeightLayout::GGUF_ROW_MAJOR,  sc_in);
+        DeviceTensor W_di = upload(sw_di, lr + hc, K_hc, WeightLayout::AMD_TILE16_SWIZ, sc_dn);
+        DeviceTensor W_up = upload(sw_up, K_hc,    lr,   WeightLayout::AMD_TILE16_SWIZ, sc_up);
+        std::vector<float> h_res((size_t) (T * K_hc)), h_wn((size_t) K_hc, 1.0f);
+        for (float & v : h_res) v = ud(rng);
+        float * d_res = nullptr, * d_wn = nullptr, * d_xn = nullptr, * d_loi = nullptr, * d_lo = nullptr;
+        float * d_inj1 = nullptr, * d_inj2 = nullptr, * d_gate = nullptr, * d_mix1 = nullptr, * d_mix2 = nullptr;
+        (void) hipMalloc(&d_res,  h_res.size() * 4); (void) hipMemcpy(d_res, h_res.data(), h_res.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMalloc(&d_wn,   h_wn.size() * 4);  (void) hipMemcpy(d_wn,  h_wn.data(),  h_wn.size() * 4,  hipMemcpyHostToDevice);
+        (void) hipMalloc(&d_xn,   h_res.size() * 4); (void) hipMalloc(&d_loi, (size_t) (T * (lr + hc)) * 4);
+        (void) hipMalloc(&d_lo,   (size_t) (T * lr) * 4); (void) hipMalloc(&d_gate, h_res.size() * 4);
+        (void) hipMalloc(&d_inj1, (size_t) (T * hc) * 4); (void) hipMalloc(&d_inj2, (size_t) (T * hc) * 4);
+        (void) hipMalloc(&d_mix1, (size_t) (T * D_hc) * 4); (void) hipMalloc(&d_mix2, (size_t) (T * D_hc) * 4);
+        DeviceTensor W_wn{}; W_wn.ptr = d_wn; W_wn.type = TensorType::F32;
+
+        launch_hc_mix_fast(kctx, d_res, W_wn, W_dn, W_up, false, T, D_hc, (int) hc, lr, 1e-6f,
+                           d_xn, d_loi, d_lo, d_inj1, d_gate, d_mix1, st, false, false, nullptr, &W_in, 0.0f);
+        launch_hc_mix_fast(kctx, d_res, W_wn, W_di, W_up, true,  T, D_hc, (int) hc, lr, 1e-6f,
+                           d_xn, d_loi, d_lo, d_inj2, d_gate, d_mix2, st, false, false, nullptr, nullptr, sc_in);
+        (void) hipStreamSynchronize(st);
+        std::vector<float> i1((size_t) (T * hc)), i2((size_t) (T * hc)), m1((size_t) (T * D_hc)), m2((size_t) (T * D_hc));
+        (void) hipMemcpy(i1.data(), d_inj1, i1.size() * 4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(i2.data(), d_inj2, i2.size() * 4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(m1.data(), d_mix1, m1.size() * 4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(m2.data(), d_mix2, m2.size() * 4, hipMemcpyDeviceToHost);
+        err_hc_inj = rel_l2(i2, i1);
+        err_hc_mix = rel_l2(m2, m1);
+
+        // Merged GDN BA (24 beta + 24 alpha Q6_0_ROCMFPX, distinct scales!)
+        const int64_t nv = 24, K_ba = 512;
+        auto raw_b = make_raw_fp6(nv, K_ba), raw_a = make_raw_fp6(nv, K_ba);
+        std::vector<uint8_t> st_ba(raw_b.size() + raw_a.size()), sw_ba(raw_b.size() + raw_a.size());
+        std::memcpy(st_ba.data(), raw_b.data(), raw_b.size());
+        std::memcpy(st_ba.data() + raw_b.size(), raw_a.data(), raw_a.size());
+        MemoryManager::preswizzle_tile16(st_ba.data(), sw_ba.data(), TensorType::Q6_0_ROCMFPX, 2 * nv, K_ba);
+        const float sc_b = 0.000051f, sc_a = 0.000049f;
+        DeviceTensor W_b  = upload(raw_b, nv,     K_ba, WeightLayout::GGUF_ROW_MAJOR,  sc_b);
+        DeviceTensor W_a  = upload(raw_a, nv,     K_ba, WeightLayout::GGUF_ROW_MAJOR,  sc_a);
+        DeviceTensor W_ba = upload(sw_ba, 2 * nv, K_ba, WeightLayout::AMD_TILE16_SWIZ, sc_b);
+        std::vector<float> hx_ba((size_t) (T * K_ba)), h_dt((size_t) nv, 0.1f), h_sa((size_t) nv, -0.5f);
+        for (float & v : hx_ba) v = ud(rng);
+        float * dx_ba = nullptr, * d_dt = nullptr, * d_sa = nullptr, * da_r = nullptr, * db_r = nullptr;
+        float * dg1 = nullptr, * db1 = nullptr, * dg2 = nullptr, * db2 = nullptr;
+        (void) hipMalloc(&dx_ba, hx_ba.size() * 4); (void) hipMemcpy(dx_ba, hx_ba.data(), hx_ba.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMalloc(&d_dt,  h_dt.size() * 4);  (void) hipMemcpy(d_dt,  h_dt.data(),  h_dt.size() * 4,  hipMemcpyHostToDevice);
+        (void) hipMalloc(&d_sa,  h_sa.size() * 4);  (void) hipMemcpy(d_sa,  h_sa.data(),  h_sa.size() * 4,  hipMemcpyHostToDevice);
+        (void) hipMalloc(&da_r, (size_t) (T * nv) * 4); (void) hipMalloc(&db_r, (size_t) (T * nv) * 4);
+        (void) hipMalloc(&dg1,  (size_t) (T * nv) * 4); (void) hipMalloc(&db1,  (size_t) (T * nv) * 4);
+        (void) hipMalloc(&dg2,  (size_t) (T * nv) * 4); (void) hipMalloc(&db2,  (size_t) (T * nv) * 4);
+        launch_linear(kctx, W_a, dx_ba, da_r, T, nullptr, st, false, false);
+        launch_linear(kctx, W_b, dx_ba, db_r, T, nullptr, st, false, true);
+        launch_gdn_gates(da_r, db_r, d_dt, d_sa, dg1, db1, T, nv, st, false);
+        const bool ba_ok = launch_gdn_ba_gates_t1(kctx, W_ba, dx_ba, d_dt, d_sa, dg2, db2, nv, false, st, T, sc_a);
+        (void) hipStreamSynchronize(st);
+        std::vector<float> g1((size_t) (T * nv)), g2((size_t) (T * nv)), b1((size_t) (T * nv)), b2((size_t) (T * nv));
+        (void) hipMemcpy(g1.data(), dg1, g1.size() * 4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(g2.data(), dg2, g2.size() * 4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(b1.data(), db1, b1.size() * 4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(b2.data(), db2, b2.size() * 4, hipMemcpyDeviceToHost);
+        err_ba_g = ba_ok ? rel_l2(g2, g1) : 1.0;
+        err_ba_b = ba_ok ? rel_l2(b2, b1) : 1.0;
+
+        (void) hipFree(W_dn.ptr); (void) hipFree(W_in.ptr); (void) hipFree(W_di.ptr); (void) hipFree(W_up.ptr);
+        (void) hipFree(d_res); (void) hipFree(d_wn); (void) hipFree(d_xn); (void) hipFree(d_loi);
+        (void) hipFree(d_lo); (void) hipFree(d_gate); (void) hipFree(d_inj1); (void) hipFree(d_inj2);
+        (void) hipFree(d_mix1); (void) hipFree(d_mix2);
+        (void) hipFree(W_b.ptr); (void) hipFree(W_a.ptr); (void) hipFree(W_ba.ptr);
+        (void) hipFree(dx_ba); (void) hipFree(d_dt); (void) hipFree(d_sa); (void) hipFree(da_r); (void) hipFree(db_r);
+        (void) hipFree(dg1); (void) hipFree(db1); (void) hipFree(dg2); (void) hipFree(db2);
+    }
+
+    kctx.destroy();
+    (void) hipStreamDestroy(st);
+
+    const bool ok = (err_t8_hyb < 1e-4 && err_t8_e8 < 1e-4 && err_t8_i4 < 1e-4 &&
+                     err_t15_hyb < 1e-4 && err_t15_mix < 1e-4 &&
+                     err_hc_inj < 1e-5 && err_hc_mix < 1e-5 &&
+                     err_ba_g < 1e-5 && err_ba_b < 1e-5);
+    std::printf("  T8_HYB(Graph)=%.2e T8_E8=%.2e T8_I4=%.2e | T15_HYB(Graph)=%.2e T15_Mix=%.2e | FuseHC(inj=%.2e mix=%.2e) FuseBA(g=%.2e b=%.2e) | %s\n",
+                err_t8_hyb, err_t8_e8, err_t8_i4, err_t15_hyb, err_t15_mix,
+                err_hc_inj, err_hc_mix, err_ba_g, err_ba_b, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -3105,6 +3366,7 @@ int main() {
     ok &= test_splitkv_fa2_dflash2_graph_nvme_and_ngram12(test_dev);
     ok &= test_rocmfp6_wmma_hc320_hybrid_shexp_and_df2_inject_graph(test_dev);
     ok &= test_universal_architectures_and_hy4(test_dev);
+    ok &= test_dedup_multitoken_moe_shexp(test_dev);
     std::printf("\n=== ROCmFPX Engine Self-Test: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }

@@ -80,11 +80,13 @@ struct LayerWeights {
     DeviceTensor hc_attn_down;
     DeviceTensor hc_attn_inject;
     DeviceTensor hc_attn_up;
+    float        hc_attn_inj_scale = 0.0f; // >0 when hc_attn_down + hc_attn_inject were fused at load time
     DeviceTensor hc_ffn_norm;
     DeviceTensor hc_ffn_down_inject;
     DeviceTensor hc_ffn_down;
     DeviceTensor hc_ffn_inject;
     DeviceTensor hc_ffn_up;
+    float        hc_ffn_inj_scale  = 0.0f; // >0 when hc_ffn_down + hc_ffn_inject were fused at load time
     // Tencent HY4 Independent Hyper-Connections (iHC)
     DeviceTensor ihc_attn_fn;
     DeviceTensor ihc_attn_scale;
@@ -97,7 +99,8 @@ struct LayerWeights {
     DeviceTensor w_qkv_gate; // merged QKV+Z (Qwen4)
     DeviceTensor w_qkv;
     DeviceTensor w_attn_gate;
-    DeviceTensor w_ssm_ba;   // merged beta+alpha (Qwen4)
+    DeviceTensor w_ssm_ba;   // merged beta+alpha (native or load-time fused)
+    float        w_ssm_ba_alpha_scale = 0.0f; // >0 when beta+alpha had distinct tensor_scales at load-time merge
     DeviceTensor w_ssm_alpha;
     DeviceTensor w_ssm_beta;
     DeviceTensor ssm_conv1d;
@@ -194,13 +197,24 @@ struct RankState {
     int32_t * d_pen_ids          = nullptr; // [pen_cap] unique generated token IDs for GPU penalty pass
     int32_t * d_pen_cnts         = nullptr; // [pen_cap] unique generated token counts
     int       pen_cap            = 0;
+    // Persistent pinned host staging buffers (zero-alloc, true async DMA for decode/verify/sampling!)
+    int32_t * h_tok_ids          = nullptr; // [max_batch_tokens]
+    int32_t * h_pos_epoch        = nullptr; // [2]: [0]=pos, [1]=p2p_epoch
+    int32_t * h_argmax_id        = nullptr; // [max_verify_T]
+    float *   h_argmax_val       = nullptr; // [max_verify_T]
+    int32_t * h_sample_topk_ids  = nullptr; // [max_verify_T * 32]
+    float *   h_sample_topk_vals = nullptr; // [max_verify_T * 32]
+    int32_t * h_pen_ids          = nullptr; // [pen_cap]
+    int32_t * h_pen_cnts         = nullptr; // [pen_cap]
 
-    // Full-model HIP Graph cache for T=1 decode & T=2..16 speculative verification!
+    // Full-model HIP Graph cache for T=1 decode, T=2..16 speculative verification, & O(1) state rollback!
     hipGraphExec_t graph_exec_t1          = nullptr;
     bool           graph_t1_tried         = false;
     hipGraphExec_t graph_exec_verify[17]  = {};
     bool           graph_verify_tried[17] = {};
     int            graph_verify_hits[17]  = {};
+    hipGraphExec_t graph_exec_restore[16] = {};
+    bool           graph_restore_tried[16]= {};
     hipGraphExec_t graph_exec_mtp_t1      = nullptr;
     bool           graph_mtp_t1_tried     = false;
     int32_t *      d_mtp_pos              = nullptr; // [1] device pos scalar for MTP HIP Graph
@@ -253,9 +267,13 @@ struct RankState {
     std::vector<float *>    ssm_state_snap;      // [spec_snap_slots * n_v_heads * hd * hd]
 
     // Host-RAM Prefix-cache checkpoint slots (0 bytes VRAM!, ~1.5ms PCIe H2D restore!):
-    // slot 0 = System+Tools prefix (also backs up KV cache in Host RAM so it survives full KV overwrites!),
-    // slot 1 = Last Turn's End-of-Prompt, slots 2..17 = Periodic 4K-token recurrent checkpoint ring!
-    static constexpr int MAX_PREFIX_CKPTS = 18;
+    // slots 0..3  = LRU Multi-Session System+Tools prefixes (full KV + recurrent state in Host RAM!),
+    // slot 4      = Last Turn's End-of-Prompt (recurrent state),
+    // slots 5..20 = Periodic 4K-token recurrent checkpoint ring!
+    static constexpr int NUM_SESSION_KV_SLOTS = 4;
+    static constexpr int END_OF_PROMPT_SLOT   = NUM_SESSION_KV_SLOTS;
+    static constexpr int RING_CKPT_START_SLOT = NUM_SESSION_KV_SLOTS + 1;
+    static constexpr int MAX_PREFIX_CKPTS     = 21;
     struct PrefixCkptSlot {
         std::vector<std::vector<float>>   ssm_conv;
         std::vector<std::vector<float>>   ssm_state;
@@ -362,6 +380,10 @@ struct RankState {
         // Dynamic metadata [pos_start, ctx_len, ring_valid_from, inject_pos] + captured HIP Graphs per B / inject N <= 16
         int32_t *     d_dyn_meta             = nullptr;
         int32_t *     h_dyn_meta             = nullptr; // Pinned host staging [3] + 16-slot inject pos ring [3..18]
+        int32_t *     h_blk_ids              = nullptr; // Pinned host [16]
+        int32_t *     h_topk_ids             = nullptr; // Pinned host [16 * 32]
+        float *       h_topk_vals            = nullptr; // Pinned host [16 * 32]
+        float *       h_hproj                = nullptr; // Pinned host [16 * rank]
         int           inject_ring_idx        = 0;
         hipGraphExec_t graph_exec[17]        = {};
         bool          graph_tried[17]        = {};
@@ -434,11 +456,13 @@ public:
 
     // Forward pass for `tokens` starting at sequence position `pos`.
     // Populates `out_argmax` (len = tokens.size()) with exact greedy target token IDs!
+    // When `skip_argmax_sync` is true (sampled rounds followed immediately by GPU Top-K), skips host sync!
     bool forward_tokens(const std::vector<int32_t> & tokens,
                         int pos,
                         std::vector<int32_t> & out_argmax,
                         bool compute_all_logits = false,
-                        int total_prefill_end = 0);
+                        int total_prefill_end = 0,
+                        bool skip_argmax_sync = false);
 
     // High-level end-to-end generation with full prefill + pluggable speculative decoding!
     bool generate(const std::string & prompt, int max_new_tokens, RunMetrics & out);
@@ -502,15 +526,24 @@ public:
     const CommGroup &       comm() const { return comm_; }
 
 private:
+    struct IncrementalPenTable {
+        std::unordered_map<int32_t, int> slot_of;
+        int n_pen    = 0;
+        int dirty_lo = 0;
+        int dirty_hi = 0;
+        bool full_sync_needed = true;
+    };
+
     bool forward_chunk(const int32_t * token_ids, int n_tokens, int pos,
                        std::vector<int32_t> & out_argmax, bool compute_all_logits,
-                       int dflash2_keep_from = 0);
+                       int dflash2_keep_from = 0, bool skip_argmax_sync = false);
     bool copy_logits_row(int row_idx, std::vector<float> & out_logits);
     bool copy_last_logits(std::vector<float> & out_logits);
     bool fetch_gpu_topk_rows(int n_rows, int top_k_fetch,
                              const SamplingParams & sp,
                              const std::unordered_map<int32_t, int> & gen_counts,
-                             std::vector<std::vector<std::pair<int32_t, float>>> & out_rows);
+                             std::vector<std::vector<std::pair<int32_t, float>>> & out_rows,
+                             IncrementalPenTable * pen_tbl = nullptr);
     void save_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens, bool save_kv = false);
     bool restore_prefix_checkpoint(int slot);
     void reset_live_state_only();
@@ -539,7 +572,9 @@ private:
     bool                   ckpt_has_kv_[RankState::MAX_PREFIX_CKPTS]         = {};
     int                    ckpt_mtp_kv_pos_[RankState::MAX_PREFIX_CKPTS]     = {};
     int                    ckpt_dflash2_ctx_len_[RankState::MAX_PREFIX_CKPTS]= {};
-    int                    next_ring_ckpt_slot_                              = 2;
+    uint64_t               ckpt_last_used_[RankState::MAX_PREFIX_CKPTS]      = {};
+    uint64_t               ckpt_lru_clock_                                   = 0;
+    int                    next_ring_ckpt_slot_                              = RankState::RING_CKPT_START_SLOT;
     int                    cur_pos_                                          = 0;
     uint32_t               p2p_epoch_             = 0;
     bool                   dist_has_draft_        = false;

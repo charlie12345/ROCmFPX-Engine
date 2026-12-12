@@ -237,12 +237,13 @@ void launch_gdn_gates(const float * alpha, const float * beta,
                       const float * ssm_dt, const float * ssm_a,
                       float * out_g, float * out_beta,
                       int64_t n_tokens, int64_t n_v_heads, hipStream_t stream,
-                      bool interleaved_ba = false);
+                      bool interleaved_ba = false, float alpha_ratio = 1.0f);
 // Fused T=1..16 Split-K (SK=16) w_ssm_ba + GDN gates (64 blocks saturating all 64 CUs!).
 bool launch_gdn_ba_gates_t1(KernelContext & kctx, const DeviceTensor & W_ba,
                             const float * X_norm, const float * ssm_dt, const float * ssm_a,
                             float * out_g, float * out_beta, int64_t n_v_heads,
-                            bool reuse_q8, hipStream_t stream, int64_t n_tokens = 1);
+                            bool reuse_q8, hipStream_t stream, int64_t n_tokens = 1,
+                            float alpha_scale = 0.0f);
 void launch_gdn_step(const float * conv_out, const float * g_in, const float * beta_in,
                      float * ssm_state, float * out,
                      int64_t n_tokens, int64_t n_k_heads, int64_t n_v_heads,
@@ -259,7 +260,8 @@ void launch_hc_init(const float * embd, float * res_hc, int64_t n_tokens, int64_
 void launch_hc_norm(const float * res_hc, const float * w_norm, float * xn,
                     int64_t n_tokens, int64_t d_model, int hc, float eps, hipStream_t stream);
 void launch_hc_split_silu(const float * lo_inj, float * lo, float * inject,
-                          int64_t n_tokens, int64_t lr_dim, int hc, bool has_inject, hipStream_t stream);
+                          int64_t n_tokens, int64_t lr_dim, int hc, bool has_inject, hipStream_t stream,
+                          float inj_ratio = 1.0f);
 void launch_hc_pre_mix(const float * xn, const float * gate, float * mixed,
                        int64_t n_tokens, int64_t d_model, int hc, hipStream_t stream);
 void launch_hc_combine(float * res_hc, const float * block_out, const float * inject,
@@ -271,7 +273,8 @@ bool launch_hc_mix_fast(KernelContext & kctx, const float * res_hc,
                         float * d_hc_gate, float * out_mixed, hipStream_t stream,
                         bool norm_q8_ready = false, bool norm_bf16_ready = false,
                         uint16_t * out_mixed_bf16 = nullptr,
-                        const DeviceTensor * w_inject = nullptr);
+                        const DeviceTensor * w_inject = nullptr,
+                        float inj_scale = 0.0f);
 // Fused HC Combine + Next Sub-Layer HC RMSNorm -> xn + Q8 (eliminates 80 k_hc_norm_to_q8 launches/tok!).
 bool launch_hc_combine_norm_q8(KernelContext & kctx, float * res_hc, const float * block_out,
                                const float * inject, const float * w_next_norm, float * next_xn,
