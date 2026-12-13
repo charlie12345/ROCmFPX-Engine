@@ -2431,7 +2431,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
         fpx::socket_close(listen_fd);
         return false;
     }
-    if (::listen(listen_fd, 64) != 0) {
+    if (::listen(listen_fd, 256) != 0) {
         std::fprintf(stderr, "rocmfpx-server: listen() failed\n");
         fpx::socket_close(listen_fd);
         return false;
@@ -3079,7 +3079,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             const bool has_req_tools = (body.get("tools") && body.get("tools")->is_arr() && !body.get("tools")->arr.empty());
             const bool think_disabled = !pbr.thinking_allowed;
 
-            std::lock_guard<std::mutex> lk(gpu_mtx);
+            std::unique_lock<std::mutex> lk(gpu_mtx, std::defer_lock);
+            if (engine.parallel_slots() <= 1) lk.lock();
 
             if (stream) {
                 if (!send_sse_headers(cfd, cors_origin)) return false;
@@ -3403,7 +3404,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             const std::string rsn_id  = "rs_" + std::to_string(seq);
             const std::string msg_id  = "msg_" + std::to_string(seq);
 
-            std::lock_guard<std::mutex> lk(gpu_mtx);
+            std::unique_lock<std::mutex> lk(gpu_mtx, std::defer_lock);
+            if (engine.parallel_slots() <= 1) lk.lock();
             if (stream) {
                 if (!send_sse_headers(cfd, cors_origin)) return false;
                 bool sock_ok = true;
@@ -3792,7 +3794,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             int total_prompt_toks = 0;
             int total_comp_toks   = 0;
 
-            std::lock_guard<std::mutex> lk(gpu_mtx);
+            std::unique_lock<std::mutex> lk(gpu_mtx, std::defer_lock);
+            if (engine.parallel_slots() <= 1 || want_logprobs) lk.lock();
             for (size_t ci = 0; ci < items.size(); ++ci) {
                 auto & pi = items[ci];
                 if ((int) pi.tokens.size() >= engine.max_seq_len() - 16) {

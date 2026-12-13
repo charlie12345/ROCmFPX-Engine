@@ -25,6 +25,7 @@ double now_ms() {
 } // namespace
 
 InferenceEngine::~InferenceEngine() {
+    stop_batch_scheduler();
     if (comm_.is_usb4_distributed() && comm_.global_rank(0) == 0 && comm_.ctrl().is_connected()) {
         DistCmdHeader hdr{};
         hdr.cmd = (uint32_t) DistCmdType::SHUTDOWN;
@@ -53,13 +54,19 @@ InferenceEngine::~InferenceEngine() {
             (void) hipGraphExecDestroy(rs.graph_exec_t1);
             rs.graph_exec_t1 = nullptr;
         }
-        for (int i = 0; i <= 16; ++i) {
+        for (int i = 0; i <= 32; ++i) {
             if (rs.graph_exec_verify[i]) {
                 (void) hipGraphExecDestroy(rs.graph_exec_verify[i]);
                 rs.graph_exec_verify[i] = nullptr;
             }
         }
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i <= 64; ++i) {
+            if (rs.graph_exec_paged[i]) {
+                (void) hipGraphExecDestroy(rs.graph_exec_paged[i]);
+                rs.graph_exec_paged[i] = nullptr;
+            }
+        }
+        for (int i = 0; i < 32; ++i) {
             if (rs.graph_exec_restore[i]) {
                 (void) hipGraphExecDestroy(rs.graph_exec_restore[i]);
                 rs.graph_exec_restore[i] = nullptr;
@@ -207,13 +214,18 @@ bool InferenceEngine::load(const EngineOptions & opts) {
         return false;
     }
 
+    opts_.parallel_slots = std::max(1, std::min(64, opts_.parallel_slots));
+    if (opts_.parallel_slots > 1) {
+        opts_.spec.mode = SpecMode::NONE;
+    }
     if (opts_.max_seq_len <= 0) {
         opts_.max_seq_len = (cfg.n_ctx_train > 0) ? (int) cfg.n_ctx_train : 65536;
     }
     const bool q8_kv_supported = (cfg.head_dim_k == 256 && (cfg.head_dim_k % 32 == 0) &&
                                   cfg.global_head_dim == 0 && cfg.sliding_window == 0 && !cfg.use_v_norm);
     if (opts_.kv_type_auto) {
-        opts_.kv_type = (q8_kv_supported && opts_.max_seq_len >= 262144) ? KvCacheType::Q8_0 : KvCacheType::F16;
+        opts_.kv_type = (q8_kv_supported && (opts_.max_seq_len >= 262144 || opts_.parallel_slots >= 16))
+                            ? KvCacheType::Q8_0 : KvCacheType::F16;
     } else if (opts_.kv_type == KvCacheType::Q8_0 && !q8_kv_supported) {
         opts_.kv_type = KvCacheType::F16;
     }
@@ -882,24 +894,26 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 }
 
                 // Allocate FP16 or Q8_0 per-32 KV cache for full-attention layer (zero-memset startup!).
-                if (opts_.kv_type == KvCacheType::Q8_0) {
-                    const size_t q_bytes = (size_t) lw.n_head_kv_loc * (size_t) lw.kv_cap *
-                                           (size_t) lw.head_dim_k * sizeof(int8_t);
-                    const size_t s_bytes = (size_t) lw.n_head_kv_loc * (size_t) lw.kv_cap *
-                                           (size_t) (lw.head_dim_k / 32) * sizeof(uint16_t);
-                    rs.kv_k_q[il] = (int8_t *)   mem_.alloc_vram(rs.device_id, q_bytes);
-                    rs.kv_k_s[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, s_bytes);
-                    rs.kv_v_q[il] = (int8_t *)   mem_.alloc_vram(rs.device_id, q_bytes);
-                    rs.kv_v_s[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, s_bytes);
-                    if (!rs.kv_k_q[il] || !rs.kv_k_s[il] || !rs.kv_v_q[il] || !rs.kv_v_s[il]) return false;
-                } else {
-                    const size_t k_bytes = (size_t) lw.n_head_kv_loc * (size_t) lw.kv_cap *
-                                           (size_t) lw.head_dim_k * sizeof(uint16_t);
-                    const size_t v_bytes = (size_t) lw.n_head_kv_loc * (size_t) lw.kv_cap *
-                                           (size_t) lw.head_dim_v * sizeof(uint16_t);
-                    rs.kv_k[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, k_bytes);
-                    rs.kv_v[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, v_bytes);
-                    if (!rs.kv_k[il] || !rs.kv_v[il]) return false;
+                if (opts_.parallel_slots <= 1) {
+                    if (opts_.kv_type == KvCacheType::Q8_0) {
+                        const size_t q_bytes = (size_t) lw.n_head_kv_loc * (size_t) lw.kv_cap *
+                                               (size_t) lw.head_dim_k * sizeof(int8_t);
+                        const size_t s_bytes = (size_t) lw.n_head_kv_loc * (size_t) lw.kv_cap *
+                                               (size_t) (lw.head_dim_k / 32) * sizeof(uint16_t);
+                        rs.kv_k_q[il] = (int8_t *)   mem_.alloc_vram(rs.device_id, q_bytes);
+                        rs.kv_k_s[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, s_bytes);
+                        rs.kv_v_q[il] = (int8_t *)   mem_.alloc_vram(rs.device_id, q_bytes);
+                        rs.kv_v_s[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, s_bytes);
+                        if (!rs.kv_k_q[il] || !rs.kv_k_s[il] || !rs.kv_v_q[il] || !rs.kv_v_s[il]) return false;
+                    } else {
+                        const size_t k_bytes = (size_t) lw.n_head_kv_loc * (size_t) lw.kv_cap *
+                                               (size_t) lw.head_dim_k * sizeof(uint16_t);
+                        const size_t v_bytes = (size_t) lw.n_head_kv_loc * (size_t) lw.kv_cap *
+                                               (size_t) lw.head_dim_v * sizeof(uint16_t);
+                        rs.kv_k[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, k_bytes);
+                        rs.kv_v[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, v_bytes);
+                        if (!rs.kv_k[il] || !rs.kv_v[il]) return false;
+                    }
                 }
             } else {
                 // GDN recurrent layer: supports both merged (attn_qkv_gate / ssm_beta_alpha) and separate projections,
@@ -978,15 +992,17 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                     if (!load_req(p + "ssm_out.weight", lw.w_ssm_out, -1, true, offload_layer)) return false;
                 }
 
-                const size_t conv_dim   = (size_t) lw.ssm_conv1d.ne[1];
-                const size_t conv_bytes = conv_dim * (size_t) (cfg.ssm_conv_kernel - 1) * sizeof(float);
-                const size_t ssm_bytes  = (size_t) rs.ssm_v_heads_local * (size_t) cfg.ssm_state_size *
-                                          (size_t) cfg.ssm_state_size * sizeof(float);
-                rs.ssm_conv_state[il] = (float *) mem_.alloc_vram(rs.device_id, conv_bytes);
-                rs.ssm_state[il]      = (float *) mem_.alloc_vram(rs.device_id, ssm_bytes);
-                if (!rs.ssm_conv_state[il] || !rs.ssm_state[il]) return false;
-                (void) hipMemset(rs.ssm_conv_state[il], 0, conv_bytes);
-                (void) hipMemset(rs.ssm_state[il], 0, ssm_bytes);
+                if (opts_.parallel_slots <= 1) {
+                    const size_t conv_dim   = (size_t) lw.ssm_conv1d.ne[1];
+                    const size_t conv_bytes = conv_dim * (size_t) (cfg.ssm_conv_kernel - 1) * sizeof(float);
+                    const size_t ssm_bytes  = (size_t) rs.ssm_v_heads_local * (size_t) cfg.ssm_state_size *
+                                              (size_t) cfg.ssm_state_size * sizeof(float);
+                    rs.ssm_conv_state[il] = (float *) mem_.alloc_vram(rs.device_id, conv_bytes);
+                    rs.ssm_state[il]      = (float *) mem_.alloc_vram(rs.device_id, ssm_bytes);
+                    if (!rs.ssm_conv_state[il] || !rs.ssm_state[il]) return false;
+                    (void) hipMemset(rs.ssm_conv_state[il], 0, conv_bytes);
+                    (void) hipMemset(rs.ssm_state[il], 0, ssm_bytes);
+                }
             }
 
             if (lw.is_moe) {
@@ -1108,7 +1124,8 @@ bool InferenceEngine::load(const EngineOptions & opts) {
         }
 
         // Allocate activation buffers large enough for unsharded MTP on Rank 0 when TP is active.
-        const int max_verify_T = 32;
+        const int max_verify_T = (opts_.parallel_slots > 1) ? 64 : 32;
+        rs.max_verify_T = max_verify_T;
         const int alloc_n_head    = (rg == 0) ? (int) cfg.n_head    : rs.n_head_local;
         const int alloc_n_head_kv = (rg == 0) ? (int) std::max(cfg.n_head_kv, cfg.global_n_head_kv)
                                               : std::max(rs.n_head_kv_local,
@@ -1200,8 +1217,10 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             rs.d_ple_key      = (float *) mem_.alloc_vram(rs.device_id, Tmax * hc_dim  * sizeof(float));
             rs.d_ple_val      = (float *) mem_.alloc_vram(rs.device_id, Tmax * cfg.n_embd * sizeof(float));
             rs.d_ple_gated    = (float *) mem_.alloc_vram(rs.device_id, Tmax * hc_dim  * sizeof(float));
-            rs.ple_conv_state = (float *) mem_.alloc_vram(rs.device_id, rs.ple_conv_bytes);
-            (void) hipMemset(rs.ple_conv_state, 0, rs.ple_conv_bytes);
+            if (opts_.parallel_slots <= 1) {
+                rs.ple_conv_state = (float *) mem_.alloc_vram(rs.device_id, rs.ple_conv_bytes);
+                (void) hipMemset(rs.ple_conv_state, 0, rs.ple_conv_bytes);
+            }
         }
         const size_t logits_vocab = (rg == 0 || !rs.tp_lm_sharded) ? (size_t) cfg.n_vocab : (size_t) rs.lm_head_vocab_local;
         rs.d_logits     = (float *)   mem_.alloc_vram(rs.device_id, (size_t) max_verify_T * logits_vocab * sizeof(float));
@@ -1675,11 +1694,11 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                                      ? std::min(opts_.spec.block_size, draft_gguf_.config().dflash2.block_size)
                                      : opts_.spec.block_size;
                 req_snap_slots = std::max(1, std::min(16, df_b - 1));
-            } else if (opts_.spec.mode == SpecMode::MTP || opts_.spec.mode == SpecMode::MTP_GREEDY ||
-                       opts_.spec.mode == SpecMode::HYBRID) {
-                req_snap_slots = std::max(1, std::min(16, opts_.spec.draft_len));
+            } else if (opts_.spec.mode == SpecMode::MTP || opts_.spec.mode == SpecMode::MTP_GREEDY) {
+                req_snap_slots = std::max(1, std::min(32, opts_.spec.draft_len + 4));
             } else {
-                req_snap_slots = 16;
+                // HYBRID / NGRAM: up to 32 per-step O(1) GDN rollback snapshots (auto-capped by free VRAM below!)
+                req_snap_slots = std::max(1, std::min(32, opts_.spec.ngram_m + 1));
             }
             if (cfg.ssm_inner_size > 0 && req_snap_slots > 1) {
                 size_t per_slot_b = rs.ple_conv_bytes;
@@ -1733,6 +1752,13 @@ bool InferenceEngine::load(const EngineOptions & opts) {
     }
 
     cur_pos_ = 0;
+    if (opts_.parallel_slots > 1) {
+        if (!init_paged_slot_pool()) {
+            std::fprintf(stderr, "rocmfpx: failed initializing Wave 4 paged KV / lazy slot pool!\n");
+            return false;
+        }
+        start_batch_scheduler();
+    }
     load_time_ms_ = now_ms() - t0;
     return true;
 }
@@ -1842,11 +1868,11 @@ void InferenceEngine::restore_recurrent_state(int step_idx) {
                                       rs.ple_conv_bytes, hipMemcpyDeviceToDevice, st);
             }
         };
-        if (allow_graph && slot < 16 && rs.graph_exec_restore[slot]) {
+        if (allow_graph && slot < 32 && rs.graph_exec_restore[slot]) {
             (void) hipGraphLaunch(rs.graph_exec_restore[slot], st);
             continue;
         }
-        if (allow_graph && slot < 16 && !rs.graph_restore_tried[slot]) {
+        if (allow_graph && slot < 32 && !rs.graph_restore_tried[slot]) {
             rs.graph_restore_tried[slot] = true;
             if (hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal) == hipSuccess) {
                 issue_restore();
@@ -1868,12 +1894,29 @@ void InferenceEngine::restore_recurrent_state(int step_idx) {
 
 bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int pos,
                                     std::vector<int32_t> & out_argmax, bool compute_all_logits,
-                                    int dflash2_keep_from, bool skip_argmax_sync) {
+                                    int dflash2_keep_from, bool skip_argmax_sync,
+                                    const BatchContext * bctx) {
     const ModelConfig & cfg = gguf_.config();
     const int W = comm_.world_size();
     const int L = (int) ranks_.size();
     const bool use_tp      = (W > 1 && opts_.mem.parallel_mode == ParallelMode::TENSOR_PARALLEL);
     const bool use_usb4_ar = (comm_.is_usb4_distributed() && use_tp);
+    const bool is_paged_decode  = (bctx != nullptr && bctx->is_paged_decode);
+    const bool is_paged_prefill = (bctx != nullptr && bctx->is_paged_prefill);
+
+    // Wave 4: enforce bit-exact batch-invariant kernel dispatch during concurrent batched decode!
+    std::vector<bool> saved_bi((size_t) L, false);
+    for (int r = 0; r < L; ++r) {
+        saved_bi[(size_t) r] = ranks_[r].kctx.batch_invariant;
+        if (is_paged_decode) ranks_[r].kctx.batch_invariant = true;
+    }
+    struct BiGuard {
+        std::vector<RankState> & ranks;
+        const std::vector<bool> & saved;
+        ~BiGuard() {
+            for (size_t r = 0; r < ranks.size(); ++r) ranks[r].kctx.batch_invariant = saved[r];
+        }
+    } bi_guard{ ranks_, saved_bi };
 
     const bool do_prof = (std::getenv("ROCMFPX_PROFILE") != nullptr);
 
@@ -1997,12 +2040,51 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         }
         (void) hipMemcpyAsync(rs.d_tok_ids, src_tok, (size_t) n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, streams[r]);
         (void) hipMemcpyAsync(rs.d_pos, src_pos, sizeof(int32_t), hipMemcpyHostToDevice, streams[r]);
+        if (is_paged_decode && bctx) {
+            const int B = bctx->B;
+            for (int b = 0; b < B; ++b) {
+                rs.h_batch_slots[b] = bctx->slot_ids[b];
+                rs.h_batch_pos[b]   = bctx->positions[b];
+            }
+            (void) hipMemcpyAsync(rs.d_batch_slots, rs.h_batch_slots, (size_t) B * sizeof(int32_t), hipMemcpyHostToDevice, streams[r]);
+            (void) hipMemcpyAsync(rs.d_batch_pos,   rs.h_batch_pos,   (size_t) B * sizeof(int32_t), hipMemcpyHostToDevice, streams[r]);
+            if (rs.d_batch_conv_ptrs && rs.d_batch_ssm_ptrs) {
+                for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+                    if (!rs.layers[il].is_recurrent) continue;
+                    for (int b = 0; b < B; ++b) {
+                        const int sid = bctx->slot_ids[b];
+                        rs.h_batch_conv_ptrs[(size_t) il * 64ull + (size_t) b] = rs.slot_ssm_conv[(size_t) sid][il];
+                        rs.h_batch_ssm_ptrs[(size_t) il * 64ull + (size_t) b]  = rs.slot_ssm_state[(size_t) sid][il];
+                    }
+                }
+                const size_t ptr_bytes = (size_t) cfg.n_layer * 64ull * sizeof(float *);
+                (void) hipMemcpyAsync(rs.d_batch_conv_ptrs, rs.h_batch_conv_ptrs, ptr_bytes, hipMemcpyHostToDevice, streams[r]);
+                (void) hipMemcpyAsync(rs.d_batch_ssm_ptrs,  rs.h_batch_ssm_ptrs,  ptr_bytes, hipMemcpyHostToDevice, streams[r]);
+            }
+            if (rs.d_batch_ple_ptrs && rs.ple_conv_bytes > 0) {
+                for (int b = 0; b < B; ++b) {
+                    rs.h_batch_ple_ptrs[b] = rs.slot_ple_conv[(size_t) bctx->slot_ids[b]];
+                }
+                (void) hipMemcpyAsync(rs.d_batch_ple_ptrs, rs.h_batch_ple_ptrs, (size_t) B * sizeof(float *), hipMemcpyHostToDevice, streams[r]);
+            }
+        } else if (is_paged_prefill && bctx && n_tokens == 1 && rs.d_batch_slots && rs.d_batch_pos) {
+            rs.h_batch_slots[0] = bctx->single_slot_id;
+            rs.h_batch_pos[0]   = pos_i32;
+            (void) hipMemcpyAsync(rs.d_batch_slots, rs.h_batch_slots, sizeof(int32_t), hipMemcpyHostToDevice, streams[r]);
+            (void) hipMemcpyAsync(rs.d_batch_pos,   rs.h_batch_pos,   sizeof(int32_t), hipMemcpyHostToDevice, streams[r]);
+        }
     }
 
     // Compute exact PLE n-gram rows from Tier-2 NVMe SSD LRU Row Cache (tracks real SSD hits/misses & uploads F32 emb!).
-    // For Prefill (T >= 64) when ple_layer > 0, overlap CPU lookup + 8-thread dequant + SDMA H2D behind Layer 0!
-    const bool do_ple_cache = (has_ple_cache_ && cfg.ple_layer >= 0 && cfg.ple_n_heads > 0 && cfg.ple_ngram_size >= 2);
-    const bool overlap_ple  = (do_ple_cache && cfg.ple_layer > 0 && n_tokens >= 64);
+    // For Prefill (T >= 64) or Batched Decode (B >= 8) when ple_layer > 0, overlap CPU lookup + dequant + SDMA H2D behind Layer 0!
+    // Wave 4 Paged HIP Graph: active for low-batch B=1..7 where launch latency dominates; for B>=8 eager async ring avoids 256-node graph flushes!
+    const bool do_ple_cache     = (has_ple_cache_ && cfg.ple_layer >= 0 && cfg.ple_n_heads > 0 && cfg.ple_ngram_size >= 2);
+    const bool want_overlap_ple = (do_ple_cache && cfg.ple_layer > 0 && (n_tokens >= 64 || (is_paged_decode && n_tokens >= 8)));
+    const bool no_graphs_env    = (std::getenv("ROCMFPX_NO_GRAPHS") != nullptr);
+    const bool use_paged_graph  = (is_paged_decode && !want_overlap_ple && !do_prof && !no_graphs_env &&
+                                   opts_.use_hip_graphs && !opts_.verbose && moe_zero_sync_ok && W == 1 &&
+                                   n_tokens >= 1 && n_tokens <= 7);
+    const bool overlap_ple      = want_overlap_ple;
     const int64_t ple_dim_all = (int64_t) cfg.ple_n_heads * (int64_t) cfg.ple_head_dim;
     std::thread ple_bg;
     struct PleJoinGuard {
@@ -2019,18 +2101,38 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         const int64_t ple_dim  = n_heads * hdim;
 
         float * ple_buf = ple_host_pinned_;
-        std::vector<int64_t> ctx((size_t) n_gram, eos);
+        int64_t      ctx_stk[16];
+        uint64_t     row_ids_stk[128];
+        const void * row_ptrs_stk[128];
+        std::vector<int64_t>      ctx_vec;
+        std::vector<uint64_t>     row_ids_vec;
+        std::vector<const void *> row_ptrs_vec;
         const size_t n_total_ple = (size_t) n_tokens * (size_t) n_heads;
-        std::vector<uint64_t>     row_ids(n_total_ple);
-        std::vector<const void *> row_ptrs(n_total_ple, nullptr);
+        int64_t * ctx = ctx_stk;
+        if (n_gram > 16) { ctx_vec.assign((size_t) n_gram, eos); ctx = ctx_vec.data(); }
+        else { for (int64_t i = 0; i < n_gram; ++i) ctx[i] = eos; }
+        uint64_t * row_ids = row_ids_stk;
+        const void ** row_ptrs = row_ptrs_stk;
+        if (n_total_ple > 128) {
+            row_ids_vec.resize(n_total_ple);
+            row_ptrs_vec.assign(n_total_ple, nullptr);
+            row_ids  = row_ids_vec.data();
+            row_ptrs = row_ptrs_vec.data();
+        } else {
+            for (size_t i = 0; i < n_total_ple; ++i) row_ptrs[i] = nullptr;
+        }
 
         for (int t = 0; t < n_tokens; ++t) {
-            const int p_cur = pos + t;
-            ctx[0] = ple_tok_history_[(size_t) p_cur];
+            const std::vector<int32_t> & hist_ref =
+                is_paged_decode  ? slots_[(size_t) bctx->slot_ids[t]].ple_tok_history
+              : is_paged_prefill ? slots_[(size_t) bctx->single_slot_id].ple_tok_history
+                                 : ple_tok_history_;
+            const int p_cur = is_paged_decode ? bctx->positions[t] : (pos + t);
+            ctx[0] = (p_cur >= 0 && p_cur < (int) hist_ref.size()) ? hist_ref[(size_t) p_cur] : token_ids[t];
             bool cut = false;
             for (int64_t s = 1; s < n_gram; ++s) {
                 const int jp = p_cur - (int) s;
-                const int32_t tk = (cut || jp < 0) ? -1 : ple_tok_history_[(size_t) jp];
+                const int32_t tk = (cut || jp < 0 || jp >= (int) hist_ref.size()) ? -1 : hist_ref[(size_t) jp];
                 cut = cut || tk < 0 || tk == eos;
                 ctx[(size_t) s] = cut ? eos : tk;
             }
@@ -2049,7 +2151,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         }
 
         // Parallel QD=64 NVMe batch lookup (eliminates 60-128ms serial pread stall!).
-        ple_ssd_cache_.get_rows_batch(row_ids.data(), n_total_ple, row_ptrs.data());
+        ple_ssd_cache_.get_rows_batch(row_ids, n_total_ple, row_ptrs);
 
         auto dequant_range = [&](int t_beg, int t_end) {
             for (int t = t_beg; t < t_end; ++t) {
@@ -2109,12 +2211,26 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     };
 
     if (do_ple_cache) {
-        if ((int) ple_tok_history_.size() < pos + n_tokens) {
-            ple_tok_history_.resize((size_t) (pos + n_tokens), cfg.ple_eos_token_id);
+        if (is_paged_decode && bctx) {
+            for (int t = 0; t < n_tokens; ++t) {
+                auto & sh = slots_[(size_t) bctx->slot_ids[t]].ple_tok_history;
+                const int p_cur = bctx->positions[t];
+                if ((int) sh.size() <= p_cur) sh.resize((size_t) (p_cur + 1), cfg.ple_eos_token_id);
+                sh[(size_t) p_cur] = token_ids[t];
+            }
+        } else if (is_paged_prefill && bctx) {
+            auto & sh = slots_[(size_t) bctx->single_slot_id].ple_tok_history;
+            if ((int) sh.size() < pos + n_tokens) sh.resize((size_t) (pos + n_tokens), cfg.ple_eos_token_id);
+            else sh.resize((size_t) (pos + n_tokens));
+            for (int t = 0; t < n_tokens; ++t) sh[(size_t) (pos + t)] = token_ids[t];
         } else {
-            ple_tok_history_.resize((size_t) (pos + n_tokens));
+            if ((int) ple_tok_history_.size() < pos + n_tokens) {
+                ple_tok_history_.resize((size_t) (pos + n_tokens), cfg.ple_eos_token_id);
+            } else {
+                ple_tok_history_.resize((size_t) (pos + n_tokens));
+            }
+            for (int t = 0; t < n_tokens; ++t) ple_tok_history_[(size_t) (pos + t)] = token_ids[t];
         }
-        for (int t = 0; t < n_tokens; ++t) ple_tok_history_[(size_t) (pos + t)] = token_ids[t];
 
         if (overlap_ple) {
             ple_bg = std::thread(prepare_ple_host);
@@ -2131,7 +2247,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         }
     }
     // Track exact valid causal token prefix currently stored in GPU KV cache (MUST run before HIP-Graph early return!).
-    if (pos >= 0 && n_tokens > 0) {
+    if (!bctx && pos >= 0 && n_tokens > 0) {
         if (pos > (int) live_kv_tokens_.size()) {
             live_kv_tokens_.clear();
         } else {
@@ -2213,7 +2329,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         const int lm_ranks = ranks_[0].tp_lm_sharded ? L : 1;
         if (lm_ranks == 1) {
             (void) hipSetDevice(ranks_[0].device_id);
-            int32_t * dst0 = (ranks_[0].h_argmax_id && n_out <= 16) ? ranks_[0].h_argmax_id : out_argmax.data();
+            int32_t * dst0 = (ranks_[0].h_argmax_id && n_out <= ranks_[0].max_verify_T) ? ranks_[0].h_argmax_id : out_argmax.data();
             (void) hipMemcpyAsync(dst0, ranks_[0].d_argmax_id, (size_t) n_out * sizeof(int32_t), hipMemcpyDeviceToHost, streams[0]);
             (void) hipStreamSynchronize(streams[0]);
             if (dst0 != out_argmax.data()) std::memcpy(out_argmax.data(), dst0, (size_t) n_out * sizeof(int32_t));
@@ -2222,7 +2338,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 (void) hipStreamSynchronize(streams[r]);
             }
         } else {
-            const bool use_pinned_am = (n_out <= 16 && ranks_[0].h_argmax_id && ranks_[0].h_argmax_val);
+            const bool use_pinned_am = (n_out <= ranks_[0].max_verify_T && ranks_[0].h_argmax_id && ranks_[0].h_argmax_val);
             std::vector<std::vector<int32_t>> h_ids;
             std::vector<std::vector<float>>   h_vals;
             if (!use_pinned_am) {
@@ -2259,15 +2375,20 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
 
     const bool defer_sync = (skip_argmax_sync && !comm_.is_usb4_distributed() && !do_prof);
 
-    // FAST PATH: Replay Full-Model Captured HIP Graph (1-GPU, 2-GPU Direct P2P, OR 2-Node Dual-USB4!) for T=1 Decode & T=1..16 Verify!
-    const bool no_graphs_env = (std::getenv("ROCMFPX_NO_GRAPHS") != nullptr);
+    // FAST PATH: Replay Full-Model Captured HIP Graph (1-GPU, 2-GPU Direct P2P, 2-Node Dual-USB4, OR Wave 4 Paged Decode B=1..64!)
     auto can_graph = [&]() -> bool {
-        if (do_prof || no_graphs_env || !opts_.use_hip_graphs || opts_.verbose || !moe_zero_sync_ok) return false;
+        if (use_paged_graph) return true;
+        if (bctx != nullptr || do_prof || no_graphs_env || !opts_.use_hip_graphs || opts_.verbose || !moe_zero_sync_ok) return false;
         if (W != 1 && !use_p2p_ar && !use_usb4_ar) return false;
         if (compute_all_logits) {
-            if (n_tokens < 1 || n_tokens > 16) return false;
+            if (n_tokens < 1 || n_tokens > 32) return false;
         } else {
-            if (n_tokens != 1 || ranks_[0].has_mtp || ranks_[0].has_dflash2 || dist_has_draft_) return false;
+            // Only skip T=1 graph when MTP/DFlash2 speculative decoding actually needs hidden-state side outputs!
+            // Models with built-in MTP weights (e.g. Qwen4-35B-A3B blk.40) still replay full-model HIP Graphs in plain/ngram mode!
+            const bool need_draft_side_outputs =
+                (opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) &&
+                (ranks_[0].has_mtp || ranks_[0].has_dflash2 || dist_has_draft_);
+            if (n_tokens != 1 || need_draft_side_outputs) return false;
         }
         return true;
     };
@@ -2278,8 +2399,13 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     bool all_graphs_ready = use_graph;
     if (use_graph) {
         for (int r = 0; r < L; ++r) {
-            graph_slots[r] = compute_all_logits ? &ranks_[r].graph_exec_verify[n_tokens] : &ranks_[r].graph_exec_t1;
-            tried_slots[r] = compute_all_logits ? &ranks_[r].graph_verify_tried[n_tokens] : &ranks_[r].graph_t1_tried;
+            if (use_paged_graph) {
+                graph_slots[r] = &ranks_[r].graph_exec_paged[n_tokens];
+                tried_slots[r] = &ranks_[r].graph_paged_tried[n_tokens];
+            } else {
+                graph_slots[r] = compute_all_logits ? &ranks_[r].graph_exec_verify[n_tokens] : &ranks_[r].graph_exec_t1;
+                tried_slots[r] = compute_all_logits ? &ranks_[r].graph_verify_tried[n_tokens] : &ranks_[r].graph_t1_tried;
+            }
             if (!(*graph_slots[r])) all_graphs_ready = false;
         }
     }
@@ -2298,7 +2424,9 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
 
     bool capturing_graph = false;
     if (use_graph && !(*tried_slots[0])) {
-        const bool ready_to_capture = (!compute_all_logits) || (++ranks_[0].graph_verify_hits[n_tokens] >= 2);
+        const bool ready_to_capture = use_paged_graph
+            ? (++ranks_[0].graph_paged_hits[n_tokens] >= 2)
+            : ((!compute_all_logits) || (++ranks_[0].graph_verify_hits[n_tokens] >= 2));
         if (ready_to_capture) {
             // Avoid spilling a shared GPU into slow GTT system RAM by verifying >= 320 MiB free VRAM before graph capture.
             bool vram_ok_for_graph = true;
@@ -2386,7 +2514,9 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                           bool norm_q8_ready = false, bool norm_bf16_ready = false,
                           uint16_t * out_mixed_bf16 = nullptr,
                           const DeviceTensor * w_inject = nullptr,
-                          float inj_scale = 0.0f) -> bool {
+                          float inj_scale = 0.0f,
+                          bool norm_partsq_ready = false,
+                          bool norm_fp8_ready = false) -> bool {
         const int hc = (int) cfg.hc_count;
         const int64_t lr = (int64_t) cfg.hc_low_rank;
         DeviceTensor wi_staged{};
@@ -2398,7 +2528,15 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         return launch_hc_mix_fast(rs.kctx, res_hc_in, w_norm, stage_tensor(rs, w_down, st), stage_tensor(rs, w_up, st),
                                   has_inject, nt, cfg.n_embd, hc, lr, cfg.rms_eps,
                                   rs.d_hc_xn, rs.d_hc_lo_inj, rs.d_hc_lo, rs.d_hc_inject, rs.d_hc_gate, out_mixed, st,
-                                  norm_q8_ready, norm_bf16_ready, out_mixed_bf16, wi_ptr, inj_scale);
+                                  norm_q8_ready, norm_bf16_ready, out_mixed_bf16, wi_ptr, inj_scale, norm_partsq_ready, norm_fp8_ready);
+    };
+    auto hc_sublayer_wants_fp8 = [&](const RankState & rs, const DeviceTensor & wd, const DeviceTensor & wu,
+                                     bool merged, int nt) -> bool {
+        return rs.kctx.is_gfx12 && !rs.kctx.batch_invariant && nt >= 64 && cfg.hc_count == 4 && merged &&
+               (cfg.n_embd % 32 == 0) && (cfg.hc_low_rank % 64 == 0) &&
+               !wd.has_hadamard && !wu.has_hadamard &&
+               wd.type == TensorType::Q4_0_ROCMI4 && wu.type == TensorType::Q4_0_ROCMI4 &&
+               wu.layout == WeightLayout::AMD_TILE16_SWIZ;
     };
 
     // Sprint 4B: Sequence-Parallel BF16 HC (ReduceScatter + HC(T/2) + AllGather) for 2-GPU Prefill!
@@ -2419,6 +2557,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                                     dflash2_keep_from > 0 && (pos + n_tokens <= dflash2_keep_from);
     const bool use_sp_hc =
         (!no_sp_hc_env && !opts_.verbose && !comm_.is_usb4_distributed() && L == 2 && !cfg.enable_ihc &&
+         !ranks_[0].kctx.batch_invariant &&
          (!ranks_[0].has_dflash2 || skip_dflash2_chunk) &&
          all_post_ple_sharded && !compute_all_logits &&
          n_tokens >= 64 && (n_tokens % 2 == 0) && cfg.hc_count > 1 &&
@@ -2575,12 +2714,20 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 launch_hc_norm(rs.d_res_hc,  (const float *) lw.ple_norm_query.ptr, rs.d_hc_gate, n_tokens, cfg.n_embd, hc, cfg.rms_eps, streams[r]);
                 launch_ple_gate_value(rs.d_hc_xn, rs.d_hc_gate, rs.d_ple_val, rs.d_ple_gated, n_tokens, cfg.n_embd, hc, streams[r]);
                 launch_hc_norm(rs.d_ple_gated, (const float *) lw.ple_norm_conv.ptr, rs.d_hc_xn, n_tokens, cfg.n_embd, hc, cfg.rms_eps, streams[r]);
-                const bool record_hist = (compute_all_logits && n_tokens > 1 && rs.spec_snap_slots > 1);
-                launch_ple_conv_silu_add(rs.d_hc_xn, rs.d_ple_gated, lw.ple_conv1d.ptr, lw.ple_conv1d.type,
-                                         rs.ple_conv_state, rs.d_res_hc, n_tokens,
-                                         (int64_t) hc * cfg.n_embd, (int) cfg.ple_conv_kernel, (int) cfg.ple_ngram_size,
-                                         streams[r], record_hist ? rs.ple_conv_snap : nullptr,
-                                         record_hist ? rs.spec_snap_slots : 0);
+                const bool record_hist = (!bctx && compute_all_logits && n_tokens > 1 && rs.spec_snap_slots > 1);
+                if (is_paged_decode) {
+                    launch_ple_conv_silu_add_batched(rs.d_hc_xn, rs.d_ple_gated, lw.ple_conv1d.ptr, lw.ple_conv1d.type,
+                                                     rs.d_batch_ple_ptrs, rs.d_res_hc, n_tokens,
+                                                     (int64_t) hc * cfg.n_embd, (int) cfg.ple_conv_kernel, (int) cfg.ple_ngram_size,
+                                                     streams[r]);
+                } else {
+                    float * ple_st = is_paged_prefill ? rs.slot_ple_conv[(size_t) bctx->single_slot_id] : rs.ple_conv_state;
+                    launch_ple_conv_silu_add(rs.d_hc_xn, rs.d_ple_gated, lw.ple_conv1d.ptr, lw.ple_conv1d.type,
+                                             ple_st, rs.d_res_hc, n_tokens,
+                                             (int64_t) hc * cfg.n_embd, (int) cfg.ple_conv_kernel, (int) cfg.ple_ngram_size,
+                                             streams[r], record_hist ? rs.ple_conv_snap : nullptr,
+                                             record_hist ? rs.spec_snap_slots : 0);
+                }
                 if (opts_.verbose && r == 0) {
                     dbg_vec("L1.after_ple", rs.d_res_hc, (int64_t) cfg.hc_count * cfg.n_embd, streams[0]);
                 }
@@ -2606,11 +2753,13 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 if (use_q8_p2p_bar) {
                     float * norm_self = rs.d_norm + (size_t) r * sp_elems;
                     (void) run_hc_mix(rs, res_hc_sp, lw.hc_attn_norm, wd_a, lw.hc_attn_up,
-                                      merged_hc_a, sp_t_half, norm_self, streams[r], false, next_hc_bf16_ready[r] != 0, nullptr, wi_a, inj_sc_a);
+                                      merged_hc_a, sp_t_half, norm_self, streams[r], false,
+                                      next_hc_bf16_ready[r] == 1, nullptr, wi_a, inj_sc_a, false, next_hc_bf16_ready[r] == 2);
                 } else {
                     (void) run_hc_mix(rs, res_hc_sp, lw.hc_attn_norm, wd_a, lw.hc_attn_up,
-                                      merged_hc_a, sp_t_half, rs.d_norm, streams[r], false, next_hc_bf16_ready[r] != 0,
-                                      (uint16_t *) bf16_half_bufs[r], wi_a, inj_sc_a);
+                                      merged_hc_a, sp_t_half, rs.d_norm, streams[r], false,
+                                      next_hc_bf16_ready[r] == 1,
+                                      (uint16_t *) bf16_half_bufs[r], wi_a, inj_sc_a, false, next_hc_bf16_ready[r] == 2);
                 }
                 next_hc_bf16_ready[r] = 0;
                 if (r == 0) ptick(p_hc, t_mark);
@@ -2646,7 +2795,8 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 const float inj_sc_a = merged_hc_a ? lw.hc_attn_inj_scale : 0.0f;
                 hc_q8_ready = run_hc_mix(rs, rs.d_res_hc, lw.hc_attn_norm, wd_a, lw.hc_attn_up,
                                          merged_hc_a, n_tokens, rs.d_norm, streams[r],
-                                         next_hc_norm_ready[r] != 0, next_hc_bf16_ready[r] != 0, nullptr, wi_a, inj_sc_a);
+                                         next_hc_norm_ready[r] == 1, next_hc_bf16_ready[r] == 1, nullptr, wi_a, inj_sc_a,
+                                         next_hc_norm_ready[r] == 2, next_hc_bf16_ready[r] == 2);
                 next_hc_norm_ready[r] = 0;
                 next_hc_bf16_ready[r] = 0;
                 if (r == 0) ptick(p_hc, t_mark);
@@ -2681,7 +2831,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 const bool is_swa = (il < cfg.is_sliding_window.size() && cfg.is_sliding_window[il] != 0 && cfg.sliding_window > 0);
                 const int64_t swa_win = is_swa ? (int64_t) cfg.sliding_window : 0;
                 const RopeScalingParams rp = make_layer_rope(il, is_swa);
-                const int32_t * pos_dev_ptr = (n_tokens <= 16) ? rs.d_pos : nullptr;
+                const int32_t * pos_dev_ptr = (n_tokens <= 32) ? rs.d_pos : nullptr;
 
                 launch_mla_rope_and_kv_store(rs.d_q, rs.d_mla_kva, (const float *) lw.kv_a_norm.ptr, cfg.rms_eps,
                                              rs.kv_mla[il], n_tokens, pos, rs.n_head_local,
@@ -2703,12 +2853,33 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 const uint32_t l_hdv = lw.head_dim_v > 0 ? lw.head_dim_v : cfg.head_dim_v;
                 const int      l_nkv = lw.n_head_kv_loc > 0 ? (int) lw.n_head_kv_loc : rs.n_head_kv_local;
                 const int64_t  l_kv_cap = lw.kv_cap > 0 ? lw.kv_cap : (int64_t) opts_.max_seq_len;
-                const bool q_reuse = hc_q8_ready && !lw.w_q.has_hadamard;
-                const bool q_reuses_q8 = (lw.w_q.type != TensorType::F32 && lw.w_q.type != TensorType::F16 && lw.w_q.type != TensorType::BF16);
+                auto can_reuse_x = [&](const DeviceTensor & Wp, const DeviceTensor & Wc) -> bool {
+                    return (Wc.has_hadamard == Wp.has_hadamard) &&
+                           ((linear_uses_fp8_perrow(rs.kctx, Wp, n_tokens)  && linear_uses_fp8_perrow(rs.kctx, Wc, n_tokens)) ||
+                            (linear_uses_fwht_perrow(rs.kctx, Wp, n_tokens) && linear_uses_fwht_perrow(rs.kctx, Wc, n_tokens)) ||
+                            (linear_uses_q8(rs.kctx, Wp, n_tokens)          && linear_uses_q8(rs.kctx, Wc, n_tokens)));
+                };
+                const bool q_reuse = hc_q8_ready && !lw.w_q.has_hadamard && linear_uses_q8(rs.kctx, lw.w_q, n_tokens);
+                const bool l_is_swa = lw.is_swa;
+                const int64_t l_swa_win = l_is_swa ? (int64_t) cfg.sliding_window : 0;
+                const bool need_general_attn_pre =
+                    (l_swa_win > 0 || cfg.attn_logit_softcap > 0.0f || lw.attn_sink.ptr != nullptr ||
+                     l_hdv != l_hdk || l_hdk != cfg.head_dim_k || lw.k_eq_v || cfg.use_v_norm || lw.kv_is_ring ||
+                     cfg.rope_scaling_type != RopeScalingType::NONE ||
+                     cfg.rope_interleaved || cfg.rms_weight_plus1 || (l_is_swa && cfg.rope_local_freq_base > 0.0f));
+                const int l_gqa = (l_nkv > 0) ? (rs.n_head_local / l_nkv) : 0;
+                const bool gqa_fast_ok = (l_gqa == 16 || l_gqa == 12 || l_gqa == 8 || l_gqa == 6 || l_gqa == 4 ||
+                                          (n_tokens >= 17 && (l_gqa == 2 || l_gqa == 1)));
+                const int64_t fast_dec_max = rs.kctx.batch_invariant ? 64 : 32;
+                const bool fuse_split_qg = (cfg.has_attn_gate && !need_general_attn_pre && !lw.b_q.ptr &&
+                                            l_hdk == 256 && gqa_fast_ok &&
+                                            (n_tokens <= fast_dec_max || rs.kctx.is_gfx12));
                 if (cfg.has_attn_gate) {
                     launch_linear(rs.kctx, stage_tensor(rs, lw.w_q, streams[r]), rs.d_norm, rs.d_qkv_full, n_tokens, s_in, streams[r], false, q_reuse);
-                    launch_split_qg(rs.d_qkv_full, rs.d_q, rs.d_gate_attn, n_tokens, rs.n_head_local, l_hdk, streams[r]);
-                } else if (lw.w_attn_gate.ptr && n_tokens == 1 &&
+                    if (!fuse_split_qg) {
+                        launch_split_qg(rs.d_qkv_full, rs.d_q, rs.d_gate_attn, n_tokens, rs.n_head_local, l_hdk, streams[r]);
+                    }
+                } else if (lw.w_attn_gate.ptr && n_tokens == 1 && !rs.kctx.batch_invariant &&
                            launch_linear_pair_t1(rs.kctx, stage_tensor(rs, lw.w_q, streams[r]),
                                                  stage_tensor(rs, lw.w_attn_gate, streams[r]),
                                                  rs.d_norm, rs.d_q, rs.d_gate_attn, q_reuse, streams[r])) {
@@ -2716,16 +2887,16 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 } else {
                     launch_linear(rs.kctx, stage_tensor(rs, lw.w_q, streams[r]), rs.d_norm, rs.d_q, n_tokens, s_in, streams[r], false, q_reuse);
                     if (lw.w_attn_gate.ptr) {
-                        const bool gate_reuse = q_reuses_q8 && (lw.w_attn_gate.has_hadamard == lw.w_q.has_hadamard);
+                        const bool gate_reuse = can_reuse_x(lw.w_q, lw.w_attn_gate);
                         launch_linear(rs.kctx, stage_tensor(rs, lw.w_attn_gate, streams[r]), rs.d_norm, rs.d_gate_attn, n_tokens, s_in, streams[r], false, gate_reuse);
                     }
                 }
-                const bool k_reuse = q_reuses_q8 && (lw.w_k.has_hadamard == lw.w_q.has_hadamard);
+                const bool k_reuse = can_reuse_x(lw.w_q, lw.w_k);
                 if (lw.k_eq_v) {
                     launch_linear(rs.kctx, stage_tensor(rs, lw.w_k, streams[r]), rs.d_norm, rs.d_k, n_tokens, s_in, streams[r], false, k_reuse);
                 } else {
-                    const bool v_reuse = q_reuses_q8 && (lw.w_v.has_hadamard == lw.w_q.has_hadamard);
-                    if (!(n_tokens == 1 && launch_linear_pair_t1(rs.kctx, stage_tensor(rs, lw.w_k, streams[r]),
+                    const bool v_reuse = can_reuse_x(lw.w_q, lw.w_v);
+                    if (!(n_tokens == 1 && !rs.kctx.batch_invariant && launch_linear_pair_t1(rs.kctx, stage_tensor(rs, lw.w_k, streams[r]),
                                                                  stage_tensor(rs, lw.w_v, streams[r]),
                                                                  rs.d_norm, rs.d_k, rs.d_v, k_reuse && v_reuse, streams[r]))) {
                         launch_linear(rs.kctx, stage_tensor(rs, lw.w_k, streams[r]), rs.d_norm, rs.d_k, n_tokens, s_in, streams[r], false, k_reuse);
@@ -2748,9 +2919,81 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                      cfg.rope_scaling_type != RopeScalingType::NONE ||
                      cfg.rope_interleaved || cfg.rms_weight_plus1 || (is_swa && cfg.rope_local_freq_base > 0.0f));
 
-                const int32_t * pos_dev_ptr = (n_tokens <= 16) ? rs.d_pos : nullptr;
+                const int32_t * pos_dev_ptr = (!bctx && n_tokens <= 32) ? rs.d_pos : nullptr;
                 const float * v_src_ptr = lw.k_eq_v ? rs.d_k : rs.d_v;
-                if (need_general_attn) {
+                const float * qg_fused_ptr = fuse_split_qg ? rs.d_qkv_full : nullptr;
+                const float * fa_gate_ptr = fuse_split_qg ? rs.d_qkv_full :
+                                            ((cfg.has_attn_gate || lw.w_attn_gate.ptr) ? rs.d_gate_attn : nullptr);
+                const int64_t fa_gate_stride = fuse_split_qg ? (2 * l_hdk) : l_hdv;
+                const bool want_attn_q8 = (!use_tp && !has_post_norms_or_bias && n_tokens <= fast_dec_max &&
+                                           cfg.hc_count > 1 && !opts_.verbose && !lw.w_o.has_hadamard &&
+                                           lw.w_o.tier == MemoryTier::VRAM &&
+                                           lw.w_o.type != TensorType::F32 && lw.w_o.type != TensorType::F16 &&
+                                           lw.w_o.type != TensorType::BF16);
+                bool attn_out_q8_ready = false;
+                bool attn_gate_applied = false;
+                if (is_paged_decode) {
+                    const bool is_q8_kv = (opts_.kv_type == KvCacheType::Q8_0);
+                    launch_rope_kv_store_paged(rs.d_q, rs.d_k, v_src_ptr,
+                                               rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
+                                               is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
+                                               rs.d_batch_slots, rs.d_batch_pos, 0, 0,
+                                               n_tokens, rs.n_head_local, l_nkv,
+                                               l_hdk, l_rope_dim, cfg.rope_freq_base, streams[r],
+                                               (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr,
+                                               cfg.rms_eps, qg_fused_ptr);
+                    launch_flash_attention_paged(rs.d_q,
+                                                 rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
+                                                 is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
+                                                 rs.d_batch_slots, rs.d_batch_pos,
+                                                 rs.d_attn_out, n_tokens, rs.n_head_local, l_nkv, l_hdk,
+                                                 l_attn_scale, streams[r], &rs.kctx,
+                                                 fa_gate_ptr, fa_gate_stride, want_attn_q8,
+                                                 &attn_out_q8_ready, &attn_gate_applied);
+                } else if (is_paged_prefill) {
+                    const bool is_q8_kv = (opts_.kv_type == KvCacheType::Q8_0);
+                    launch_rope_kv_store_paged(rs.d_q, rs.d_k, v_src_ptr,
+                                               rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
+                                               is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
+                                               nullptr, nullptr, bctx->single_slot_id, pos,
+                                               n_tokens, rs.n_head_local, l_nkv,
+                                               l_hdk, l_rope_dim, cfg.rope_freq_base, streams[r],
+                                               (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr,
+                                               cfg.rms_eps, qg_fused_ptr);
+                    if (n_tokens == 1) {
+                        launch_flash_attention_paged(rs.d_q,
+                                                     rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
+                                                     is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
+                                                     rs.d_batch_slots, rs.d_batch_pos,
+                                                     rs.d_attn_out, 1, rs.n_head_local, l_nkv, l_hdk,
+                                                     l_attn_scale, streams[r], &rs.kctx,
+                                                     fa_gate_ptr, fa_gate_stride, want_attn_q8,
+                                                     &attn_out_q8_ready, &attn_gate_applied);
+                    } else {
+                        launch_paged_kv_gather_layer(rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
+                                                     rs.kv_scratch_k, rs.kv_scratch_k_s, rs.kv_scratch_v, rs.kv_scratch_v_s,
+                                                     is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
+                                                     bctx->single_slot_id, pos + n_tokens, l_kv_cap, l_nkv, l_hdk, streams[r]);
+                        if (is_q8_kv) {
+                            launch_flash_attention_q8(rs.d_q,
+                                                      (const int8_t *) rs.kv_scratch_k, rs.kv_scratch_k_s,
+                                                      (const int8_t *) rs.kv_scratch_v, rs.kv_scratch_v_s,
+                                                      rs.d_attn_out, n_tokens, pos, rs.n_head_local, l_nkv,
+                                                      l_hdk, l_kv_cap, l_attn_scale, streams[r],
+                                                      nullptr, &rs.kctx,
+                                                      fa_gate_ptr, fa_gate_stride, want_attn_q8,
+                                                      &attn_out_q8_ready, &attn_gate_applied);
+                        } else {
+                            launch_flash_attention(rs.d_q,
+                                                   (const uint16_t *) rs.kv_scratch_k, (const uint16_t *) rs.kv_scratch_v,
+                                                   rs.d_attn_out, n_tokens, pos, rs.n_head_local, l_nkv,
+                                                   l_hdk, l_kv_cap, l_attn_scale, streams[r],
+                                                   nullptr, &rs.kctx,
+                                                   fa_gate_ptr, fa_gate_stride, want_attn_q8,
+                                                   &attn_out_q8_ready, &attn_gate_applied);
+                        }
+                    }
+                } else if (need_general_attn) {
                     const RopeScalingParams rp = make_layer_rope(il, is_swa);
                     launch_rope_scaled_kv_store(rs.d_q, rs.d_k, v_src_ptr, rs.kv_k[il], rs.kv_v[il],
                                                 n_tokens, pos, rs.n_head_local, l_nkv,
@@ -2770,41 +3013,54 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                                                 n_tokens, pos, rs.n_head_local, l_nkv,
                                                 l_hdk, l_rope_dim, cfg.rope_freq_base, l_kv_cap,
                                                 streams[r], pos_dev_ptr,
-                                                (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr, cfg.rms_eps);
+                                                (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr, cfg.rms_eps,
+                                                qg_fused_ptr);
                     launch_flash_attention_q8(rs.d_q,
                                               rs.kv_k_q[il], rs.kv_k_s[il], rs.kv_v_q[il], rs.kv_v_s[il],
                                               rs.d_attn_out, n_tokens, pos, rs.n_head_local, l_nkv,
                                               l_hdk, l_kv_cap, l_attn_scale, streams[r],
-                                              pos_dev_ptr, &rs.kctx);
+                                              pos_dev_ptr, &rs.kctx,
+                                              fa_gate_ptr, fa_gate_stride, want_attn_q8,
+                                              &attn_out_q8_ready, &attn_gate_applied);
                 } else {
                     launch_rope_and_kv_store(rs.d_q, rs.d_k, v_src_ptr, rs.kv_k[il], rs.kv_v[il],
                                              n_tokens, pos, rs.n_head_local, l_nkv,
                                              l_hdk, l_rope_dim, cfg.rope_freq_base, l_kv_cap,
                                              streams[r], pos_dev_ptr,
-                                             (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr, cfg.rms_eps);
+                                             (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr, cfg.rms_eps,
+                                             false, qg_fused_ptr);
                     launch_flash_attention(rs.d_q, rs.kv_k[il], rs.kv_v[il], rs.d_attn_out,
                                            n_tokens, pos, rs.n_head_local, l_nkv,
                                            l_hdk, l_kv_cap, l_attn_scale, streams[r],
-                                           pos_dev_ptr, &rs.kctx);
+                                           pos_dev_ptr, &rs.kctx,
+                                           fa_gate_ptr, fa_gate_stride, want_attn_q8,
+                                           &attn_out_q8_ready, &attn_gate_applied);
                 }
                 if (r == 0) ptick(p_att_fa, t_mark);
 
-                if (cfg.has_attn_gate || lw.w_attn_gate.ptr) {
+                if ((cfg.has_attn_gate || lw.w_attn_gate.ptr) && !attn_gate_applied) {
                     launch_mul_sigmoid_f32(rs.d_attn_out, rs.d_gate_attn, rs.d_attn_out,
                                            (int64_t) n_tokens * rs.n_head_local * l_hdv, streams[r]);
+                    attn_out_q8_ready = false;
                 }
 
-                if (!use_tp && !has_post_norms_or_bias && n_tokens <= 16 && cfg.hc_count > 1 && !opts_.verbose &&
+                const bool attn_o_bf16 = (!use_tp && !has_post_norms_or_bias && !opts_.verbose && !rs.kctx.batch_invariant &&
+                                          cfg.hc_count > 1 && n_tokens >= 64 && cfg.n_embd >= 512 && (cfg.n_embd % 8 == 0) &&
+                                          (linear_uses_fp8_perrow(rs.kctx, lw.w_o, n_tokens) ||
+                                           linear_uses_fwht_perrow(rs.kctx, lw.w_o, n_tokens)));
+                bool att_partsq = false;
+                if (!use_tp && !has_post_norms_or_bias && n_tokens <= fast_dec_max && cfg.hc_count > 1 && !opts_.verbose &&
                     launch_linear_splitk_hc_combine(rs.kctx, stage_tensor(rs, lw.w_o, streams[r]),
                                                     rs.d_attn_out, rs.d_res_hc, rs.d_hc_inject,
-                                                    cfg.n_embd, (int) cfg.hc_count, false, streams[r],
+                                                    cfg.n_embd, (int) cfg.hc_count, attn_out_q8_ready, streams[r],
                                                     (const float *) lw.hc_ffn_norm.ptr, rs.d_hc_xn, cfg.rms_eps, n_tokens,
-                                                    signs_for(rs, lw.w_o.ne[0]))) {
+                                                    signs_for(rs, lw.w_o.ne[0]), &att_partsq)) {
                     attn_combined_hc[r] = 1;
-                    next_hc_norm_ready[r] = 1;
+                    next_hc_norm_ready[r] = att_partsq ? 2 : 1;
                 } else {
                     launch_linear(rs.kctx, stage_tensor(rs, lw.w_o, streams[r]), rs.d_attn_out, proj_a, n_tokens,
-                                  signs_for(rs, lw.w_o.ne[0]), streams[r]);
+                                  signs_for(rs, lw.w_o.ne[0]), streams[r], false, false, attn_o_bf16);
+                    if (attn_o_bf16) attn_combined_hc[r] = 2; // sentinel: proj_a holds BF16!
                 }
                 if (r == 0) ptick(p_att_p, t_mark);
             } else {
@@ -2817,25 +3073,45 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 const float * z_src    = rs.d_gate_attn;
                 int64_t qkv_stride     = conv_dim;
                 int64_t z_stride       = ssm_in_loc;
-                bool qkv_quantized_q8  = hc_q8_ready;
+                auto can_reuse_gdn_x = [&](const DeviceTensor & Wp, const DeviceTensor & Wc) -> bool {
+                    return (Wc.has_hadamard == Wp.has_hadamard) &&
+                           ((linear_uses_fp8_perrow(rs.kctx, Wp, n_tokens)  && linear_uses_fp8_perrow(rs.kctx, Wc, n_tokens)) ||
+                            (linear_uses_fwht_perrow(rs.kctx, Wp, n_tokens) && linear_uses_fwht_perrow(rs.kctx, Wc, n_tokens)) ||
+                            (linear_uses_q8(rs.kctx, Wp, n_tokens)          && linear_uses_q8(rs.kctx, Wc, n_tokens)));
+                };
+                const int64_t gdn_fast_max = rs.kctx.batch_invariant ? 64 : 32;
+                const bool record_hist = (!bctx && compute_all_logits && n_tokens > 1 && rs.spec_snap_slots > 1);
+                const bool qkvz_bf16_ok =
+                    (lw.w_qkv_gate.ptr != nullptr && rs.kctx.is_gfx12 && !rs.kctx.batch_invariant && n_tokens >= 64 && !record_hist &&
+                     cfg.ssm_state_size == 128 && cfg.ssm_conv_kernel == 4 &&
+                     nv_loc > 0 && nv_loc <= 64 && nk_loc > 0 && nk_loc <= nv_loc && (nv_loc % 2 == 0) &&
+                     lw.w_qkv_gate.ne[1] >= 512 && (lw.w_qkv_gate.ne[1] % 8 == 0) &&
+                     (linear_uses_fp8_perrow(rs.kctx, lw.w_qkv_gate, n_tokens) ||
+                      linear_uses_fwht_perrow(rs.kctx, lw.w_qkv_gate, n_tokens)) &&
+                     lw.w_ssm_out.tier == MemoryTier::VRAM &&
+                     (linear_uses_fp8_perrow(rs.kctx, lw.w_ssm_out, n_tokens) ||
+                      linear_uses_fwht_perrow(rs.kctx, lw.w_ssm_out, n_tokens)) &&
+                     rs.kctx.bf16_weight_elems >= 33ull * 1024 * 1024 &&
+                     rs.kctx.bf16_act_elems    >= 33ull * 1024 * 1024 &&
+                     rs.kctx.fwht_elems        >= 24ull * 1024 * 1024);
                 if (lw.w_qkv_gate.ptr) {
-                    const bool qkv_reuse = hc_q8_ready && !lw.w_qkv_gate.has_hadamard;
-                    launch_linear(rs.kctx, stage_tensor(rs, lw.w_qkv_gate, streams[r]), rs.d_norm, rs.d_qkvz_raw, n_tokens, s_in, streams[r], false, qkv_reuse);
+                    const bool qkv_reuse = hc_q8_ready && !lw.w_qkv_gate.has_hadamard && linear_uses_q8(rs.kctx, lw.w_qkv_gate, n_tokens);
+                    launch_linear(rs.kctx, stage_tensor(rs, lw.w_qkv_gate, streams[r]), rs.d_norm, rs.d_qkvz_raw, n_tokens, s_in, streams[r], false, qkv_reuse, qkvz_bf16_ok);
                     qkv_src    = rs.d_qkvz_raw;
-                    z_src      = rs.d_qkvz_raw + conv_dim;
+                    z_src      = qkvz_bf16_ok ? (const float *) (((const uint16_t *) rs.d_qkvz_raw) + conv_dim)
+                                              : (rs.d_qkvz_raw + conv_dim);
                     qkv_stride = conv_dim + ssm_in_loc;
                     z_stride   = conv_dim + ssm_in_loc;
-                    qkv_quantized_q8 = (lw.w_qkv_gate.type != TensorType::F32 && lw.w_qkv_gate.type != TensorType::F16 && lw.w_qkv_gate.type != TensorType::BF16);
                 } else {
-                    launch_linear(rs.kctx, stage_tensor(rs, lw.w_qkv, streams[r]), rs.d_norm, rs.d_qkv_full, n_tokens, s_in, streams[r], false, hc_q8_ready && !lw.w_qkv.has_hadamard);
-                    qkv_quantized_q8 = (lw.w_qkv.type != TensorType::F32 && lw.w_qkv.type != TensorType::F16 && lw.w_qkv.type != TensorType::BF16);
+                    launch_linear(rs.kctx, stage_tensor(rs, lw.w_qkv, streams[r]), rs.d_norm, rs.d_qkv_full, n_tokens, s_in, streams[r], false,
+                                  hc_q8_ready && !lw.w_qkv.has_hadamard && linear_uses_q8(rs.kctx, lw.w_qkv, n_tokens));
                     launch_linear(rs.kctx, stage_tensor(rs, lw.w_attn_gate, streams[r]), rs.d_norm, rs.d_gate_attn, n_tokens, s_in, streams[r], false,
-                                  qkv_quantized_q8 && (lw.w_attn_gate.has_hadamard == lw.w_qkv.has_hadamard));
+                                  can_reuse_gdn_x(lw.w_qkv, lw.w_attn_gate));
                 }
+                const DeviceTensor & w_qkv_prev = lw.w_qkv_gate.ptr ? lw.w_qkv_gate : lw.w_qkv;
                 if (lw.w_ssm_ba.ptr) {
-                    const bool prev_had = lw.w_qkv_gate.ptr ? lw.w_qkv_gate.has_hadamard : lw.w_qkv.has_hadamard;
-                    const bool ba_reuse = qkv_quantized_q8 && (lw.w_ssm_ba.has_hadamard == prev_had);
-                    if (!(n_tokens <= 16 &&
+                    const bool ba_reuse = can_reuse_gdn_x(w_qkv_prev, lw.w_ssm_ba);
+                    if (!(n_tokens <= gdn_fast_max &&
                           launch_gdn_ba_gates_t1(rs.kctx, stage_tensor(rs, lw.w_ssm_ba, streams[r]), rs.d_norm,
                                                  (const float *) lw.ssm_dt.ptr, (const float *) lw.ssm_a.ptr,
                                                  rs.d_gdn_g, rs.d_gdn_b, nv_loc, ba_reuse, streams[r], n_tokens,
@@ -2848,54 +3124,104 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                                          n_tokens, nv_loc, streams[r], /*interleaved_ba=*/true, a_ratio);
                     }
                 } else {
-                    const bool ab_reuse = qkv_quantized_q8 && !lw.w_ssm_alpha.has_hadamard && !lw.w_qkv.has_hadamard;
-                    launch_linear(rs.kctx, lw.w_ssm_alpha, rs.d_norm, rs.d_gdn_alpha, n_tokens, s_in, streams[r], false, ab_reuse);
-                    launch_linear(rs.kctx, lw.w_ssm_beta,  rs.d_norm, rs.d_gdn_beta,  n_tokens, s_in, streams[r], false, ab_reuse && !lw.w_ssm_beta.has_hadamard);
+                    const bool a_reuse = can_reuse_gdn_x(w_qkv_prev, lw.w_ssm_alpha);
+                    const bool b_reuse = can_reuse_gdn_x(w_qkv_prev, lw.w_ssm_beta);
+                    launch_linear(rs.kctx, lw.w_ssm_alpha, rs.d_norm, rs.d_gdn_alpha, n_tokens, s_in, streams[r], false, a_reuse);
+                    launch_linear(rs.kctx, lw.w_ssm_beta,  rs.d_norm, rs.d_gdn_beta,  n_tokens, s_in, streams[r], false, b_reuse);
                     launch_gdn_gates(rs.d_gdn_alpha, rs.d_gdn_beta, (const float *) lw.ssm_dt.ptr,
                                      (const float *) lw.ssm_a.ptr, rs.d_gdn_g, rs.d_gdn_b,
                                      n_tokens, nv_loc, streams[r], /*interleaved_ba=*/false);
                 }
                 if (r == 0) ptick(p_gdn_p, t_mark);
 
-                const bool record_hist = (compute_all_logits && n_tokens > 1 && rs.spec_snap_slots > 1);
-                const bool fuse_qk_l2  = (cfg.ssm_state_size == 128 && (conv_dim % 128 == 0) &&
-                                          (n_tokens <= 16 || (n_tokens >= 32 && !record_hist)));
-                launch_ssm_conv1d_silu(qkv_src, (const float *) lw.ssm_conv1d.ptr,
-                                       rs.ssm_conv_state[il], rs.d_conv_out,
-                                       n_tokens, conv_dim, cfg.ssm_conv_kernel, streams[r],
-                                       record_hist ? rs.ssm_conv_snap[il] : nullptr,
-                                       record_hist ? rs.spec_snap_slots : 0, qkv_stride,
-                                       fuse_qk_l2 ? nk_loc : 0,
-                                       fuse_qk_l2 ? cfg.ssm_state_size : 0, cfg.rms_eps);
+                if (is_paged_decode) {
+                    const bool qk_normed_b = (cfg.ssm_state_size == 128 && (conv_dim % 128 == 0));
+                    launch_ssm_conv1d_silu_batched(qkv_src, (const float *) lw.ssm_conv1d.ptr,
+                                                   rs.d_batch_conv_ptrs + (size_t) il * 64ull, rs.d_conv_out,
+                                                   n_tokens, conv_dim, cfg.ssm_conv_kernel, qkv_stride,
+                                                   qk_normed_b ? nk_loc : 0, qk_normed_b ? cfg.ssm_state_size : 0,
+                                                   cfg.rms_eps, streams[r]);
+                    launch_gdn_step_batched(rs.d_conv_out, rs.d_gdn_g, rs.d_gdn_b,
+                                            rs.d_batch_ssm_ptrs + (size_t) il * 64ull, rs.d_attn_out,
+                                            n_tokens, nk_loc, nv_loc, cfg.ssm_state_size,
+                                            cfg.rms_eps, streams[r], qk_normed_b);
+                } else {
+                    float * conv_st_ptr = is_paged_prefill ? rs.slot_ssm_conv[(size_t) bctx->single_slot_id][il]  : rs.ssm_conv_state[il];
+                    float * ssm_st_ptr  = is_paged_prefill ? rs.slot_ssm_state[(size_t) bctx->single_slot_id][il] : rs.ssm_state[il];
+                    if (n_tokens == 1 && !record_hist && !rs.kctx.batch_invariant &&
+                        launch_gdn_conv1d_step_t1(rs.kctx, qkv_src, (const float *) lw.ssm_conv1d.ptr,
+                                                  conv_st_ptr, rs.d_gdn_g, rs.d_gdn_b,
+                                                  ssm_st_ptr, rs.d_attn_out,
+                                                  nk_loc, nv_loc, cfg.ssm_state_size,
+                                                  cfg.ssm_conv_kernel, qkv_stride, cfg.rms_eps, streams[r])) {
+                        // Single-launch fused Conv1D + SiLU + Q/K L2-norm + exact FP32 GDN step!
+                    } else if (n_tokens >= 64 && !record_hist && !rs.kctx.batch_invariant &&
+                               launch_gdn_conv1d_wy_prefill(rs.kctx, qkv_src, (const float *) lw.ssm_conv1d.ptr,
+                                                            conv_st_ptr, rs.d_gdn_g, rs.d_gdn_b,
+                                                            ssm_st_ptr, rs.d_attn_out,
+                                                            n_tokens, nk_loc, nv_loc, cfg.ssm_state_size,
+                                                            cfg.ssm_conv_kernel, qkv_stride, cfg.rms_eps, streams[r],
+                                                            qkvz_bf16_ok)) {
+                        // Fused Prefill Conv1D + SiLU + Q/K L2-norm + WY Pack + WMMA Chunked GDN (ZERO d_conv_out DRAM!)
+                    } else {
+                        const bool fuse_qk_l2  = (cfg.ssm_state_size == 128 && (conv_dim % 128 == 0) &&
+                                                  (n_tokens <= 32 || (n_tokens >= 32 && !record_hist)));
+                        launch_ssm_conv1d_silu(qkv_src, (const float *) lw.ssm_conv1d.ptr,
+                                               conv_st_ptr, rs.d_conv_out,
+                                               n_tokens, conv_dim, cfg.ssm_conv_kernel, streams[r],
+                                               record_hist ? rs.ssm_conv_snap[il] : nullptr,
+                                               record_hist ? rs.spec_snap_slots : 0, qkv_stride,
+                                               fuse_qk_l2 ? nk_loc : 0,
+                                               fuse_qk_l2 ? cfg.ssm_state_size : 0, cfg.rms_eps);
 
-                launch_gdn_step(rs.d_conv_out, rs.d_gdn_g, rs.d_gdn_b, rs.ssm_state[il], rs.d_attn_out,
-                                n_tokens, nk_loc, nv_loc, cfg.ssm_state_size,
-                                cfg.rms_eps, streams[r],
-                                record_hist ? rs.ssm_state_snap[il] : nullptr,
-                                record_hist ? rs.spec_snap_slots : 0, &rs.kctx, fuse_qk_l2);
+                        launch_gdn_step(rs.d_conv_out, rs.d_gdn_g, rs.d_gdn_b, ssm_st_ptr, rs.d_attn_out,
+                                        n_tokens, nk_loc, nv_loc, cfg.ssm_state_size,
+                                        cfg.rms_eps, streams[r],
+                                        record_hist ? rs.ssm_state_snap[il] : nullptr,
+                                        record_hist ? rs.spec_snap_slots : 0, &rs.kctx, fuse_qk_l2);
+                    }
+                }
 
                 const bool use_sig_gate = (cfg.architecture == "qwen4exp");
-                const bool gdn_out_q8 = (n_tokens <= 16 && cfg.ssm_state_size == 128 &&
+                const bool gdn_out_fp8  = (cfg.ssm_state_size == 128 && (nv_loc % 2 == 0) && nv_loc <= 64 &&
+                                           (z_stride % 8 == 0) && (((uintptr_t) z_src & 15u) == 0) &&
+                                           lw.w_ssm_out.tier == MemoryTier::VRAM &&
+                                           linear_uses_fp8_perrow(rs.kctx, lw.w_ssm_out, n_tokens));
+                const bool gdn_out_fwht = (!gdn_out_fp8 && cfg.ssm_state_size == 128 && (nv_loc % 2 == 0) && nv_loc <= 64 &&
+                                           (z_stride % 8 == 0) && (((uintptr_t) z_src & 15u) == 0) &&
+                                           lw.w_ssm_out.tier == MemoryTier::VRAM &&
+                                           linear_uses_fwht_perrow(rs.kctx, lw.w_ssm_out, n_tokens));
+                const bool gdn_out_q8 = (!gdn_out_fp8 && !gdn_out_fwht && cfg.ssm_state_size == 128 &&
                                          !lw.w_ssm_out.has_hadamard && lw.w_ssm_out.tier == MemoryTier::VRAM &&
-                                         lw.w_ssm_out.type != TensorType::F32 && lw.w_ssm_out.type != TensorType::F16 &&
-                                         lw.w_ssm_out.type != TensorType::BF16);
+                                         linear_uses_q8(rs.kctx, lw.w_ssm_out, n_tokens));
+                const bool skip_gdn_f32 = ((gdn_out_fp8 || gdn_out_fwht || gdn_out_q8) && n_tokens >= 17 && !rs.kctx.batch_invariant && !opts_.verbose);
+                const int8_t * ssm_out_signs = lw.w_ssm_out.has_hadamard
+                                               ? (lw.w_ssm_out.hadamard_signs_dev ? lw.w_ssm_out.hadamard_signs_dev : signs_for(rs, lw.w_ssm_out.ne[0]))
+                                               : nullptr;
                 launch_gated_rmsnorm(rs.d_attn_out, (const float *) lw.ssm_norm.ptr, z_src,
-                                     rs.d_attn_out, n_tokens, nv_loc, cfg.ssm_state_size,
+                                     skip_gdn_f32 ? nullptr : rs.d_attn_out, n_tokens, nv_loc, cfg.ssm_state_size,
                                      cfg.rms_eps, use_sig_gate, streams[r], z_stride,
-                                     gdn_out_q8 ? &rs.kctx : nullptr);
+                                     (gdn_out_fp8 || gdn_out_fwht || gdn_out_q8) ? &rs.kctx : nullptr,
+                                     gdn_out_fwht, ssm_out_signs, qkvz_bf16_ok, gdn_out_fp8);
                 if (r == 0) ptick(p_gdn_s, t_mark);
 
-                if (!use_tp && n_tokens <= 16 && cfg.hc_count > 1 && !opts_.verbose &&
+                const bool ssm_o_bf16 = (!use_tp && !has_post_norms_or_bias && !opts_.verbose && !rs.kctx.batch_invariant &&
+                                         cfg.hc_count > 1 && n_tokens >= 64 && cfg.n_embd >= 512 && (cfg.n_embd % 8 == 0) &&
+                                         (linear_uses_fp8_perrow(rs.kctx, lw.w_ssm_out, n_tokens) ||
+                                          linear_uses_fwht_perrow(rs.kctx, lw.w_ssm_out, n_tokens)));
+                bool ssm_partsq = false;
+                if (!use_tp && n_tokens <= gdn_fast_max && cfg.hc_count > 1 && !opts_.verbose &&
                     launch_linear_splitk_hc_combine(rs.kctx, stage_tensor(rs, lw.w_ssm_out, streams[r]),
                                                     rs.d_attn_out, rs.d_res_hc, rs.d_hc_inject,
                                                     cfg.n_embd, (int) cfg.hc_count, gdn_out_q8, streams[r],
                                                     (const float *) lw.hc_ffn_norm.ptr, rs.d_hc_xn, cfg.rms_eps, n_tokens,
-                                                    signs_for(rs, lw.w_ssm_out.ne[0]))) {
+                                                    signs_for(rs, lw.w_ssm_out.ne[0]), &ssm_partsq)) {
                     attn_combined_hc[r] = 1;
-                    next_hc_norm_ready[r] = 1;
+                    next_hc_norm_ready[r] = ssm_partsq ? 2 : 1;
                 } else {
                     launch_linear(rs.kctx, stage_tensor(rs, lw.w_ssm_out, streams[r]), rs.d_attn_out, proj_a, n_tokens,
-                                  signs_for(rs, lw.w_ssm_out.ne[0]), streams[r], false, gdn_out_q8);
+                                  signs_for(rs, lw.w_ssm_out.ne[0]), streams[r], false, gdn_out_q8 || gdn_out_fwht || gdn_out_fp8, ssm_o_bf16);
+                    if (ssm_o_bf16) attn_combined_hc[r] = 2; // sentinel: proj_a holds BF16!
                 }
                 if (r == 0) ptick(p_gdn_p, t_mark);
             }
@@ -2964,18 +3290,18 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
         }
 
-        if (!attn_combined_hc[0]) {
+        if (attn_combined_hc[0] != 1) {
             run_ranks([&](int r) {
-                if (attn_combined_hc[r]) return;
+                if (attn_combined_hc[r] == 1) return;
                 RankState & rs = ranks_[r];
                 (void) hipSetDevice(rs.device_id);
                 const int hc_nt = sp_active ? sp_t_half : n_tokens;
                 float * res_hc_eff = sp_active ? (rs.d_res_hc + (size_t) r * (size_t) sp_t_half * hc_dim_all) : rs.d_res_hc;
+                float * proj_a = use_p2p_ar ? rs.d_p2p_buf[0] : rs.d_proj_out;
                 const uint16_t * proj_bf16 = attn_bf16_out
                     ? (sp_active ? (use_q8_p2p_bar ? sdma_bf16_out(r) : (const uint16_t *) bf16_half_bufs[r])
                                  : (const uint16_t *) bf16_full_bufs[r])
-                    : nullptr;
-                float * proj_a = use_p2p_ar ? rs.d_p2p_buf[0] : rs.d_proj_out;
+                    : ((attn_combined_hc[r] == 2) ? (const uint16_t *) proj_a : nullptr);
                 if (rs.layers[il].b_o.ptr && !proj_bf16) {
                     launch_add_bias_f32(proj_a, rs.layers[il].b_o.ptr, rs.layers[il].b_o.type, n_tokens, cfg.n_embd, streams[r]);
                 }
@@ -2986,18 +3312,24 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 if (cfg.enable_ihc) {
                     launch_ihc_post_add(rs.d_res_hc, proj_a, rs.d_hc_inject, n_tokens, cfg.n_embd, (int) cfg.hc_count, streams[r]);
                 } else if (cfg.hc_count > 1) {
-                    if (hc_nt <= 16 && !proj_bf16 &&
+                    const LayerWeights & lw_cur = rs.layers[il];
+                    const bool next_ffn_merged = (lw_cur.hc_ffn_down_inject.ptr != nullptr);
+                    const bool want_next_fp8 = hc_sublayer_wants_fp8(
+                        rs, next_ffn_merged ? lw_cur.hc_ffn_down_inject : lw_cur.hc_ffn_down,
+                        lw_cur.hc_ffn_up, next_ffn_merged, hc_nt);
+                    const int max_q8_hc_a = rs.kctx.batch_invariant ? 64 : 32;
+                    if (hc_nt <= max_q8_hc_a && !proj_bf16 &&
                         launch_hc_combine_norm_q8(rs.kctx, res_hc_eff, proj_a, rs.d_hc_inject,
                                                   (const float *) rs.layers[il].hc_ffn_norm.ptr, rs.d_hc_xn,
                                                   hc_nt, cfg.n_embd, (int) cfg.hc_count, cfg.rms_eps, streams[r])) {
                         next_hc_norm_ready[r] = 1;
-                    } else if (hc_nt >= 32 &&
+                    } else if (hc_nt > max_q8_hc_a &&
                                launch_hc_combine_norm_bf16(res_hc_eff, proj_a, rs.d_hc_inject,
                                                            (const float *) rs.layers[il].hc_ffn_norm.ptr,
                                                            (uint16_t *) rs.d_hc_xn,
                                                            hc_nt, cfg.n_embd, (int) cfg.hc_count, cfg.rms_eps, streams[r],
-                                                           proj_bf16)) {
-                        next_hc_bf16_ready[r] = 1;
+                                                           proj_bf16, want_next_fp8)) {
+                        next_hc_bf16_ready[r] = want_next_fp8 ? 2 : 1;
                     } else if (proj_bf16) {
                         launch_hc_combine_bf16_in(res_hc_eff, proj_bf16, rs.d_hc_inject, hc_nt, cfg.n_embd, (int) cfg.hc_count, streams[r]);
                     } else {
@@ -3023,11 +3355,13 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 if (use_q8_p2p_bar) {
                     float * norm_self = rs.d_norm + (size_t) r * sp_elems;
                     (void) run_hc_mix(rs, res_hc_sp, lw.hc_ffn_norm, wd_f, lw.hc_ffn_up,
-                                      merged_hc_f, sp_t_half, norm_self, streams[r], false, next_hc_bf16_ready[r] != 0, nullptr, wi_f, inj_sc_f);
+                                      merged_hc_f, sp_t_half, norm_self, streams[r], false,
+                                      next_hc_bf16_ready[r] == 1, nullptr, wi_f, inj_sc_f, false, next_hc_bf16_ready[r] == 2);
                 } else {
                     (void) run_hc_mix(rs, res_hc_sp, lw.hc_ffn_norm, wd_f, lw.hc_ffn_up,
-                                      merged_hc_f, sp_t_half, rs.d_norm, streams[r], false, next_hc_bf16_ready[r] != 0,
-                                      (uint16_t *) bf16_half_bufs[r], wi_f, inj_sc_f);
+                                      merged_hc_f, sp_t_half, rs.d_norm, streams[r], false,
+                                      next_hc_bf16_ready[r] == 1,
+                                      (uint16_t *) bf16_half_bufs[r], wi_f, inj_sc_f, false, next_hc_bf16_ready[r] == 2);
                 }
                 next_hc_bf16_ready[r] = 0;
                 if (r == 0) ptick(p_hc, t_mark);
@@ -3048,10 +3382,12 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 const int8_t * s_in = signs_for(rs, cfg.n_embd);
                 DeviceTensor wg = stage_tensor(rs, lw.w_ffn_gate, streams[r]);
                 DeviceTensor wu = stage_tensor(rs, lw.w_ffn_up, streams[r]);
-                if (!(n_tokens == 1 && launch_linear_pair_t1(rs.kctx, wg, wu, rs.d_norm, rs.d_ffn_a, rs.d_ffn_b, false, streams[r]))) {
+                if (!(n_tokens == 1 && !rs.kctx.batch_invariant && launch_linear_pair_t1(rs.kctx, wg, wu, rs.d_norm, rs.d_ffn_a, rs.d_ffn_b, false, streams[r]))) {
                     launch_linear(rs.kctx, wg, rs.d_norm, rs.d_ffn_a, n_tokens, s_in, streams[r], false, false);
                     const bool up_reuse = (wu.has_hadamard == wg.has_hadamard) &&
-                                          (wg.type != TensorType::F32 && wg.type != TensorType::F16 && wg.type != TensorType::BF16);
+                                          ((linear_uses_fp8_perrow(rs.kctx, wg, n_tokens)  && linear_uses_fp8_perrow(rs.kctx, wu, n_tokens)) ||
+                                           (linear_uses_fwht_perrow(rs.kctx, wg, n_tokens) && linear_uses_fwht_perrow(rs.kctx, wu, n_tokens)) ||
+                                           (linear_uses_q8(rs.kctx, wg, n_tokens)          && linear_uses_q8(rs.kctx, wu, n_tokens)));
                     launch_linear(rs.kctx, wu, rs.d_norm, rs.d_ffn_b, n_tokens, s_in, streams[r], false, up_reuse);
                 }
                 if (cfg.use_geglu) {
@@ -3069,6 +3405,11 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             }
         }
 
+        const bool can_fuse_moe_hc_combine =
+            (!use_tp && !has_post_norms_or_bias && !layer_dual_ffn && !opts_.verbose &&
+             n_tokens == 1 && !ranks_[0].kctx.batch_invariant && cfg.hc_count == 4 && !cfg.enable_ihc &&
+             !(il + 1 < cfg.n_layer && ranks_[0].layers[il + 1].has_ple));
+        std::vector<uint8_t> ffn_combined_hc_r((size_t) L, 0);
         run_ranks([&](int r) {
             RankState & rs = ranks_[r];
             LayerWeights & lw = rs.layers[il];
@@ -3108,7 +3449,8 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 const float inj_sc_f = merged_hc_f ? lw.hc_ffn_inj_scale : 0.0f;
                 ffn_hc_q8_ready = run_hc_mix(rs, rs.d_res_hc, lw.hc_ffn_norm, wd_f, lw.hc_ffn_up,
                                              merged_hc_f, n_tokens, rs.d_norm, streams[r],
-                                             next_hc_norm_ready[r] != 0, next_hc_bf16_ready[r] != 0, nullptr, wi_f, inj_sc_f);
+                                             next_hc_norm_ready[r] == 1, next_hc_bf16_ready[r] == 1, nullptr, wi_f, inj_sc_f,
+                                             next_hc_norm_ready[r] == 2, next_hc_bf16_ready[r] == 2);
                 next_hc_norm_ready[r] = 0;
                 next_hc_bf16_ready[r] = 0;
                 if (r == 0) ptick(p_hc, t_mark);
@@ -3124,10 +3466,13 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             const int8_t * s_in = signs_for(rs, cfg.n_embd);
             if (!is_moe) {
                 DeviceTensor wg = stage_tensor(rs, lw.w_ffn_gate, streams[r]);
-                launch_linear(rs.kctx, wg, rs.d_norm, rs.d_ffn_a, n_tokens, s_in, streams[r], false, ffn_hc_q8_ready && !wg.has_hadamard);
+                launch_linear(rs.kctx, wg, rs.d_norm, rs.d_ffn_a, n_tokens, s_in, streams[r], false,
+                              ffn_hc_q8_ready && !wg.has_hadamard && linear_uses_q8(rs.kctx, wg, n_tokens));
                 DeviceTensor wu = stage_tensor(rs, lw.w_ffn_up, streams[r]);
                 const bool up_reuse = (wu.has_hadamard == wg.has_hadamard) &&
-                                      (wg.type != TensorType::F32 && wg.type != TensorType::F16 && wg.type != TensorType::BF16);
+                                      ((linear_uses_fp8_perrow(rs.kctx, wg, n_tokens)  && linear_uses_fp8_perrow(rs.kctx, wu, n_tokens)) ||
+                                       (linear_uses_fwht_perrow(rs.kctx, wg, n_tokens) && linear_uses_fwht_perrow(rs.kctx, wu, n_tokens)) ||
+                                       (linear_uses_q8(rs.kctx, wg, n_tokens)          && linear_uses_q8(rs.kctx, wu, n_tokens)));
                 launch_linear(rs.kctx, wu, rs.d_norm, rs.d_ffn_b, n_tokens, s_in, streams[r], false, up_reuse);
                 if (cfg.use_geglu) {
                     launch_geglu_f32(rs.d_ffn_a, rs.d_ffn_b, rs.d_ffn_a, (int64_t) n_tokens * lw.w_ffn_gate.ne[1], streams[r]);
@@ -3162,6 +3507,8 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 const float * router_x_ptr = has_lat_moe
                                                  ? rs.d_norm
                                                  : ((lw.ffn_router_scale.ptr && rs.d_router_in) ? rs.d_router_in : nullptr);
+                bool moe_hc_partsq = false;
+                const bool try_moe_hc = can_fuse_moe_hc_combine && !has_lat_moe;
                 const bool shexp_fused = launch_moe_ffn(
                     rs.kctx, lw.w_router, lw.w_gate_exps, lw.w_up_exps, lw.w_down_exps,
                     moe_in_ptr, moe_out_ptr, n_tokens, (int) cfg.n_expert, (int) cfg.n_expert_used,
@@ -3179,7 +3526,15 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     (int) cfg.moe_topk_group,
                     router_x_ptr,
                     (const float *) lw.exp_probs_scale.ptr,
-                    cfg.use_geglu_moe);
+                    cfg.use_geglu_moe,
+                    try_moe_hc ? rs.d_res_hc : nullptr,
+                    try_moe_hc ? rs.d_hc_inject : nullptr,
+                    try_moe_hc ? (int) cfg.hc_count : 0,
+                    try_moe_hc ? &moe_hc_partsq : nullptr);
+                if (moe_hc_partsq) {
+                    ffn_combined_hc_r[r] = 1;
+                    next_hc_norm_ready[r] = 2;
+                }
                 if (has_lat_moe) {
                     launch_linear(rs.kctx, stage_tensor(rs, lw.w_moe_out_proj, streams[r]),
                                   rs.d_moe_lat_out, proj_b, n_tokens, nullptr, streams[r]);
@@ -3196,9 +3551,24 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                                      tws[0], tws[1], tws[2], tws[3], tws[4], tws[5], tws[6], tws[7]);
                         dbg_vec(("L" + std::to_string(il) + ".moe_only_out").c_str(), proj_b, cfg.n_embd, streams[0]);
                     }
+                    const bool moe_prefill_kept_q8 =
+                        (rs.kctx.is_gfx12 && n_tokens >= 17 && !has_lat_moe && cfg.swiglu_limit <= 0.0f &&
+                         !lw.w_down_exps.has_hadamard &&
+                         lw.w_gate_shexp.has_hadamard == lw.w_gate_exps.has_hadamard &&
+                         lw.w_gate_exps.tier == MemoryTier::VRAM && lw.w_up_exps.tier == MemoryTier::VRAM && lw.w_down_exps.tier == MemoryTier::VRAM &&
+                         lw.w_gate_exps.layout == WeightLayout::AMD_TILE16_SWIZ && lw.w_up_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                         lw.w_down_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                         lw.w_gate_exps.type == lw.w_up_exps.type &&
+                         (lw.w_gate_exps.type == TensorType::Q4_0_ROCMI4 || lw.w_gate_exps.type == TensorType::Q6_0_ROCMFPX ||
+                          lw.w_gate_exps.type == TensorType::Q2_0_ROCME8) &&
+                         (lw.w_down_exps.type == TensorType::Q4_0_ROCMI4 || lw.w_down_exps.type == TensorType::Q6_0_ROCMFPX ||
+                          lw.w_down_exps.type == TensorType::Q2_0_ROCME8) &&
+                         ((int) lw.w_gate_exps.ne[1] % 64 == 0) && ((int) lw.w_gate_exps.ne[0] % 128 == 0) &&
+                         ((size_t) n_tokens * (size_t) lw.w_gate_exps.ne[0] <= rs.kctx.q8_act_elems));
                     const bool shexp_reuse_q8 =
+                        moe_prefill_kept_q8 ||
                         (lw.w_gate_shexp.has_hadamard == lw.w_gate_exps.has_hadamard &&
-                         n_tokens <= 16 && lw.w_gate_exps.tier == MemoryTier::VRAM &&
+                         n_tokens <= (rs.kctx.batch_invariant ? 64 : 32) && lw.w_gate_exps.tier == MemoryTier::VRAM &&
                          lw.w_gate_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
                          (lw.w_gate_exps.type == TensorType::Q2_T_ROCMFPX || lw.w_gate_exps.type == TensorType::Q3_T_ROCMFPX ||
                           lw.w_gate_exps.type == TensorType::Q4_T_ROCMFPX || lw.w_gate_exps.type == TensorType::Q4_0_ROCMI4 ||
@@ -3293,8 +3663,9 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
         }
 
-        if (!ffn_combined_hc) {
+        if (!ffn_combined_hc && !ffn_combined_hc_r[0]) {
             run_ranks([&](int r) {
+                if (ffn_combined_hc_r[r]) return;
                 RankState & rs = ranks_[r];
                 (void) hipSetDevice(rs.device_id);
                 const int hc_nt = sp_active ? sp_t_half : n_tokens;
@@ -3319,24 +3690,31 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     launch_ihc_post_add(rs.d_res_hc, proj_b, rs.d_hc_inject, n_tokens, cfg.n_embd, (int) cfg.hc_count, streams[r]);
                 } else if (cfg.hc_count > 1) {
                     const float * next_norm_ptr = nullptr;
+                    bool want_next_fp8 = false;
                     if (il + 1 < cfg.n_layer) {
                         if (!rs.layers[il + 1].has_ple) {
-                            next_norm_ptr = (const float *) rs.layers[il + 1].hc_attn_norm.ptr;
+                            const LayerWeights & lw_nxt = rs.layers[il + 1];
+                            next_norm_ptr = (const float *) lw_nxt.hc_attn_norm.ptr;
+                            const bool nxt_merged = (lw_nxt.hc_attn_down_inject.ptr != nullptr);
+                            want_next_fp8 = hc_sublayer_wants_fp8(
+                                rs, nxt_merged ? lw_nxt.hc_attn_down_inject : lw_nxt.hc_attn_down,
+                                lw_nxt.hc_attn_up, nxt_merged, hc_nt);
                         }
                     } else if ((rs.global_rank == 0 || rs.tp_lm_sharded) && (compute_all_logits || n_tokens == 1)) {
                         next_norm_ptr = (const float *) rs.output_hc_norm.ptr;
                     }
-                    if (hc_nt <= 16 && !proj_bf16 && next_norm_ptr != nullptr &&
+                    const int max_q8_hc = rs.kctx.batch_invariant ? 64 : 32;
+                    if (hc_nt <= max_q8_hc && !proj_bf16 && next_norm_ptr != nullptr &&
                         launch_hc_combine_norm_q8(rs.kctx, res_hc_eff, proj_b, rs.d_hc_inject,
                                                   next_norm_ptr, rs.d_hc_xn, hc_nt, cfg.n_embd,
                                                   (int) cfg.hc_count, cfg.rms_eps, streams[r])) {
                         next_hc_norm_ready[r] = 1;
-                    } else if (hc_nt >= 32 && next_norm_ptr != nullptr &&
+                    } else if (hc_nt > max_q8_hc && next_norm_ptr != nullptr &&
                                launch_hc_combine_norm_bf16(res_hc_eff, proj_b, rs.d_hc_inject,
                                                            next_norm_ptr, (uint16_t *) rs.d_hc_xn,
                                                            hc_nt, cfg.n_embd, (int) cfg.hc_count, cfg.rms_eps, streams[r],
-                                                           proj_bf16)) {
-                        next_hc_bf16_ready[r] = 1;
+                                                           proj_bf16, want_next_fp8)) {
+                        next_hc_bf16_ready[r] = want_next_fp8 ? 2 : 1;
                     } else if (proj_bf16) {
                         launch_hc_combine_bf16_in(res_hc_eff, proj_bf16, rs.d_hc_inject, hc_nt, cfg.n_embd, (int) cfg.hc_count, streams[r]);
                     } else {
@@ -3354,7 +3732,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             });
         }
         // DFlash2 target feature capture AFTER completing zero-based target layer `il` (HC stream mean -> d_feats).
-        if (ranks_[0].has_dflash2 && !skip_dflash2_chunk &&
+        if (!bctx && ranks_[0].has_dflash2 && !skip_dflash2_chunk &&
             opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
             const int df_slot = ranks_[0].dflash2.layer_to_slot[il];
             if (df_slot >= 0) {
@@ -3395,7 +3773,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     {
         RankState & rs0 = ranks_[0];
         (void) hipSetDevice(rs0.device_id);
-        if (rs0.has_mtp && (cfg.hc_count > 1 || cfg.use_mla) && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+        if (!bctx && rs0.has_mtp && (cfg.hc_count > 1 || cfg.use_mla) && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
             const size_t hc_dim = (size_t) cfg.hc_count * cfg.n_embd;
             const float * trunk_h = (cfg.hc_count > 1) ? rs0.d_res_hc : rs0.d_x;
             if (compute_all_logits && n_tokens <= 32) {
@@ -3434,7 +3812,9 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         } else if (cfg.hc_count > 1) {
             const float * hc_tail = rs.d_res_hc + (int64_t) (n_tokens - n_out) * (int64_t) cfg.hc_count * cfg.n_embd;
             head_q8_ready = run_hc_mix(rs, hc_tail, rs.output_hc_norm, rs.output_hc_down, rs.output_hc_up,
-                                       false, n_out, rs.d_norm, streams[r], (next_hc_norm_ready[r] != 0) && (n_out == n_tokens));
+                                       false, n_out, rs.d_norm, streams[r],
+                                       (next_hc_norm_ready[r] == 1) && (n_out == n_tokens), false, nullptr, nullptr, 0.0f,
+                                       (next_hc_norm_ready[r] == 2) && (n_out == n_tokens));
         } else if (next_hc_norm_ready[r] != 0 && n_out == n_tokens) {
             head_q8_ready = true;
         } else {
@@ -3513,7 +3893,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         if (!mtp_forward_batch(token_ids, ranks_[0].d_mtp_hnorm_buf, n_tokens, pos, false)) return false;
         ranks_[0].mtp_kv_pos = pos + n_tokens;
     }
-    if (ranks_[0].has_dflash2 && !compute_all_logits &&
+    if (!bctx && ranks_[0].has_dflash2 && !compute_all_logits &&
         opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
         if (skip_dflash2_chunk) {
             ranks_[0].dflash2.ctx_len = std::min(opts_.max_seq_len, pos + n_tokens);
@@ -3856,9 +4236,14 @@ bool InferenceEngine::mtp_forward_batch(const int32_t * token_ids, const float *
     } else {
         launch_linear(rs.kctx, ml.w_q, rs.d_norm, rs.d_q, n_tokens, s_in, st, false, mtp_hc1_q8 && !ml.w_q.has_hadamard);
     }
-    const bool mtp_q_ok = (ml.w_q.type != TensorType::F32 && ml.w_q.type != TensorType::F16 && ml.w_q.type != TensorType::BF16);
-    launch_linear(rs.kctx, ml.w_k, rs.d_norm, rs.d_k, n_tokens, s_in, st, false, mtp_q_ok && ml.w_k.has_hadamard == ml.w_q.has_hadamard);
-    launch_linear(rs.kctx, ml.w_v, rs.d_norm, rs.d_v, n_tokens, s_in, st, false, mtp_q_ok && ml.w_v.has_hadamard == ml.w_q.has_hadamard);
+    auto mtp_reuse_x = [&](const DeviceTensor & Wp, const DeviceTensor & Wc) -> bool {
+        return (Wc.has_hadamard == Wp.has_hadamard) &&
+               ((linear_uses_fp8_perrow(rs.kctx, Wp, n_tokens)  && linear_uses_fp8_perrow(rs.kctx, Wc, n_tokens)) ||
+                (linear_uses_fwht_perrow(rs.kctx, Wp, n_tokens) && linear_uses_fwht_perrow(rs.kctx, Wc, n_tokens)) ||
+                (linear_uses_q8(rs.kctx, Wp, n_tokens)          && linear_uses_q8(rs.kctx, Wc, n_tokens)));
+    };
+    launch_linear(rs.kctx, ml.w_k, rs.d_norm, rs.d_k, n_tokens, s_in, st, false, mtp_reuse_x(ml.w_q, ml.w_k));
+    launch_linear(rs.kctx, ml.w_v, rs.d_norm, rs.d_v, n_tokens, s_in, st, false, mtp_reuse_x(ml.w_q, ml.w_v));
     if (opts_.kv_type == KvCacheType::Q8_0) {
         launch_rope_and_kv_store_q8(rs.d_q, rs.d_k, rs.d_v,
                                     rs.mtp_kv_k_q, rs.mtp_kv_k_s, rs.mtp_kv_v_q, rs.mtp_kv_v_s,
@@ -3890,14 +4275,14 @@ bool InferenceEngine::mtp_forward_batch(const int32_t * token_ids, const float *
                                (int64_t) n_tokens * cfg.n_head * cfg.head_dim_k, st);
     }
     bool mtp_hc2_norm_ready = false;
-    if (n_tokens <= 16 && launch_linear_splitk_hc_combine(rs.kctx, ml.w_o, rs.d_attn_out, rs.d_res_hc, rs.d_hc_inject,
+    if (n_tokens <= 32 && launch_linear_splitk_hc_combine(rs.kctx, ml.w_o, rs.d_attn_out, rs.d_res_hc, rs.d_hc_inject,
                                                           d_model, hc, false, st,
                                                           (const float *) ml.hc_ffn_norm.ptr, rs.d_hc_xn, cfg.rms_eps, n_tokens,
                                                           signs_for(ml.w_o.ne[0]))) {
         mtp_hc2_norm_ready = true;
     } else {
         launch_linear(rs.kctx, ml.w_o, rs.d_attn_out, rs.d_proj_out, n_tokens, signs_for(ml.w_o.ne[0]), st);
-        if (n_tokens <= 16 && launch_hc_combine_norm_q8(rs.kctx, rs.d_res_hc, rs.d_proj_out, rs.d_hc_inject,
+        if (n_tokens <= 32 && launch_hc_combine_norm_q8(rs.kctx, rs.d_res_hc, rs.d_proj_out, rs.d_hc_inject,
                                                         (const float *) ml.hc_ffn_norm.ptr, rs.d_hc_xn,
                                                         n_tokens, d_model, hc, cfg.rms_eps, st)) {
             mtp_hc2_norm_ready = true;
@@ -4066,7 +4451,12 @@ bool InferenceEngine::draft_linear(const std::vector<int32_t> & history, int32_t
     double t0 = do_prof ? now_ms() : 0.0;
     prefetch_ple_for_token(virt_hist, tok);
     if (do_prof) t_pf += now_ms() - t0;
-    for (int s = 0; s < count && cur_pos_ + s + 1 < opts_.max_seq_len; ++s) {
+    // Wave 3: Confidence-Adaptive MTP drafting — early-stops on uncertain branches (saving 0.65 ms/step!)
+    // and extends past base count on high-confidence code/boilerplate spans while cum_p remains strong!
+    const int max_adaptive = std::min(std::max(count, std::min(8, count + 3)),
+                                      std::max(1, rs.spec_snap_slots > 1 ? rs.spec_snap_slots : count));
+    float cum_p = 1.0f;
+    for (int s = 0; s < max_adaptive && cur_pos_ + s + 1 < opts_.max_seq_len; ++s) {
         int32_t top2_id[2] = { 0, 1 };
         float   top2_vl[2] = { 0.f, 0.f };
         float * h_out = h_bufs[s & 1];
@@ -4083,6 +4473,11 @@ bool InferenceEngine::draft_linear(const std::vector<int32_t> & history, int32_t
         prefetch_ple_for_token(virt_hist, tok);
         if (do_prof) t_pf += now_ms() - tp0;
         h_in = h_out;
+        cum_p *= p1;
+        // Stop early if next token is low-confidence (avoid wasting 0.65ms lm_head + wider MoE verify!),
+        // or stop at base count unless confidence is very high to justify wider lanes!
+        if (s >= 1 && (p1 < 0.48f || cum_p < 0.28f)) break;
+        if (s + 1 >= count && (p1 < 0.94f || cum_p < 0.65f)) break;
     }
     if (do_prof) {
         std::fprintf(stderr, "  [PROF DRAFT K=%zu] gpu=%.2fms pf=%.2fms\n", out_tokens.size(), t_gpu, t_pf);
@@ -4384,6 +4779,10 @@ bool InferenceEngine::draft_tree(const std::vector<int32_t> & history, int32_t l
 }
 
 bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, RunMetrics & out) {
+    if (opts_.parallel_slots > 1) {
+        SamplingParams sp;
+        return generate_tokens_batched(gguf_.tokenizer().encode(prompt), max_new_tokens, sp, out, nullptr);
+    }
     out = RunMetrics{};
     out.load_time_ms = load_time_ms_;
     reset_kv_cache();
@@ -4428,12 +4827,14 @@ bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, R
         const bool has_recr = (gguf_.config().ssm_inner_size > 0);
         const bool zero_replay_ok = (ranks_[0].spec_snap_slots > 1);
         int K = std::min((int) prop.tokens.size(), max_new_tokens - (int) out.generated_ids.size());
-        // Allow longer N-gram bursts (up to K=15, K+1=16 HIP Graph verify) on code edits / repeated blocks;
-        // cap neural drafts to spec_snap_slots on recurrent models for O(1) zero-replay rollback.
+        // Wave 3: Allow wide-lane Recall bursts up to K=31 (T=32 HIP Graph verify!) on edits/code/long prompts,
+        // and allow MTP-to-Recall grafted drafts up to spec_snap_slots (<= 31) for O(1) zero-replay rollback!
         if (prop.source == SpecMode::NGRAM) {
-            if (K > 15) K = 15;
+            if (K > 31) K = 31;
         } else if (has_recr && zero_replay_ok && K > ranks_[0].spec_snap_slots) {
             K = ranks_[0].spec_snap_slots;
+        } else if (K > 31) {
+            K = 31;
         }
         if (K <= 0 || opts_.spec.mode == SpecMode::NONE) {
             history.push_back(cur_tok);
@@ -5185,6 +5586,10 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
                                       RunMetrics & out,
                                       const StreamTokenCallback & on_token,
                                       int prefix_ckpt_len) {
+    if (opts_.parallel_slots > 1) {
+        return generate_tokens_batched(prompt_ids_in, max_new_tokens, sp, out, on_token);
+    }
+
     out = RunMetrics{};
     out.load_time_ms = load_time_ms_;
 
@@ -5488,15 +5893,17 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
         const bool zero_replay_ok = (ranks_[0].spec_snap_slots > 1);
         int K = std::min((int) prop.tokens.size(), max_new_tokens - (int) out.generated_ids.size());
         if (prop.source == SpecMode::NGRAM) {
-            // Allow long N-gram bursts (K=12..15) on code edits while staying inside 16-token HIP Graph verify
-            // AND preserving the GPU Top-K fast path (sp.top_k + K <= 32, e.g. top_k=20 -> K=12)!
-            int ngram_cap = 15;
+            // Wave 3: Allow wide-lane Recall bursts (up to K=31, T=32 HIP Graph verify) on code edits while
+            // preserving the GPU Top-K fast path when sampling (sp.top_k + K <= 32).
+            int ngram_cap = 31;
             if (!is_greedy && sp.top_k > 0 && sp.top_k <= 24) {
-                ngram_cap = std::max(ranks_[0].spec_snap_slots, std::min(15, 32 - sp.top_k));
+                ngram_cap = std::max(ranks_[0].spec_snap_slots, std::min(31, 32 - sp.top_k));
             }
             if (K > ngram_cap) K = ngram_cap;
         } else if (has_recr && zero_replay_ok && K > ranks_[0].spec_snap_slots) {
             K = ranks_[0].spec_snap_slots;
+        } else if (K > 31) {
+            K = 31;
         }
         if (K <= 0) {
             history.push_back(cur_tok);
@@ -6134,6 +6541,694 @@ bool InferenceEngine::run_worker_loop() {
     }
     std::fprintf(stderr, "rocmfpx: Dual-USB4 worker rank %d control connection closed by coordinator\n", comm_.global_rank(0));
     return true;
+}
+
+// =================================================================================================
+// Wave 4B: Unified Paged KV Pool + Lazy Exact-FP32 GDN/PLE Slot Pool + Continuous Batching Scheduler
+// =================================================================================================
+
+bool InferenceEngine::init_paged_slot_pool() {
+    const ModelConfig & cfg = gguf_.config();
+    const int S = opts_.parallel_slots;
+    const int L = (int) ranks_.size();
+    const int max_pgs_per_slot = (opts_.max_seq_len + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+    const bool is_q8 = (opts_.kv_type == KvCacheType::Q8_0);
+
+    int64_t min_pages = (int64_t) S * (int64_t) max_pgs_per_slot;
+    size_t r0_bytes_per_page = 0;
+    size_t r0_gdn_per_slot   = 0;
+
+    for (int r = 0; r < L; ++r) {
+        RankState & rs = ranks_[r];
+        (void) hipSetDevice(rs.device_id);
+        size_t bytes_per_page = 0;
+        size_t gdn_per_slot   = rs.ple_conv_bytes;
+        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+            const LayerWeights & lw = rs.layers[il];
+            if (!lw.is_recurrent) {
+                if (is_q8) {
+                    bytes_per_page += 2ull * (size_t) lw.n_head_kv_loc * (size_t) KV_PAGE_SIZE *
+                                      ((size_t) lw.head_dim_k + (size_t) (lw.head_dim_k / 32) * sizeof(uint16_t));
+                } else {
+                    bytes_per_page += (size_t) lw.n_head_kv_loc * (size_t) KV_PAGE_SIZE *
+                                      ((size_t) lw.head_dim_k + (size_t) lw.head_dim_v) * sizeof(uint16_t);
+                }
+            } else if (lw.ssm_conv1d.ptr) {
+                gdn_per_slot += (size_t) lw.ssm_conv1d.ne[1] * (size_t) (cfg.ssm_conv_kernel - 1) * sizeof(float);
+                gdn_per_slot += (size_t) rs.ssm_v_heads_local * (size_t) cfg.ssm_state_size *
+                                (size_t) cfg.ssm_state_size * sizeof(float);
+            }
+        }
+        if (r == 0) {
+            r0_bytes_per_page = bytes_per_page;
+            r0_gdn_per_slot   = gdn_per_slot;
+        }
+        size_t free_b = 0, tot_b = 0;
+        (void) hipMemGetInfo(&free_b, &tot_b);
+        const size_t reserve_gdn = (size_t) S * gdn_per_slot + 1024ull * 1024 * 1024;
+        size_t avail_kv = (free_b > reserve_gdn) ? (free_b - reserve_gdn) : 0;
+        if (opts_.kv_pool_mb > 0) {
+            avail_kv = std::min<size_t>(avail_kv, opts_.kv_pool_mb * (size_t) (1024ull * 1024ull));
+        }
+        if (bytes_per_page > 0) {
+            const int64_t fit_pgs = (int64_t) (avail_kv / bytes_per_page);
+            min_pages = std::min(min_pages, fit_pgs);
+        }
+    }
+
+    if (min_pages < 8) {
+        std::fprintf(stderr, "rocmfpx: insufficient VRAM for Wave 4 paged KV pool (slots=%d, min_pages=%lld, gdn/slot=%.1f MiB)\n",
+                     S, (long long) min_pages, r0_gdn_per_slot / 1048576.0);
+        return false;
+    }
+    const int num_pages = (int) min_pages;
+
+    for (int r = 0; r < L; ++r) {
+        RankState & rs = ranks_[r];
+        (void) hipSetDevice(rs.device_id);
+        rs.num_kv_pages       = num_pages;
+        rs.max_pages_per_slot = max_pgs_per_slot;
+        rs.paged_k.assign(cfg.n_layer, nullptr);
+        rs.paged_v.assign(cfg.n_layer, nullptr);
+        rs.paged_k_s.assign(cfg.n_layer, nullptr);
+        rs.paged_v_s.assign(cfg.n_layer, nullptr);
+
+        uint32_t max_nkv = 1, max_hdk = cfg.head_dim_k, max_hdv = cfg.head_dim_v;
+        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+            const LayerWeights & lw = rs.layers[il];
+            if (lw.is_recurrent) continue;
+            max_nkv = std::max(max_nkv, lw.n_head_kv_loc);
+            max_hdk = std::max(max_hdk, lw.head_dim_k);
+            max_hdv = std::max(max_hdv, lw.head_dim_v);
+            const size_t pg_slots = (size_t) num_pages * (size_t) lw.n_head_kv_loc * (size_t) KV_PAGE_SIZE;
+            if (is_q8) {
+                rs.paged_k[il]   = mem_.alloc_vram(rs.device_id, pg_slots * (size_t) lw.head_dim_k);
+                rs.paged_v[il]   = mem_.alloc_vram(rs.device_id, pg_slots * (size_t) lw.head_dim_k);
+                rs.paged_k_s[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, pg_slots * (size_t) (lw.head_dim_k / 32) * sizeof(uint16_t));
+                rs.paged_v_s[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, pg_slots * (size_t) (lw.head_dim_k / 32) * sizeof(uint16_t));
+                if (!rs.paged_k[il] || !rs.paged_v[il] || !rs.paged_k_s[il] || !rs.paged_v_s[il]) return false;
+            } else {
+                rs.paged_k[il] = mem_.alloc_vram(rs.device_id, pg_slots * (size_t) lw.head_dim_k * sizeof(uint16_t));
+                rs.paged_v[il] = mem_.alloc_vram(rs.device_id, pg_slots * (size_t) lw.head_dim_v * sizeof(uint16_t));
+                if (!rs.paged_k[il] || !rs.paged_v[il]) return false;
+            }
+        }
+        // Single-layer contiguous KV scratch for 12K+ tok/s FP16-WMMA FA2 Prefill (~4-8 MiB)!
+        const size_t scr_slots = (size_t) max_nkv * (size_t) opts_.max_seq_len;
+        if (is_q8) {
+            rs.kv_scratch_k   = mem_.alloc_vram(rs.device_id, scr_slots * (size_t) max_hdk);
+            rs.kv_scratch_v   = mem_.alloc_vram(rs.device_id, scr_slots * (size_t) max_hdk);
+            rs.kv_scratch_k_s = (uint16_t *) mem_.alloc_vram(rs.device_id, scr_slots * (size_t) (max_hdk / 32) * sizeof(uint16_t));
+            rs.kv_scratch_v_s = (uint16_t *) mem_.alloc_vram(rs.device_id, scr_slots * (size_t) (max_hdk / 32) * sizeof(uint16_t));
+            if (!rs.kv_scratch_k || !rs.kv_scratch_v || !rs.kv_scratch_k_s || !rs.kv_scratch_v_s) return false;
+        } else {
+            rs.kv_scratch_k = mem_.alloc_vram(rs.device_id, scr_slots * (size_t) max_hdk * sizeof(uint16_t));
+            rs.kv_scratch_v = mem_.alloc_vram(rs.device_id, scr_slots * (size_t) max_hdv * sizeof(uint16_t));
+            if (!rs.kv_scratch_k || !rs.kv_scratch_v) return false;
+        }
+
+        const size_t pt_elems = (size_t) S * (size_t) max_pgs_per_slot;
+        rs.d_page_table      = (int32_t *) mem_.alloc_vram(rs.device_id, pt_elems * sizeof(int32_t));
+        rs.h_page_table      = (int32_t *) mem_.alloc_pinned(pt_elems * sizeof(int32_t));
+        rs.d_batch_slots     = (int32_t *) mem_.alloc_vram(rs.device_id, 64 * sizeof(int32_t));
+        rs.h_batch_slots     = (int32_t *) mem_.alloc_pinned(64 * sizeof(int32_t));
+        rs.d_batch_pos       = (int32_t *) mem_.alloc_vram(rs.device_id, 64 * sizeof(int32_t));
+        rs.h_batch_pos       = (int32_t *) mem_.alloc_pinned(64 * sizeof(int32_t));
+        rs.d_batch_conv_ptrs = (float **)  mem_.alloc_vram(rs.device_id, (size_t) cfg.n_layer * 64ull * sizeof(float *));
+        rs.h_batch_conv_ptrs = (float **)  mem_.alloc_pinned((size_t) cfg.n_layer * 64ull * sizeof(float *));
+        rs.d_batch_ssm_ptrs  = (float **)  mem_.alloc_vram(rs.device_id, (size_t) cfg.n_layer * 64ull * sizeof(float *));
+        rs.h_batch_ssm_ptrs  = (float **)  mem_.alloc_pinned((size_t) cfg.n_layer * 64ull * sizeof(float *));
+        rs.d_batch_ple_ptrs  = (float **)  mem_.alloc_vram(rs.device_id, 64ull * sizeof(float *));
+        rs.h_batch_ple_ptrs  = (float **)  mem_.alloc_pinned(64ull * sizeof(float *));
+        if (!rs.d_page_table || !rs.h_page_table || !rs.d_batch_slots || !rs.h_batch_slots ||
+            !rs.d_batch_pos || !rs.h_batch_pos || !rs.d_batch_conv_ptrs || !rs.h_batch_conv_ptrs ||
+            !rs.d_batch_ssm_ptrs || !rs.h_batch_ssm_ptrs || !rs.d_batch_ple_ptrs || !rs.h_batch_ple_ptrs) {
+            return false;
+        }
+        std::fill(rs.h_page_table, rs.h_page_table + pt_elems, -1);
+        (void) hipMemcpy(rs.d_page_table, rs.h_page_table, pt_elems * sizeof(int32_t), hipMemcpyHostToDevice);
+
+        // Lazy per-slot exact FP32 GDN & PLE state tables (0 B VRAM allocated until a slot actually activates!)
+        rs.slot_state_alloc.assign((size_t) S, false);
+        rs.slot_ssm_conv.assign((size_t) S, std::vector<float *>(cfg.n_layer, nullptr));
+        rs.slot_ssm_state.assign((size_t) S, std::vector<float *>(cfg.n_layer, nullptr));
+        rs.slot_ple_conv.assign((size_t) S, nullptr);
+    }
+
+    slots_.assign((size_t) S, SlotMeta{});
+    free_pages_.resize((size_t) num_pages);
+    for (int i = 0; i < num_pages; ++i) free_pages_[(size_t) i] = num_pages - 1 - i;
+
+    std::fprintf(stderr,
+                 "rocmfpx: Wave 4 Continuous Batching Pool ready: slots=%d | Paged %s KV=%d pages (%d tokens, %.1f MiB) | Lazy Exact-FP32 GDN+PLE=%.1f MiB/slot (0 MiB idle)\n",
+                 S, is_q8 ? "Q8_0" : "F16", num_pages, num_pages * KV_PAGE_SIZE,
+                 ((double) num_pages * (double) r0_bytes_per_page) / 1048576.0,
+                 (double) r0_gdn_per_slot / 1048576.0);
+    return true;
+}
+
+bool InferenceEngine::ensure_slot_state_allocated(int slot_id) {
+    const ModelConfig & cfg = gguf_.config();
+    const int L = (int) ranks_.size();
+    for (int r = 0; r < L; ++r) {
+        RankState & rs = ranks_[r];
+        (void) hipSetDevice(rs.device_id);
+        hipStream_t st = mem_.compute_stream(r);
+        if (!rs.slot_state_alloc[(size_t) slot_id]) {
+            for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+                const LayerWeights & lw = rs.layers[il];
+                if (!lw.is_recurrent || !lw.ssm_conv1d.ptr) continue;
+                const size_t conv_bytes = (size_t) lw.ssm_conv1d.ne[1] * (size_t) (cfg.ssm_conv_kernel - 1) * sizeof(float);
+                const size_t ssm_bytes  = (size_t) rs.ssm_v_heads_local * (size_t) cfg.ssm_state_size *
+                                          (size_t) cfg.ssm_state_size * sizeof(float);
+                rs.slot_ssm_conv[(size_t) slot_id][il]  = (float *) mem_.alloc_vram(rs.device_id, conv_bytes);
+                rs.slot_ssm_state[(size_t) slot_id][il] = (float *) mem_.alloc_vram(rs.device_id, ssm_bytes);
+                if (!rs.slot_ssm_conv[(size_t) slot_id][il] || !rs.slot_ssm_state[(size_t) slot_id][il]) {
+                    std::fprintf(stderr, "rocmfpx: OOM lazily allocating exact FP32 GDN state for slot %d\n", slot_id);
+                    return false;
+                }
+            }
+            if (rs.ple_conv_bytes > 0) {
+                rs.slot_ple_conv[(size_t) slot_id] = (float *) mem_.alloc_vram(rs.device_id, rs.ple_conv_bytes);
+                if (!rs.slot_ple_conv[(size_t) slot_id]) return false;
+            }
+            rs.slot_state_alloc[(size_t) slot_id] = true;
+        }
+        // Reset exact FP32 GDN + PLE state to zero for the new request
+        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+            if (!rs.slot_ssm_conv[(size_t) slot_id][il]) continue;
+            const size_t conv_bytes = (size_t) rs.layers[il].ssm_conv1d.ne[1] * (size_t) (cfg.ssm_conv_kernel - 1) * sizeof(float);
+            const size_t ssm_bytes  = (size_t) rs.ssm_v_heads_local * (size_t) cfg.ssm_state_size *
+                                      (size_t) cfg.ssm_state_size * sizeof(float);
+            (void) hipMemsetAsync(rs.slot_ssm_conv[(size_t) slot_id][il],  0, conv_bytes, st);
+            (void) hipMemsetAsync(rs.slot_ssm_state[(size_t) slot_id][il], 0, ssm_bytes,  st);
+        }
+        if (rs.slot_ple_conv[(size_t) slot_id] && rs.ple_conv_bytes > 0) {
+            (void) hipMemsetAsync(rs.slot_ple_conv[(size_t) slot_id], 0, rs.ple_conv_bytes, st);
+        }
+    }
+    return true;
+}
+
+bool InferenceEngine::ensure_slot_pages(int slot_id, int required_tokens) {
+    SlotMeta & sm = slots_[(size_t) slot_id];
+    const int need_pgs = (required_tokens + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE;
+    if (need_pgs > ranks_[0].max_pages_per_slot) return false;
+    const int cur_pgs = (int) sm.pages.size();
+    if (need_pgs <= cur_pgs) return true;
+    const int add_pgs = need_pgs - cur_pgs;
+    if ((int) free_pages_.size() < add_pgs) return false;
+    for (int i = 0; i < add_pgs; ++i) {
+        const int32_t p = free_pages_.back();
+        free_pages_.pop_back();
+        const int log_pg = (int) sm.pages.size();
+        sm.pages.push_back(p);
+        for (auto & rs : ranks_) {
+            rs.h_page_table[(size_t) slot_id * (size_t) rs.max_pages_per_slot + (size_t) log_pg] = p;
+        }
+    }
+    sm.pt_dirty = true;
+    return true;
+}
+
+void InferenceEngine::release_slot(int slot_id) {
+    if (slot_id < 0 || slot_id >= (int) slots_.size()) return;
+    SlotMeta & sm = slots_[(size_t) slot_id];
+    for (int32_t p : sm.pages) free_pages_.push_back(p);
+    sm.pages.clear();
+    sm.ple_tok_history.clear();
+    sm.seq_len  = 0;
+    sm.in_use   = false;
+    sm.pt_dirty = false;
+    for (auto & rs : ranks_) {
+        int32_t * row = rs.h_page_table + (size_t) slot_id * (size_t) rs.max_pages_per_slot;
+        std::fill(row, row + rs.max_pages_per_slot, -1);
+    }
+}
+
+void InferenceEngine::start_batch_scheduler() {
+    stop_batch_scheduler();
+    if (opts_.parallel_slots <= 1) return;
+    sched_stop_ = false;
+    sched_thread_ = std::thread(&InferenceEngine::batch_scheduler_loop, this);
+}
+
+void InferenceEngine::stop_batch_scheduler() {
+    if (!sched_thread_.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lk(sched_mtx_);
+        sched_stop_ = true;
+    }
+    sched_cv_.notify_all();
+    sched_thread_.join();
+}
+
+void InferenceEngine::batch_scheduler_loop() {
+    const ModelConfig & cfg = gguf_.config();
+    const int L = (int) ranks_.size();
+    const int32_t eos  = cfg.eos_token_id;
+    const int32_t eos2 = cfg.ple_eos_token_id;
+    const auto & extra_eos = cfg.extra_eos_token_ids;
+
+    auto is_req_stop_id = [&](const BatchedRequest & req, int32_t t) -> bool {
+        if ((eos >= 0 && t == eos) || (eos2 >= 0 && t == eos2)) return true;
+        for (int32_t e : extra_eos) if (t == e) return true;
+        for (int32_t s : req.stop_ids) if (t == s) return true;
+        return false;
+    };
+
+    auto sync_slot_page_table = [&](int slot_id) {
+        SlotMeta & sm = slots_[(size_t) slot_id];
+        if (!sm.pt_dirty) return;
+        for (int r = 0; r < L; ++r) {
+            RankState & rs = ranks_[r];
+            (void) hipSetDevice(rs.device_id);
+            const size_t off = (size_t) slot_id * (size_t) rs.max_pages_per_slot;
+            (void) hipMemcpyAsync(rs.d_page_table + off, rs.h_page_table + off,
+                                  (size_t) rs.max_pages_per_slot * sizeof(int32_t),
+                                  hipMemcpyHostToDevice, mem_.compute_stream(r));
+        }
+        sm.pt_dirty = false;
+    };
+
+    std::vector<float> logits_tmp;
+    auto pick_batch_token = [&](int row_idx, int32_t argmax_id, BatchedRequest & req) -> int32_t {
+        if (req.is_greedy) return argmax_id;
+        if (!copy_logits_row(row_idx, logits_tmp)) return argmax_id;
+        return sample_from_logits(logits_tmp, req.sp, req.gen_counts, req.rng);
+    };
+
+    std::vector<std::shared_ptr<BatchedRequest>> active;
+    active.reserve((size_t) opts_.parallel_slots);
+
+    for (;;) {
+        // 1. Wait if nothing active and nothing pending
+        {
+            std::unique_lock<std::mutex> lk(sched_mtx_);
+            if (active.empty()) {
+                sched_cv_.wait(lk, [&]() { return sched_stop_ || !pending_reqs_.empty(); });
+            }
+            if (sched_stop_ && active.empty() && pending_reqs_.empty()) break;
+
+            // 2. Admit pending requests into free slots with available KV pages
+            while (!pending_reqs_.empty() && (int) active.size() < opts_.parallel_slots) {
+                auto & front = pending_reqs_.front();
+                const int need_pgs = ((int) front->prompt_ids.size() + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE + 1;
+                if ((int) free_pages_.size() < need_pgs) {
+                    // Wait for active slots to free pages unless none are active (then fail prompt too big)
+                    if (active.empty()) {
+                        auto r = pending_reqs_.front();
+                        pending_reqs_.pop_front();
+                        std::lock_guard<std::mutex> rlk(r->mtx);
+                        r->failed = true;
+                        r->finished = true;
+                        r->cv.notify_all();
+                    }
+                    break;
+                }
+                int free_slot = -1;
+                for (int s = 0; s < (int) slots_.size(); ++s) {
+                    if (!slots_[(size_t) s].in_use) { free_slot = s; break; }
+                }
+                if (free_slot < 0) break;
+
+                auto req = pending_reqs_.front();
+                pending_reqs_.pop_front();
+                lk.unlock();
+
+                bool alloc_ok = ensure_slot_state_allocated(free_slot) &&
+                                ensure_slot_pages(free_slot, (int) req->prompt_ids.size());
+                if (!alloc_ok) {
+                    release_slot(free_slot);
+                    std::lock_guard<std::mutex> rlk(req->mtx);
+                    req->failed   = true;
+                    req->finished = true;
+                    req->cv.notify_all();
+                    lk.lock();
+                    continue;
+                }
+                slots_[(size_t) free_slot].in_use  = true;
+                slots_[(size_t) free_slot].seq_len = 0;
+                slots_[(size_t) free_slot].ple_tok_history.clear();
+                req->slot_id      = free_slot;
+                req->prefill_done = 0;
+                active.push_back(std::move(req));
+                lk.lock();
+            }
+        }
+
+        if (active.empty()) {
+            if (sched_stop_) break;
+            continue;
+        }
+
+        // 3. Retire any cancelled requests before running GPU work
+        for (size_t i = 0; i < active.size(); ) {
+            bool is_canc = false;
+            {
+                std::lock_guard<std::mutex> rlk(active[i]->mtx);
+                is_canc = active[i]->cancelled || active[i]->finished;
+            }
+            if (is_canc) {
+                release_slot(active[i]->slot_id);
+                active.erase(active.begin() + (ptrdiff_t) i);
+            } else {
+                ++i;
+            }
+        }
+        if (active.empty()) continue;
+
+        // 4. Chunked Prefill Admission Pass (interleaved smoothly with active decodes!)
+        bool any_decoding = false;
+        for (const auto & r : active) {
+            if (r->prefill_done >= (int) r->prompt_ids.size()) { any_decoding = true; break; }
+        }
+        constexpr int PREFILL_CHUNK = 1024;
+        int prefill_budget = any_decoding ? 2048 : 16384;
+        std::vector<int32_t> argmax_tmp;
+
+        for (size_t i = 0; i < active.size(); ++i) {
+            auto & req = active[i];
+            const int plen = (int) req->prompt_ids.size();
+            if (req->prefill_done >= plen) continue;
+            if (prefill_budget <= 0 && any_decoding) break;
+
+            const int chunk_len = std::min(PREFILL_CHUNK, plen - req->prefill_done);
+            if (!ensure_slot_pages(req->slot_id, req->prefill_done + chunk_len)) continue;
+            sync_slot_page_table(req->slot_id);
+
+            BatchContext pb{};
+            pb.is_paged_prefill = true;
+            pb.single_slot_id   = req->slot_id;
+            const double tp0 = now_ms();
+            const bool fok = forward_chunk(req->prompt_ids.data() + req->prefill_done,
+                                           chunk_len, req->prefill_done, argmax_tmp,
+                                           /*compute_all_logits=*/false, 0, false, &pb);
+            req->prefill_ms += (now_ms() - tp0);
+            if (!fok || argmax_tmp.empty()) {
+                std::lock_guard<std::mutex> rlk(req->mtx);
+                req->failed   = true;
+                req->finished = true;
+                req->cv.notify_all();
+                continue;
+            }
+            req->prefill_done += chunk_len;
+            slots_[(size_t) req->slot_id].seq_len = req->prefill_done;
+            prefill_budget -= chunk_len;
+
+            if (req->prefill_done >= plen) {
+                const int32_t first_tok = pick_batch_token(0, argmax_tmp[0], *req);
+                req->first_tok_ms = now_ms();
+                std::lock_guard<std::mutex> rlk(req->mtx);
+                if (req->max_new_tokens <= 0) {
+                    req->finish_reason = "length";
+                    req->finished = true;
+                } else if (is_req_stop_id(*req, first_tok)) {
+                    req->finish_reason = "stop";
+                    req->finished = true;
+                } else {
+                    req->cur_tok   = first_tok;
+                    req->generated = 1;
+                    req->gen_counts[first_tok]++;
+                    req->out_queue.push_back(first_tok);
+                    if (req->generated >= req->max_new_tokens ||
+                        slots_[(size_t) req->slot_id].seq_len >= opts_.max_seq_len - 2) {
+                        req->finish_reason = "length";
+                        req->finished = true;
+                    }
+                }
+                req->cv.notify_all();
+            }
+        }
+
+        // 5. ONE Shared Batched Decode Step across ALL active decoding slots (B = 1..64)!
+        std::vector<size_t>  dec_idx;
+        std::vector<int32_t> dec_toks;
+        std::vector<int>     dec_slots;
+        std::vector<int>     dec_pos;
+        dec_idx.reserve(active.size());
+        dec_toks.reserve(active.size());
+        dec_slots.reserve(active.size());
+        dec_pos.reserve(active.size());
+
+        for (size_t i = 0; i < active.size(); ++i) {
+            auto & req = active[i];
+            if (req->prefill_done < (int) req->prompt_ids.size()) continue;
+            bool skip_r = false;
+            {
+                std::lock_guard<std::mutex> rlk(req->mtx);
+                skip_r = req->finished || req->cancelled;
+            }
+            if (skip_r) continue;
+            const int sid = req->slot_id;
+            const int pos_now = slots_[(size_t) sid].seq_len;
+            if (!ensure_slot_pages(sid, pos_now + 1)) continue;
+            sync_slot_page_table(sid);
+            dec_idx.push_back(i);
+            dec_toks.push_back(req->cur_tok);
+            dec_slots.push_back(sid);
+            dec_pos.push_back(pos_now);
+        }
+
+        if (!dec_idx.empty()) {
+            const int B = (int) dec_idx.size();
+            BatchContext db{};
+            db.is_paged_decode = true;
+            db.B               = B;
+            db.slot_ids        = dec_slots.data();
+            db.positions       = dec_pos.data();
+            std::vector<int32_t> dec_argmax;
+            const bool dok = forward_chunk(dec_toks.data(), B, 0, dec_argmax,
+                                           /*compute_all_logits=*/true, 0, false, &db);
+            for (int b = 0; b < B; ++b) {
+                auto & req = active[dec_idx[(size_t) b]];
+                const int sid = dec_slots[(size_t) b];
+                if (!dok || (int) dec_argmax.size() <= b) {
+                    std::lock_guard<std::mutex> rlk(req->mtx);
+                    req->failed   = true;
+                    req->finished = true;
+                    req->cv.notify_all();
+                    continue;
+                }
+                slots_[(size_t) sid].seq_len = dec_pos[(size_t) b] + 1;
+                const int32_t next_tok = pick_batch_token(b, dec_argmax[(size_t) b], *req);
+                std::lock_guard<std::mutex> rlk(req->mtx);
+                if (req->cancelled || req->finished) continue;
+                if (is_req_stop_id(*req, next_tok)) {
+                    req->finish_reason = "stop";
+                    req->finished = true;
+                } else {
+                    req->cur_tok = next_tok;
+                    req->generated++;
+                    req->gen_counts[next_tok]++;
+                    req->out_queue.push_back(next_tok);
+                    if (req->generated >= req->max_new_tokens ||
+                        slots_[(size_t) sid].seq_len >= opts_.max_seq_len - 2) {
+                        req->finish_reason = "length";
+                        req->finished = true;
+                    }
+                }
+                req->cv.notify_all();
+            }
+        }
+
+        // 6. Immediately retire finished/cancelled requests and recycle their KV pages!
+        for (size_t i = 0; i < active.size(); ) {
+            bool done = false;
+            {
+                std::lock_guard<std::mutex> rlk(active[i]->mtx);
+                done = active[i]->finished || active[i]->cancelled;
+            }
+            if (done) {
+                release_slot(active[i]->slot_id);
+                active.erase(active.begin() + (ptrdiff_t) i);
+            } else {
+                ++i;
+            }
+        }
+    }
+}
+
+bool InferenceEngine::generate_tokens_batched(const std::vector<int32_t> & prompt_ids_in,
+                                              int max_new_tokens,
+                                              const SamplingParams & sp,
+                                              RunMetrics & out,
+                                              const StreamTokenCallback & on_token) {
+    out = RunMetrics{};
+    out.load_time_ms = load_time_ms_;
+
+    std::vector<int32_t> prompt_ids = prompt_ids_in;
+    if (prompt_ids.empty()) prompt_ids.push_back(std::max(0, gguf_.config().bos_token_id));
+    if ((int) prompt_ids.size() >= opts_.max_seq_len - 4) {
+        std::fprintf(stderr, "rocmfpx: prompt length %zu exceeds max_seq_len=%d\n",
+                     prompt_ids.size(), opts_.max_seq_len);
+        return false;
+    }
+    out.prompt_tokens = (int) prompt_ids.size();
+
+    auto req = std::make_shared<BatchedRequest>();
+    req->prompt_ids     = std::move(prompt_ids);
+    req->max_new_tokens = std::max(0, std::min(max_new_tokens, opts_.max_seq_len - out.prompt_tokens - 2));
+    req->sp             = sp;
+    req->submit_ms      = now_ms();
+    req->is_greedy      = (sp.temperature <= 1e-6f || sp.top_k == 1) &&
+                          (sp.repetition_penalty == 1.0f) &&
+                          (sp.presence_penalty == 0.0f) &&
+                          (sp.frequency_penalty == 0.0f);
+    req->stop_ids       = sp.stop_token_ids;
+    const uint64_t seed_eff = (sp.seed != 0) ? sp.seed
+                                             : (uint64_t) std::chrono::high_resolution_clock::now().time_since_epoch().count();
+    req->rng.seed(seed_eff);
+
+    {
+        std::lock_guard<std::mutex> lk(sched_mtx_);
+        pending_reqs_.push_back(req);
+    }
+    sched_cv_.notify_one();
+
+    std::string acc_text;
+    bool hit_stop = false;
+    bool aborted  = false;
+    bool failed   = false;
+    std::string finish_reason = "length";
+
+    for (;;) {
+        int32_t tok = -1;
+        bool has_tok = false;
+        bool is_done = false;
+        {
+            std::unique_lock<std::mutex> rlk(req->mtx);
+            req->cv.wait(rlk, [&]() { return !req->out_queue.empty() || req->finished; });
+            if (!req->out_queue.empty()) {
+                tok = req->out_queue.front();
+                req->out_queue.pop_front();
+                has_tok = true;
+            } else {
+                is_done       = req->finished;
+                failed        = req->failed;
+                finish_reason = req->finish_reason;
+            }
+        }
+        if (has_tok) {
+            out.generated_ids.push_back(tok);
+            const std::string piece = gguf_.tokenizer().decode_token(tok);
+            acc_text += piece;
+            if (!sp.stop_strings.empty()) {
+                for (const auto & ss : sp.stop_strings) {
+                    if (!ss.empty() && acc_text.size() >= ss.size() &&
+                        acc_text.compare(acc_text.size() - ss.size(), ss.size(), ss) == 0) {
+                        hit_stop = true;
+                        break;
+                    }
+                }
+            }
+            if (hit_stop) {
+                std::lock_guard<std::mutex> rlk(req->mtx);
+                req->cancelled = true;
+                break;
+            }
+            if (on_token && !on_token(tok, piece)) {
+                aborted = true;
+                std::lock_guard<std::mutex> rlk(req->mtx);
+                req->cancelled = true;
+                break;
+            }
+        } else if (is_done) {
+            break;
+        }
+    }
+
+    const double t_end = now_ms();
+    out.generated_text   = std::move(acc_text);
+    out.generated_tokens = (int) out.generated_ids.size();
+    out.prefill_ms       = req->prefill_ms;
+    out.ttft_ms          = (req->first_tok_ms > req->submit_ms) ? (req->first_tok_ms - req->submit_ms) : out.prefill_ms;
+    out.decode_ms        = (req->first_tok_ms > 0.0) ? std::max(0.001, t_end - req->first_tok_ms) : std::max(0.001, t_end - req->submit_ms);
+    out.prefill_tok_s    = (out.prefill_ms > 0.0) ? (1000.0 * out.prompt_tokens / out.prefill_ms) : 0.0;
+    out.decode_tok_s     = (out.generated_tokens > 0) ? (1000.0 * out.generated_tokens / out.decode_ms) : 0.0;
+    out.finish_reason    = (hit_stop || finish_reason == "stop") ? "stop" : (aborted ? "aborted" : "length");
+    out.mem              = mem_.stats();
+    return !failed;
+}
+
+bool InferenceEngine::benchmark_concurrency(int concurrency, int prompt_len, int gen_len) {
+    if (opts_.parallel_slots <= 1) {
+        std::fprintf(stderr, "rocmfpx: --bench-concurrency requires --parallel-slots > 1\n");
+        return false;
+    }
+    const int C = std::max(1, std::min(concurrency, opts_.parallel_slots));
+    const int vocab = std::max(1024, (int) gguf_.config().n_vocab);
+
+    // Build C distinct deterministic prompts of length prompt_len
+    std::vector<std::vector<int32_t>> prompts((size_t) C);
+    for (int i = 0; i < C; ++i) {
+        prompts[(size_t) i].resize((size_t) std::max(1, prompt_len));
+        for (int t = 0; t < prompt_len; ++t) {
+            prompts[(size_t) i][(size_t) t] = 100 + ((i * 7919 + t * 131 + 17) % std::min(vocab - 200, 30000));
+        }
+    }
+
+    SamplingParams sp;
+    sp.temperature = 0.0f;
+
+    // 1. Solo C=1 reference on prompt 0 and prompt C-1 for bit-exact parity verification!
+    RunMetrics ref0, ref_last;
+    if (!generate_tokens(prompts[0], gen_len, sp, ref0)) return false;
+    if (C > 1 && !generate_tokens(prompts[(size_t) (C - 1)], gen_len, sp, ref_last)) return false;
+
+    // 2. Concurrent burst of C threads submitting simultaneously!
+    std::vector<RunMetrics> results((size_t) C);
+    std::vector<bool> ok_flags((size_t) C, false);
+    std::vector<double> end_rel_ms((size_t) C, 0.0);
+    std::vector<std::thread> threads;
+    threads.reserve((size_t) C);
+    const double t0 = now_ms();
+    for (int i = 0; i < C; ++i) {
+        threads.emplace_back([&, i]() {
+            ok_flags[(size_t) i] = generate_tokens(prompts[(size_t) i], gen_len, sp, results[(size_t) i]);
+            end_rel_ms[(size_t) i] = now_ms() - t0;
+        });
+    }
+    for (auto & th : threads) th.join();
+    const double wall_ms = now_ms() - t0;
+
+    int total_gen = 0, total_dec = 0, ok_cnt = 0;
+    double min_first = 1e30, max_first = 0.0, max_end = 0.0;
+    std::vector<double> ttfts, stream_tps;
+    for (int i = 0; i < C; ++i) {
+        if (ok_flags[(size_t) i]) {
+            ++ok_cnt;
+            total_gen += results[(size_t) i].generated_tokens;
+            total_dec += std::max(0, results[(size_t) i].generated_tokens - 1);
+            ttfts.push_back(results[(size_t) i].ttft_ms);
+            stream_tps.push_back(results[(size_t) i].decode_tok_s);
+            const double first_rel = std::max(0.0, end_rel_ms[(size_t) i] - results[(size_t) i].decode_ms);
+            min_first = std::min(min_first, first_rel);
+            max_first = std::max(max_first, first_rel);
+            max_end   = std::max(max_end,   end_rel_ms[(size_t) i]);
+        }
+    }
+    std::sort(ttfts.begin(), ttfts.end());
+    std::sort(stream_tps.begin(), stream_tps.end());
+    const double agg_tps = (wall_ms > 0.0) ? (1000.0 * total_gen / wall_ms) : 0.0;
+    const double dec_win_ms = std::max(0.001, max_end - max_first);
+    const double dec_agg_tps = (total_dec > 0 && max_end > max_first) ? (1000.0 * total_dec / dec_win_ms) : 0.0;
+    const double p50_ttft = ttfts.empty() ? 0.0 : ttfts[ttfts.size() / 2];
+    const double p95_ttft = ttfts.empty() ? 0.0 : ttfts[(ttfts.size() * 95) / 100];
+    const double p50_stps = stream_tps.empty() ? 0.0 : stream_tps[stream_tps.size() / 2];
+
+    const bool exact0    = (results[0].generated_ids == ref0.generated_ids);
+    const bool exactLast = (C <= 1) || (results[(size_t) (C - 1)].generated_ids == ref_last.generated_ids);
+
+    size_t free_b = 0, tot_b = 0;
+    (void) hipSetDevice(ranks_[0].device_id);
+    (void) hipMemGetInfo(&free_b, &tot_b);
+    const double used_gib = (tot_b > free_b) ? ((double) (tot_b - free_b) / (1024.0 * 1024.0 * 1024.0)) : 0.0;
+
+    std::printf("CONC C=%d pp=%d tg=%d | ok=%d/%d | wall=%.1f ms | WallAgg=%.2f tok/s | DecodeAgg=%.2f tok/s | Per-stream p50=%.2f tok/s | TTFT p50=%.1f ms p95=%.1f ms | VRAM=%.2f GiB | Parity(0=%s, last=%s)\n",
+                C, prompt_len, gen_len, ok_cnt, C, wall_ms, agg_tps, dec_agg_tps, p50_stps, p50_ttft, p95_ttft, used_gib,
+                exact0 ? "EXACT" : "DIFF", exactLast ? "EXACT" : "DIFF");
+    return (ok_cnt == C) && exact0 && exactLast;
 }
 
 } // namespace rocmfpx

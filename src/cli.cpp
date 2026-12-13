@@ -120,7 +120,10 @@ void print_usage() {
         "  -m <path>             Path to GGUF model (Q2_T/Q3_T/Q4_T/ROCmI4/Q6_K/Q8_0/BF16/F16)\n"
         "  -md <path>            Optional draft GGUF model (MTP/DFlash/DFlash2)\n"
         "  --devices <0|1|0,1>   AMD GPU indices (0, 1, or 0,1 for dual-GPU RCCL TP)\n"
-        "  --parallel <tp|pp>    Multi-GPU mode: tp (RCCL Tensor Parallel, default) or pp\n"
+        "  --parallel <tp|pp|N>  Multi-GPU mode (tp/pp) OR integer N (2..64) for concurrent batching slots\n"
+        "  --parallel-slots <N>  Number of concurrent continuous-batching slots (1..64, default 1)\n"
+        "  --kv-type <f16|q8_0>  KV cache dtype (alias: --kv-cache; auto Q8_0 for >=16 parallel slots)\n"
+        "  --kv-pool-mb <N>      Optional cap on paged KV pool size in MiB (0 = auto-size from VRAM)\n"
         "  --tp-split <r0,r1|auto> Asymmetric TP MoE split ratio (default auto on uneven VRAM)\n"
         "  --usb4 <spec>         Dual-USB4 2-node TP: auto (/dev/tbstream*), /dev/tbstream0,..., tcp[:N], or ip0:p0,ip1:p1\n"
         "  --dist-master <h:p>   Control-plane coordinator address (e.g. 192.168.1.10:29500)\n"
@@ -145,6 +148,7 @@ void print_usage() {
         "  --ctx <N>             Max sequence length (default 4096)\n"
         "  --batch <N>           Max prefill batch chunk size (default 2048, e.g. 4096 for 8K+)\n"
         "  --bench <pp> <tg>     Run pure prefill/decode benchmark (prompt_len, gen_len)\n"
+        "  --bench-concurrency <C_list> <pp> <tg>  Benchmark concurrent batching (e.g. 1,16,32,48,63 128 128)\n"
         "  --reps <N>            Repeat benchmark/generation N times and report median/stdev (default 1)\n"
         "  --ppl <file>          Evaluate exact FP32 perplexity on raw text or pre-tokenized .tok file\n"
         "  --chunks <N>          Number of 512-token chunks for --ppl (default 32)\n"
@@ -171,6 +175,7 @@ int main(int argc, char ** argv) {
     std::string eval_out_file;
     int max_new = 128;
     bool run_bench = false;
+    bool run_conc_bench = false;
     bool run_server = false;
     bool ctx_explicit = false;
     bool batch_explicit = false;
@@ -178,6 +183,8 @@ int main(int argc, char ** argv) {
     bool cold_ssd = false;
     std::vector<int> bench_pps = { 512 };
     std::vector<int> bench_tgs = { 128 };
+    std::vector<int> conc_list = { 1 };
+    int conc_pp = 128, conc_tg = 128;
     std::vector<rocmfpx::SpecMode> spec_list = { rocmfpx::SpecMode::NONE };
     int reps = 1;
     int ppl_chunks = 32;
@@ -191,9 +198,15 @@ int main(int argc, char ** argv) {
         else if (a == "--devices" && need(1))         opts.mem.device_ids = parse_devices(argv[++i]);
         else if (a == "--parallel" && need(1)) {
             std::string pm = argv[++i];
-            opts.mem.parallel_mode = (pm == "pp") ? rocmfpx::ParallelMode::LAYER_PARALLEL
-                                                  : rocmfpx::ParallelMode::TENSOR_PARALLEL;
+            if (!pm.empty() && pm[0] >= '0' && pm[0] <= '9') {
+                opts.parallel_slots = std::max(1, std::min(64, std::atoi(pm.c_str())));
+            } else {
+                opts.mem.parallel_mode = (pm == "pp") ? rocmfpx::ParallelMode::LAYER_PARALLEL
+                                                      : rocmfpx::ParallelMode::TENSOR_PARALLEL;
+            }
         }
+        else if (a == "--parallel-slots" && need(1))  opts.parallel_slots = std::max(1, std::min(64, std::atoi(argv[++i])));
+        else if (a == "--kv-pool-mb" && need(1))      opts.kv_pool_mb = (size_t) std::max<long long>(0, std::atoll(argv[++i]));
         else if (a == "--tp-split" && need(1))        opts.mem.tp_split = parse_floats(argv[++i]);
         else if (a == "--usb4" && need(1)) {
             opts.dist.usb4_spec = argv[++i];
@@ -241,7 +254,7 @@ int main(int argc, char ** argv) {
             opts.max_seq_len = (cv == "native" || cv == "max") ? 0 : std::atoi(cv.c_str());
             ctx_explicit = true;
         }
-        else if (a == "--kv-type" && need(1)) {
+        else if ((a == "--kv-type" || a == "--kv-cache") && need(1)) {
             std::string kt = argv[++i];
             if (kt == "q8_0" || kt == "q8" || kt == "int8") {
                 opts.kv_type = rocmfpx::KvCacheType::Q8_0;
@@ -269,6 +282,18 @@ int main(int argc, char ** argv) {
         else if (a == "--chunks" && need(1))          ppl_chunks = std::max(1, std::atoi(argv[++i]));
         else if (a == "--eval-prompts" && need(1))    eval_in_file = argv[++i];
         else if (a == "--eval-out" && need(1))        eval_out_file = argv[++i];
+        else if (a == "--bench-concurrency" && need(3)) {
+            run_conc_bench = true;
+            conc_list = parse_ints(argv[++i]);
+            conc_pp   = std::max(1, std::atoi(argv[++i]));
+            conc_tg   = std::max(1, std::atoi(argv[++i]));
+            int max_c = 1;
+            for (int c : conc_list) max_c = std::max(max_c, c);
+            if (opts.parallel_slots < max_c) opts.parallel_slots = std::min(64, std::max(2, max_c));
+            if (!ctx_explicit && opts.max_seq_len < conc_pp + conc_tg + 64) {
+                opts.max_seq_len = conc_pp + conc_tg + 64;
+            }
+        }
         else if (a == "--bench" && need(2)) {
             run_bench = true;
             bench_pps = parse_ints(argv[++i]);
@@ -291,8 +316,13 @@ int main(int argc, char ** argv) {
         return 1;
     }
     if (run_server) {
-        if (!ctx_explicit && opts.max_seq_len < 65536) opts.max_seq_len = 65536;
-        if (!batch_explicit && opts.max_batch_tokens < 4096) opts.max_batch_tokens = 4096;
+        if (opts.parallel_slots > 1) {
+            if (!ctx_explicit && opts.max_seq_len < 4096) opts.max_seq_len = 4096;
+            if (!batch_explicit && opts.max_batch_tokens > 2048) opts.max_batch_tokens = 2048;
+        } else {
+            if (!ctx_explicit && opts.max_seq_len < 65536) opts.max_seq_len = 65536;
+            if (!batch_explicit && opts.max_batch_tokens < 4096) opts.max_batch_tokens = 4096;
+        }
         if (srv_opts.model_dir.empty()) {
             const std::filesystem::path mp(opts.model_path);
             srv_opts.model_dir = mp.has_parent_path() ? mp.parent_path().string() : ".";
@@ -348,6 +378,18 @@ int main(int argc, char ** argv) {
 
     if (engine.is_distributed_worker()) {
         return engine.run_worker_loop() ? 0 : 1;
+    }
+
+    if (run_conc_bench) {
+        bool all_ok = true;
+        for (int c : conc_list) {
+            if (!engine.benchmark_concurrency(c, conc_pp, conc_tg)) {
+                std::fprintf(stderr, "rocmfpx-engine: concurrency benchmark failed for C=%d\n", c);
+                all_ok = false;
+            }
+            std::fflush(stdout);
+        }
+        return all_ok ? 0 : 1;
     }
 
     if (run_server) {

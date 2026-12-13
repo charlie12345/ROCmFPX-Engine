@@ -219,6 +219,60 @@ With automatic **Asymmetric TP MoE Sharding** (`--tp-split auto`, 64-aligned per
 | **Real DFlash2 (`B=8`) + N-gram (`--spec hybrid`, full `<think>` + code, `ctx=32768`)** | **`74.28` / `74.58 tok/s`** (`mean_len=4.22`, 921 tok clean EOS) | `68.43 tok/s` (`mtp-Q8`, `mean_len=3.02`) | **`1.09×`** | `60.2/39.8` (`30.52 / 20.25 GiB`) |
 | **WikiText-2 PPL (`32 chunks`, 8,192 tok)** | **`2.5958 ± 0.0553`** (`28.1 s`) | — | — | `61.5/38.5` (`28.88 / 19.15 GiB`) |
 
+---
+
+## 9. Single-R9700 Waves 1–4 Optimization & Continuous Batching Audit (`Qwen4-35B-A3B`, Stock 300 W TDP)
+
+100% original MIT ROCmFPX formats & HIP kernels (`Q4_0_ROCMI4`, `Q4_T_ROCMFPX`, `AMD_TILE16_SWIZ`) verified on a single AMD Radeon AI PRO R9700 (`gfx1201`, 32 GiB GDDR6, 632 GB/s DRAM):
+
+### 9A. Verification Gates
+- **Register Spill Audit (`llvm-readelf --notes` on unbundled `gfx1201` fatbin)**: **`TOTAL_KERNELS=610 SPILLED=0`** (`0 B` private scratch across 100% of compiled `gfx1201` kernels).
+- **Exact FP32 GDN State**: `ssm_state` and `ssm_conv_state` remain strictly FP32 (`63.1 MiB/slot`, lazily allocated on first slot use, `0 MiB` idle).
+- **GPU Faults (`dmesg`)**: **`0`** amdgpu page faults / GPU resets across all Wave 1–4 sweeps.
+- **Self-Test & Cross-Arch Build**: **`18 / 18 ALL PASS`** (`test-rocmfpx-engine`, incl. `[TEST 18]` 0-ULP batch-invariance across `B=1,5,16,24,32,63` for Linear, HC, GDN-BA, CompactMoE, FA F16/Q8, PagedFA, Batched Exact-FP32 GDN, and Batched PLE) + clean multi-target `hipcc` compile for `gfx1030` (RDNA2), `gfx1100` (RDNA3), and `gfx1151` (Strix Halo).
+
+### 9B. Single-Stream Waves 1–3 (`1× R9700`, `Qwen4-35B-A3B-Q4_0_ROCMI4.safetensors`, `Q8_0` KV)
+
+| Wave / Workload | Result | Notes |
+|---|---:|---|
+| **Wave 1 — Plain Decode (`C=1`, `pp128/tg128`)** | **`170.1–172.2 tok/s`** | `+22%` vs Sprint 6 (`140.9 tok/s`); fused `k_gdn_conv1d_step_t1_hd128` + `k_moe_shexp_down_q8_hc_combine_t1` |
+| **Wave 2 — Cold Prefill (`PP4096`)** | **`12,302.9 tok/s`** | Native RDNA4 FP8-E4M3 WMMA prefill (`+59%` vs Sprint 6 `7,718 tok/s`) |
+| **Wave 2 — Cold Prefill (`PP8192`)** | **`11,740.6 tok/s`** | `+60.6%` vs Sprint 6 (`7,310 tok/s`) |
+| **Wave 2 — Cold Prefill (`PP16384`)** | **`10,688.6 tok/s`** | Exact FP32 GDN state preserved |
+| **Wave 2 — Cold Prefill (`PP32768`)** | **`9,019.1 tok/s`** | `+64.4%` vs Sprint 6 (`5,484 tok/s`) |
+| **Wave 3 — Spec Decode (`EDIT \| hybrid --ngram-m 31`)** | **`593.74 tok/s`** | 100% bit-exact 64-hex SHA-256 parity vs `none` |
+| **Wave 3 — Spec Decode (`CODE \| mtp-greedy`)** | **`246.85 tok/s`** | 100% bit-exact 64-hex SHA-256 parity vs `none` |
+| **Wave 3 — Spec Decode (`LONG \| mtp-greedy`)** | **`213.64 tok/s`** | **12/12 exact SHA-256** (`none == mtp-greedy == ngram == hybrid`, `--ngram-m 31`) |
+
+### 9C. Wave 4 — Live HTTP/SSE Continuous Batching (`concurrency_audit.py` Audited)
+
+- **`Qwen4-35B-A3B-Q4_0_ROCMI4.safetensors`** (`--parallel 64 --kv-type q8_0 --ctx 4096`, 63 distinct real prompts, `max_tokens=256`, `temperature=0`, `seed=42` -> **`CONCURRENCY: VALID`**):
+
+| Concurrency | Streams Exact SHA-256 | Steady Decode Rate *(latest-first)* | Audited Agg Rate *(earliest-first)* | Per-Stream Mean | TTFT p50 / p99 | Peak VRAM (`1× R9700`) |
+|---:|---:|---:|---:|---:|---:|---:|
+| **`C=1`** | **1 / 1** | `119.93 tok/s` | `119.93 tok/s` | `119.93 tok/s` | `40.3 / 40.3 ms` | `22.35 GiB` |
+| **`C=8`** | **8 / 8** | `494.24 tok/s` | `461.38 tok/s` | `59.77 tok/s` | `191 / 329 ms` | `22.76 GiB` |
+| **`C=16`** | **16 / 16** | `726.62 tok/s` | `654.30 tok/s` | `43.14 tok/s` | `356 / 649 ms` | `23.23 GiB` |
+| **`C=32`** | **32 / 32** | `981.61 tok/s` | `850.90 tok/s` | `28.57 tok/s` | `683 / 1,296 ms` | `24.21 GiB` |
+| **`C=48`** | **48 / 48** | `1,165.12 tok/s` | `982.54 tok/s` | `22.31 tok/s` | `1,013 / 1,962 ms` | `25.20 GiB` |
+| **`C=63`** | **63 / 63** | **`1,292.99 tok/s`** *(GPU kernel sum: `1,414 tok/s`)* | **`1,072.59 tok/s`** | `18.71 tok/s` | `1,315 / 2,553 ms` | **`26.15 GiB`** *(5.71 GiB free)* |
+
+- **`Qwen4-35B-A3B-Q4_T_ROCMFPX-ldlq-had256.safetensors`** (`--parallel 48 --kv-type q8_0 --ctx 4096`, 48 distinct real prompts, `max_tokens=128`, `temperature=0`, `seed=42` -> **`CONCURRENCY: VALID`**):
+
+| Concurrency | Streams Exact SHA-256 | Steady Decode Rate *(latest-first)* | Audited Agg Rate *(earliest-first)* | Per-Stream Mean | TTFT p50 / p99 | Peak VRAM (`1× R9700`) |
+|---:|---:|---:|---:|---:|---:|---:|
+| **`C=1`** | **1 / 1** | `100.88 tok/s` | `100.88 tok/s` | `100.88 tok/s` | `55.0 / 55.0 ms` | `22.16 GiB` |
+| **`C=32`** | **32 / 32** | `598.31 tok/s` | `475.45 tok/s` | `16.67 tok/s` | `940 / 1,780 ms` | `24.07 GiB` |
+| **`C=48`** | **48 / 48** | **`649.05 tok/s`** | **`503.96 tok/s`** | `11.91 tok/s` | `1,387 / 2,720 ms` | **`25.08 GiB`** *(6.78 GiB free)* |
+
+- **Hardware Profiling (`rocprofv3` at `C=63`, `Q4_0_ROCMI4`)**:
+  - `k_gdn_step_batched_hd128` (`30×`): `12.58–12.82 ms/step` = **`631 GB/s` (99.9% of R9700's 632 GB/s DRAM ceiling)** with exact FP32 recurrent state.
+  - `k_moe_compact_gu_q8_rocmi4` + `k_moe_compact_down_q8_rocmi4` (`40×`): `17.24–17.83 ms/step` (**~95–100% DRAM+L3 ceiling**).
+  - `k_wmma_i8_gemm_q6k_swiz_t64` (`407 MB lm_head`, 4-warp token-split × 4 M-tiles): `1.80 ms/step`.
+  - `k_gemm_f32_lds_t16` (8-warp LDS-shared F32 router, `40×`): `0.85 ms/step` (down from `1.93 ms`).
+  - `k_flash_attention_gqa_splitkv_paged<8, true>` + reduce + `k_rope_kv_store_paged` (`10×`): `0.84 ms/step` total.
+
+
 
 
 

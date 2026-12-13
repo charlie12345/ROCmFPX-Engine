@@ -135,11 +135,18 @@ public:
                             const std::vector<float> * target_probs_of_draft = nullptr,
                             const std::vector<int32_t> * target_resampled = nullptr);
 
-    // Longest-suffix-first bucket-snapped n-gram search (snaps truncated tails to {3,7,15,31}).
+    // Longest-suffix-first bucket-snapped n-gram search (snaps truncated tails to {3,7,11,15,23,31}).
     static std::vector<int32_t> ngram_suffix_search(const std::vector<int32_t> & history,
                                                     int32_t last_token,
                                                     int min_n,
                                                     int max_m);
+
+    // Wave 3: O(1) Incremental Rolling-Hash Recall Copy-Proposer (fast even on 64K prompts + MTP-to-Recall grafting!).
+    void recall_sync(const std::vector<int32_t> & history);
+    std::vector<int32_t> recall_search(const std::vector<int32_t> & history,
+                                       int32_t last_token,
+                                       int min_n,
+                                       int max_m) const;
 
     const SpecConfig & config() const { return cfg_; }
     const SpecStats &  stats() const { return stats_; }
@@ -150,6 +157,40 @@ private:
     SpecStats         stats_;
     NeuralDraftHook * hook_ = nullptr;
     std::mt19937_64   rng_;
+
+    // O(1) Rolling-Hash Recall index over current history (65536 buckets x 4 most-recent positions for 3-grams & 4-grams!)
+    static constexpr uint32_t RECALL_MASK  = (1u << 16) - 1u;
+    static constexpr int      RECALL_WAYS  = 4;
+    struct RecallBucket {
+        uint32_t pos[RECALL_WAYS] = {};
+        uint8_t  cnt = 0;
+        uint8_t  wr  = 0;
+    };
+    std::vector<RecallBucket> recall_h3_;
+    std::vector<RecallBucket> recall_h4_;
+    size_t                    recall_indexed_len_ = 0;
+    uint64_t                  recall_prefix_sig_  = 0;
+
+    static inline uint32_t hash3(int32_t a, int32_t b, int32_t c) {
+        uint64_t x = (uint64_t) (uint32_t) a * 0x9E3779B185EBCA87ull
+                   ^ ((uint64_t) (uint32_t) b * 0xC2B2AE3D27D4EB4Full)
+                   ^ ((uint64_t) (uint32_t) c * 0x165667B19E3779F9ull);
+        x ^= x >> 33; x *= 0xFF51AFD7ED558CCDull; x ^= x >> 33;
+        return (uint32_t) x & RECALL_MASK;
+    }
+    static inline uint32_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
+        uint64_t x = (uint64_t) (uint32_t) a * 0x9E3779B185EBCA87ull
+                   ^ ((uint64_t) (uint32_t) b * 0xC2B2AE3D27D4EB4Full)
+                   ^ ((uint64_t) (uint32_t) c * 0x165667B19E3779F9ull)
+                   ^ ((uint64_t) (uint32_t) d * 0x94D049BB133111EBull);
+        x ^= x >> 33; x *= 0xFF51AFD7ED558CCDull; x ^= x >> 33;
+        return (uint32_t) x & RECALL_MASK;
+    }
+    static inline void recall_push(RecallBucket & b, uint32_t p) {
+        b.pos[b.wr] = p;
+        b.wr = (uint8_t) ((b.wr + 1) & (RECALL_WAYS - 1));
+        if (b.cnt < RECALL_WAYS) ++b.cnt;
+    }
 
     // Suffix trie/n-gram frequency table built on the fly for fast DSpark/DFlash fallback proposals
     // when no external DFlash2/MTP checkpoint file is supplied.

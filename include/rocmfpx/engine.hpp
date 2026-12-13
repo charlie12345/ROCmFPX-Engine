@@ -11,9 +11,11 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -35,6 +37,8 @@ struct EngineOptions {
     SpecConfig       spec;
     int              max_seq_len      = 4096; // <= 0 uses model native context_length
     int              max_batch_tokens = 2048;
+    int              parallel_slots   = 1;    // 1..64 concurrent continuous-batching slots (Wave 4!)
+    size_t           kv_pool_mb       = 0;    // 0 = auto-size paged KV pool from free VRAM
     KvCacheType      kv_type          = KvCacheType::F16;
     bool             kv_type_auto     = true;
     bool             use_hip_graphs   = true;
@@ -212,6 +216,7 @@ struct RankState {
     float *   d_sample_topk_vals = nullptr; // [max_verify_T * 32] GPU Top-K sampling logits
     int32_t * d_pen_ids          = nullptr; // [pen_cap] unique generated token IDs for GPU penalty pass
     int32_t * d_pen_cnts         = nullptr; // [pen_cap] unique generated token counts
+    int       max_verify_T       = 32;
     int       pen_cap            = 0;
     // Persistent pinned host staging buffers (zero-alloc, true async DMA for decode/verify/sampling!)
     int32_t * h_tok_ids          = nullptr; // [max_batch_tokens]
@@ -223,14 +228,17 @@ struct RankState {
     int32_t * h_pen_ids          = nullptr; // [pen_cap]
     int32_t * h_pen_cnts         = nullptr; // [pen_cap]
 
-    // Full-model HIP Graph cache for T=1 decode, T=2..16 speculative verification, & O(1) state rollback!
+    // Full-model HIP Graph cache for T=1 decode, T=2..32 speculative verification, & O(1) state rollback!
     hipGraphExec_t graph_exec_t1          = nullptr;
     bool           graph_t1_tried         = false;
-    hipGraphExec_t graph_exec_verify[17]  = {};
-    bool           graph_verify_tried[17] = {};
-    int            graph_verify_hits[17]  = {};
-    hipGraphExec_t graph_exec_restore[16] = {};
-    bool           graph_restore_tried[16]= {};
+    hipGraphExec_t graph_exec_verify[33]  = {};
+    bool           graph_verify_tried[33] = {};
+    int            graph_verify_hits[33]  = {};
+    hipGraphExec_t graph_exec_paged[65]   = {};
+    bool           graph_paged_tried[65]  = {};
+    int            graph_paged_hits[65]   = {};
+    hipGraphExec_t graph_exec_restore[32] = {};
+    bool           graph_restore_tried[32]= {};
     hipGraphExec_t graph_exec_mtp_t1      = nullptr;
     bool           graph_mtp_t1_tried     = false;
     int32_t *      d_mtp_pos              = nullptr; // [1] device pos scalar for MTP HIP Graph
@@ -281,6 +289,34 @@ struct RankState {
     int                     spec_snap_slots = 0; // up to 16 steps recorded on-the-fly during verify!
     std::vector<float *>    ssm_conv_snap;       // [spec_snap_slots * conv_dim * (d_conv-1)]
     std::vector<float *>    ssm_state_snap;      // [spec_snap_slots * n_v_heads * hd * hd]
+
+    // Wave 4: Unified Paged KV Pool (PAGE_SIZE=16) + 1-Layer Prefill Scratch + Lazy Per-Slot Exact FP32 GDN/PLE!
+    int                      num_kv_pages       = 0;
+    int                      max_pages_per_slot = 0;
+    std::vector<void *>      paged_k;            // [n_layer]: uint16_t* (F16) or int8_t* (Q8_0)
+    std::vector<void *>      paged_v;
+    std::vector<uint16_t *>  paged_k_s;          // [n_layer]: Q8_0 scales
+    std::vector<uint16_t *>  paged_v_s;
+    void *                   kv_scratch_k       = nullptr; // 1-layer contiguous scratch for FP16-WMMA FA2 prefill
+    void *                   kv_scratch_v       = nullptr;
+    uint16_t *               kv_scratch_k_s     = nullptr;
+    uint16_t *               kv_scratch_v_s     = nullptr;
+    int32_t *                d_page_table       = nullptr; // [parallel_slots * max_pages_per_slot]
+    int32_t *                h_page_table       = nullptr;
+    int32_t *                d_batch_slots      = nullptr; // [64]
+    int32_t *                h_batch_slots      = nullptr;
+    int32_t *                d_batch_pos        = nullptr; // [64]
+    int32_t *                h_batch_pos        = nullptr;
+    float **                 d_batch_conv_ptrs  = nullptr; // [n_layer * 64]
+    float **                 h_batch_conv_ptrs  = nullptr;
+    float **                 d_batch_ssm_ptrs   = nullptr; // [n_layer * 64]
+    float **                 h_batch_ssm_ptrs   = nullptr;
+    float **                 d_batch_ple_ptrs   = nullptr; // [64]
+    float **                 h_batch_ple_ptrs   = nullptr;
+    std::vector<bool>                   slot_state_alloc; // [parallel_slots] lazy FP32 GDN/PLE allocation!
+    std::vector<std::vector<float *>>   slot_ssm_conv;    // [parallel_slots][n_layer]
+    std::vector<std::vector<float *>>   slot_ssm_state;   // [parallel_slots][n_layer]
+    std::vector<float *>                slot_ple_conv;    // [parallel_slots]
 
     // Host-RAM Prefix-cache checkpoint slots (0 bytes VRAM!, ~1.5ms PCIe H2D restore!):
     // slots 0..3  = LRU Multi-Session System+Tools prefixes (full KV + recurrent state in Host RAM!),
@@ -495,10 +531,15 @@ public:
                          int prefix_ckpt_len = 0);
 
     int max_seq_len() const { return opts_.max_seq_len; }
+    int parallel_slots() const { return opts_.parallel_slots; }
+    int num_kv_pages() const { return ranks_.empty() ? 0 : ranks_[0].num_kv_pages; }
     const EngineOptions & options() const { return opts_; }
 
     // Pure prefill & decode throughput micro-benchmark (arbitrary prompt len + gen len).
     bool benchmark_throughput(int prompt_len, int gen_len, RunMetrics & out, bool skip_warmup = false);
+
+    // Concurrent continuous-batching throughput & bit-exact parity benchmark (C = 1..64).
+    bool benchmark_concurrency(int concurrency, int prompt_len, int gen_len);
 
     // Built-in exact FP32 WikiText-2 / text perplexity evaluation (supports raw text or pre-tokenized .tok files).
     bool eval_perplexity(const std::string & path, int n_chunks, int chunk_len,
@@ -553,9 +594,65 @@ private:
         bool full_sync_needed = true;
     };
 
+    struct BatchContext {
+        bool        is_paged_prefill = false;
+        bool        is_paged_decode  = false;
+        int         single_slot_id   = -1;
+        int         B                = 0;
+        const int * slot_ids         = nullptr;
+        const int * positions        = nullptr;
+    };
+
+    struct SlotMeta {
+        bool                 in_use = false;
+        int                  seq_len = 0;
+        std::vector<int32_t> pages;
+        std::vector<int32_t> ple_tok_history;
+        bool                 pt_dirty = false;
+    };
+
+    struct BatchedRequest {
+        std::vector<int32_t>     prompt_ids;
+        int                      max_new_tokens = 128;
+        SamplingParams           sp;
+        double                   submit_ms      = 0.0;
+        double                   first_tok_ms   = 0.0;
+        double                   prefill_ms     = 0.0;
+        int                      slot_id        = -1;
+        int                      prefill_done   = 0;
+        int32_t                  cur_tok        = 0;
+        int                      generated      = 0;
+        bool                     is_greedy      = true;
+        std::mt19937_64          rng;
+        std::unordered_map<int32_t, int> gen_counts;
+        std::vector<int32_t>     stop_ids;
+
+        std::mutex               mtx;
+        std::condition_variable  cv;
+        std::deque<int32_t>      out_queue;
+        bool                     finished       = false;
+        bool                     failed         = false;
+        bool                     cancelled      = false;
+        std::string              finish_reason  = "stop";
+        RunMetrics               metrics;
+    };
+
     bool forward_chunk(const int32_t * token_ids, int n_tokens, int pos,
                        std::vector<int32_t> & out_argmax, bool compute_all_logits,
-                       int dflash2_keep_from = 0, bool skip_argmax_sync = false);
+                       int dflash2_keep_from = 0, bool skip_argmax_sync = false,
+                       const BatchContext * bctx = nullptr);
+    bool init_paged_slot_pool();
+    bool ensure_slot_state_allocated(int slot_id);
+    bool ensure_slot_pages(int slot_id, int required_tokens);
+    void release_slot(int slot_id);
+    void start_batch_scheduler();
+    void stop_batch_scheduler();
+    void batch_scheduler_loop();
+    bool generate_tokens_batched(const std::vector<int32_t> & prompt_ids,
+                                 int max_new_tokens,
+                                 const SamplingParams & sp,
+                                 RunMetrics & out,
+                                 const StreamTokenCallback & on_token);
     bool copy_logits_row(int row_idx, std::vector<float> & out_logits);
     bool copy_last_logits(std::vector<float> & out_logits);
     bool fetch_gpu_topk_rows(int n_rows, int top_k_fetch,
@@ -609,6 +706,15 @@ private:
     uint64_t                             rank_gen_    = 0;
     int                                  rank_active_ = 0;
     bool                                 rank_stop_   = false;
+
+    // Wave 4 Continuous Batching Scheduler + Paged KV Free-Page Stack
+    std::vector<SlotMeta>                           slots_;
+    std::vector<int32_t>                            free_pages_;
+    std::thread                                     sched_thread_;
+    std::mutex                                      sched_mtx_;
+    std::condition_variable                         sched_cv_;
+    std::deque<std::shared_ptr<BatchedRequest>>     pending_reqs_;
+    bool                                            sched_stop_ = false;
 };
 
 } // namespace rocmfpx

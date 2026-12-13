@@ -21,6 +21,7 @@ struct KernelContext {
     bool            is_gfx11          = false; // RDNA3 / Strix / Halo / Gorgon (gfx110x/115x)
     bool            is_gfx10          = false; // RDNA2 (gfx103x)
     bool            is_uma            = false; // Integrated unified-memory APU (Strix Point/Halo/Gorgon)
+    bool            batch_invariant   = false; // Force identical B=1..64 kernel order for bit-exact solo==batch SHA-256 parity
     rocblas_handle  blas              = nullptr;
     uint16_t *      bf16_weight_buf   = nullptr; // Reusable BF16 scratch for streaming prefill GEMM
     size_t          bf16_weight_elems = 0;
@@ -30,6 +31,7 @@ struct KernelContext {
     size_t          fwht_elems        = 0;
     int32_t *       q8_x_qs           = nullptr; // Q8_1 quantized activation int8x4 buffer [max_act / 4]
     float *         q8_x_d            = nullptr; // Q8_1 per-32-elem scales [max_act / 32]
+    size_t          q8_act_elems      = 0;       // Capacity of q8_x_qs / q8_x_d in elements
     int32_t *       moe_tile_desc     = nullptr; // [max_tiles * 3]: (expert_id, entry_start, count<=4)
     int32_t *       moe_tile_desc_host = nullptr;
     size_t          moe_max_tiles     = 0;
@@ -57,9 +59,12 @@ struct KernelContext {
     int32_t *       moe_sorted_idx    = nullptr; // [max_tokens * max_k] (packed tok*k + slot)
     int32_t *       moe_inv_idx       = nullptr; // [max_tokens * max_k] (tok*k + slot -> sorted_entry, zero-atomic!)
     float *         d_splitk_buf      = nullptr; // [16 * 8192] zero-memset Split-K partial sums (512 KB in L3!)
+    int32_t *       d_sync_ctr        = nullptr; // [4096] self-resetting zero-init device atomic barriers (HIP-Graph safe!)
+    float *         d_hc_sumsq        = nullptr; // [16] zero-init HC channel sum-of-squares scratch (HIP-Graph safe!)
     float *         moe_gathered_x    = nullptr; // [max_tokens * max_k * d_model] (lazily allocated for fallback MoE)
     size_t          moe_gathered_bytes = 0;
     float *         moe_inter_gate    = nullptr; // [max_tokens * max_k * d_ff_exp]
+    size_t          moe_inter_gate_elems = 0;
     float *         moe_inter_up      = nullptr; // [max_tokens * max_k * d_ff_exp]
     float *         moe_inter_out     = nullptr; // [max_tokens * max_k * d_model]
     int32_t *       moe_counts_host   = nullptr; // pinned host copy of counts for active-expert dispatch
@@ -106,6 +111,10 @@ void launch_fwht256_f32(const float * x, const int8_t * signs, float * y,
 //    - Automatically applies Hadamard-256 rotation if W.has_hadamard && signs != nullptr.
 //    - T == 1: Preswizzled Wave32 register-direct decode GEMV (zero dequant scratch, max GDDR BW!).
 //    - T >= 2: Stream-dequant W -> BF16 + rocBLAS BF16 WMMA Tensor-Core GEMM (10-18k tok/s prefill!).
+bool linear_uses_q8(const KernelContext & kctx, const DeviceTensor & W, int64_t n_tokens);
+bool linear_uses_fwht_perrow(const KernelContext & kctx, const DeviceTensor & W, int64_t n_tokens);
+bool linear_uses_fp8_perrow(const KernelContext & kctx, const DeviceTensor & W, int64_t n_tokens);
+
 void launch_linear(KernelContext & kctx,
                    const DeviceTensor & W,
                    const float * X_f32,
@@ -114,7 +123,8 @@ void launch_linear(KernelContext & kctx,
                    const int8_t * hadamard_signs,
                    hipStream_t stream,
                    bool accumulate = false,
-                   bool reuse_q8 = false);
+                   bool reuse_q8 = false,
+                   bool out_bf16 = false);
 
 // Fused T=1 dual GEMV (e.g. w_k + w_v in ONE launch saturating all 64 CUs!). Returns false to fallback.
 bool launch_linear_pair_t1(KernelContext & kctx,
@@ -163,7 +173,11 @@ bool launch_moe_ffn(KernelContext & kctx,
                     int moe_topk_group = 1,
                     const float * X_router = nullptr,
                     const float * exp_probs_scale = nullptr,
-                    bool use_geglu = false);
+                    bool use_geglu = false,
+                    float * hc_res_combine = nullptr,
+                    const float * hc_inject = nullptr,
+                    int hc_count = 0,
+                    bool * out_hc_combined_partsq = nullptr);
 
 // 7. Embedding lookup (supports Q6_K, Q8_0, Q8_0_ROCMFPX, Q4_0_ROCMI4, Q4_T/Q3_T/Q2_T, F16, BF16, F32).
 void launch_embed_lookup(const DeviceTensor & embd, const int32_t * token_ids_dev,
@@ -196,7 +210,8 @@ void launch_rope_and_kv_store(float * q, float * k, const float * v,
                               const float * q_norm_w = nullptr,
                               const float * k_norm_w = nullptr,
                               float norm_eps = 1e-6f,
-                              bool kv_ring = false);
+                              bool kv_ring = false,
+                              const float * qg_src = nullptr);
 void launch_rope_and_kv_store_q8(float * q, float * k, const float * v,
                                  int8_t * k_q, uint16_t * k_s,
                                  int8_t * v_q, uint16_t * v_s,
@@ -207,7 +222,8 @@ void launch_rope_and_kv_store_q8(float * q, float * k, const float * v,
                                  const int32_t * d_pos = nullptr,
                                  const float * q_norm_w = nullptr,
                                  const float * k_norm_w = nullptr,
-                                 float norm_eps = 1e-6f);
+                                 float norm_eps = 1e-6f,
+                                 const float * qg_src = nullptr);
 
 // 12. FlashAttention-2 (Fused FP16-WMMA prefill + Batched-T Split-KV decode/spec-verify; FP16 & Q8_0 KV).
 void launch_flash_attention(const float * q, const uint16_t * k_cache, const uint16_t * v_cache,
@@ -215,7 +231,12 @@ void launch_flash_attention(const float * q, const uint16_t * k_cache, const uin
                             int64_t n_head, int64_t n_head_kv, int64_t head_dim,
                             int64_t max_seq, float scale, hipStream_t stream,
                             const int32_t * d_pos = nullptr,
-                            KernelContext * kctx = nullptr);
+                            KernelContext * kctx = nullptr,
+                            const float * attn_gate = nullptr,
+                            int64_t gate_head_stride = 0,
+                            bool quant_out_q8 = false,
+                            bool * out_q8_ready = nullptr,
+                            bool * out_gate_applied = nullptr);
 void launch_flash_attention_q8(const float * q,
                                const int8_t * k_q, const uint16_t * k_s,
                                const int8_t * v_q, const uint16_t * v_s,
@@ -223,7 +244,12 @@ void launch_flash_attention_q8(const float * q,
                                int64_t n_head, int64_t n_head_kv, int64_t head_dim,
                                int64_t max_seq, float scale, hipStream_t stream,
                                const int32_t * d_pos = nullptr,
-                               KernelContext * kctx = nullptr);
+                               KernelContext * kctx = nullptr,
+                               const float * attn_gate = nullptr,
+                               int64_t gate_head_stride = 0,
+                               bool quant_out_q8 = false,
+                               bool * out_q8_ready = nullptr,
+                               bool * out_gate_applied = nullptr);
 
 // 13. Gated DeltaNet (GDN) kernels for Qwen3.5 / Qwen3.8 / Qwen4:
 //     - Causal depthwise Conv1D (d_conv=4) + SiLU + rolling conv state update (+ optional step-history snapshots!)
@@ -252,10 +278,27 @@ void launch_gdn_step(const float * conv_out, const float * g_in, const float * b
                      int64_t head_dim, float eps, hipStream_t stream,
                      float * ssm_state_hist = nullptr, int max_hist_steps = 0,
                      KernelContext * kctx = nullptr, bool qk_already_normed = false);
+// Fused T=1 Conv1D + SiLU + Q/K L2-Norm + Race-Free Conv-State Update + 4-Col Exact-FP32 GDN Step!
+bool launch_gdn_conv1d_step_t1(KernelContext & kctx,
+                               const float * qkv_mixed, const float * conv_w, float * conv_state,
+                               const float * g_in, const float * beta_in,
+                               float * ssm_state, float * out,
+                               int64_t n_k_heads, int64_t n_v_heads, int64_t head_dim,
+                               int64_t d_conv, int64_t qkv_stride, float eps, hipStream_t stream);
+// Fused Prefill Conv1D (d_conv=4) + SiLU + Q/K L2-Norm + WY Pack + WMMA Chunked GDN (ZERO d_conv_out DRAM!)
+bool launch_gdn_conv1d_wy_prefill(KernelContext & kctx,
+                                  const float * qkv_mixed, const float * conv_w, float * conv_state,
+                                  const float * g_in, const float * beta_in,
+                                  float * ssm_state, float * out,
+                                  int64_t n_tokens, int64_t n_k_heads, int64_t n_v_heads,
+                                  int64_t head_dim, int64_t d_conv, int64_t qkv_stride, float eps,
+                                  hipStream_t stream, bool qkv_is_bf16 = false);
 void launch_gated_rmsnorm(const float * x, const float * w, const float * z, float * out,
                           int64_t n_tokens, int64_t n_heads, int64_t head_dim, float eps,
                           bool use_sigmoid_gate, hipStream_t stream,
-                          int64_t z_stride = 0, KernelContext * q8_kctx = nullptr);
+                          int64_t z_stride = 0, KernelContext * q8_kctx = nullptr,
+                          bool fwht_perrow = false, const int8_t * fwht_signs = nullptr,
+                          bool z_is_bf16 = false, bool fp8_perrow = false);
 
 // 14. Hyper-Connections (Qwen4 / DeepSeek-V4) + Merged GDN Split + Shared-Expert Gate
 void launch_hc_init(const float * embd, float * res_hc, int64_t n_tokens, int64_t d_model, int hc, hipStream_t stream);
@@ -276,16 +319,18 @@ bool launch_hc_mix_fast(KernelContext & kctx, const float * res_hc,
                         bool norm_q8_ready = false, bool norm_bf16_ready = false,
                         uint16_t * out_mixed_bf16 = nullptr,
                         const DeviceTensor * w_inject = nullptr,
-                        float inj_scale = 0.0f);
+                        float inj_scale = 0.0f,
+                        bool norm_partsq_ready = false,
+                        bool norm_fp8_ready = false);
 // Fused HC Combine + Next Sub-Layer HC RMSNorm -> xn + Q8 (eliminates 80 k_hc_norm_to_q8 launches/tok!).
 bool launch_hc_combine_norm_q8(KernelContext & kctx, float * res_hc, const float * block_out,
                                const float * inject, const float * w_next_norm, float * next_xn,
                                int64_t n_tokens, int64_t d_model, int hc, float eps, hipStream_t stream);
-// Fused Prefill HC Combine + Next Sub-Layer HC RMSNorm -> xn_bf16 (eliminates 80 res_hc DRAM passes in prefill!).
+// Fused Prefill HC Combine + Next Sub-Layer HC RMSNorm -> xn_bf16 or xn_fp8 (eliminates 80 res_hc DRAM passes in prefill!).
 bool launch_hc_combine_norm_bf16(float * res_hc, const float * block_out,
                                  const float * inject, const float * w_next_norm, uint16_t * next_xn_bf16,
                                  int64_t n_tokens, int64_t d_model, int hc, float eps, hipStream_t stream,
-                                 const uint16_t * block_out_bf16 = nullptr);
+                                 const uint16_t * block_out_bf16 = nullptr, bool out_fp8 = false);
 void launch_hc_combine_bf16_in(float * res_hc, const uint16_t * block_out_bf16, const float * inject,
                                int64_t n_tokens, int64_t d_model, int hc, hipStream_t stream);
 // Direct PCIe-P2P 2-GPU Fused AllReduce + HC Combine (+ optional next HC RMSNorm -> xn + Q8) for T=1..16!
@@ -303,7 +348,8 @@ bool launch_linear_splitk_hc_combine(KernelContext & kctx, const DeviceTensor & 
                                      int64_t d_model, int hc, bool reuse_q8, hipStream_t stream,
                                      const float * w_next_norm = nullptr, float * next_xn = nullptr,
                                      float eps = 1e-6f, int64_t n_tokens = 1,
-                                     const int8_t * hadamard_signs = nullptr);
+                                     const int8_t * hadamard_signs = nullptr,
+                                     bool * out_partsq_ready = nullptr);
 // Mega-Fused Shared Expert (Gate+Up Split-K -> Reduce+SiLU+Q8 -> Down*Gate += dst) for T=1..16!
 void launch_shexp_fast(KernelContext & kctx,
                        const DeviceTensor & W_gate, const DeviceTensor & W_up, const DeviceTensor & W_down,
@@ -478,5 +524,68 @@ void launch_moe_topk_group_limited(const float * router_logits, int32_t * topk_i
                                    int n_group, int topk_group, bool norm_topk_prob,
                                    const float * exp_probs_b, bool use_sigmoid, float routed_scale,
                                    hipStream_t stream);
+
+// 18. Wave 4 Concurrent Serving Kernels (Paged KV Pool PAGE_SIZE=16, Batched Exact-FP32 GDN & PLE,
+//     0-ULP Bit-Exact across B = 1..64 on gfx1201 and portable RDNA2/RDNA3/Strix/Halo/Gorgon!).
+static constexpr int KV_PAGE_SIZE = 16;
+
+void launch_rope_kv_store_paged(float * q, float * k, const float * v,
+                                void * k_pool, uint16_t * k_s_pool,
+                                void * v_pool, uint16_t * v_s_pool,
+                                bool kv_is_q8,
+                                const int32_t * page_table, int64_t max_pages_per_slot,
+                                const int32_t * d_batch_slots, const int32_t * d_batch_pos,
+                                int64_t single_slot_id, int64_t pos_start,
+                                int64_t n_tokens, int64_t n_head, int64_t n_head_kv,
+                                int64_t head_dim, int64_t rope_dim, float freq_base,
+                                hipStream_t stream,
+                                const float * q_norm_w = nullptr,
+                                const float * k_norm_w = nullptr,
+                                float norm_eps = 1e-6f,
+                                const float * qg_src = nullptr);
+
+void launch_paged_kv_gather_layer(const void * k_pool, const uint16_t * k_s_pool,
+                                  const void * v_pool, const uint16_t * v_s_pool,
+                                  void * k_dst, uint16_t * k_s_dst,
+                                  void * v_dst, uint16_t * v_s_dst,
+                                  bool kv_is_q8,
+                                  const int32_t * page_table, int64_t max_pages_per_slot,
+                                  int64_t slot_id, int64_t kv_len, int64_t dst_max_seq,
+                                  int64_t n_head_kv, int64_t head_dim,
+                                  hipStream_t stream);
+
+void launch_flash_attention_paged(const float * q,
+                                  const void * k_pool, const uint16_t * k_s_pool,
+                                  const void * v_pool, const uint16_t * v_s_pool,
+                                  bool kv_is_q8,
+                                  const int32_t * page_table, int64_t max_pages_per_slot,
+                                  const int32_t * d_batch_slots, const int32_t * d_batch_pos,
+                                  float * out, int64_t B,
+                                  int64_t n_head, int64_t n_head_kv, int64_t head_dim,
+                                  float scale, hipStream_t stream,
+                                  KernelContext * kctx,
+                                  const float * attn_gate = nullptr,
+                                  int64_t gate_head_stride = 0,
+                                  bool quant_out_q8 = false,
+                                  bool * out_q8_ready = nullptr,
+                                  bool * out_gate_applied = nullptr);
+
+void launch_ssm_conv1d_silu_batched(const float * qkv_mixed, const float * conv_w,
+                                    float * const * d_slot_conv_ptrs, float * conv_out,
+                                    int64_t B, int64_t conv_dim, int64_t d_conv,
+                                    int64_t qkv_stride, int64_t l2_n_k_heads, int64_t l2_head_dim,
+                                    float l2_eps, hipStream_t stream);
+
+void launch_gdn_step_batched(const float * conv_out, const float * g_in, const float * beta_in,
+                             float * const * d_slot_ssm_ptrs, float * out,
+                             int64_t B, int64_t n_k_heads, int64_t n_v_heads,
+                             int64_t head_dim, float eps, hipStream_t stream,
+                             bool qk_already_normed = true);
+
+void launch_ple_conv_silu_add_batched(const float * norm_gated, const float * gated,
+                                      const void * conv_w, TensorType conv_w_type,
+                                      float * const * d_slot_ple_ptrs, float * res_hc,
+                                      int64_t B, int64_t hc_dim, int kern, int dil,
+                                      hipStream_t stream);
 
 } // namespace rocmfpx

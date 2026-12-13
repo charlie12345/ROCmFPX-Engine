@@ -27,6 +27,118 @@ SpeculativeEngine::SpeculativeEngine(const SpecConfig & cfg)
 void SpeculativeEngine::reset() {
     stats_ = SpecStats{};
     rng_.seed(cfg_.seed);
+    recall_h3_.clear();
+    recall_h4_.clear();
+    recall_indexed_len_ = 0;
+    recall_prefix_sig_  = 0;
+}
+
+static inline size_t snap_recall_bucket(size_t copy_max, size_t max_m) {
+    if (copy_max < max_m && max_m >= 7) {
+        if (copy_max >= 31)      return 31;
+        else if (copy_max >= 23) return 23;
+        else if (copy_max >= 15) return 15;
+        else if (copy_max >= 12) return 12;
+        else if (copy_max >= 7)  return 7;
+        else if (copy_max >= 3)  return 3;
+        else                     return 0;
+    }
+    return copy_max;
+}
+
+void SpeculativeEngine::recall_sync(const std::vector<int32_t> & history) {
+    const size_t n = history.size();
+    if (n < 3) return;
+    const uint64_t sig = ((uint64_t) (uint32_t) history[0] << 32) ^ (uint64_t) (uint32_t) history[1]
+                       ^ ((uint64_t) (uint32_t) history[2] * 0x9E3779B185EBCA87ull);
+    if (recall_h3_.empty() || n < recall_indexed_len_ || sig != recall_prefix_sig_) {
+        recall_h3_.assign((size_t) RECALL_MASK + 1u, RecallBucket{});
+        recall_h4_.assign((size_t) RECALL_MASK + 1u, RecallBucket{});
+        recall_indexed_len_ = 0;
+        recall_prefix_sig_  = sig;
+    }
+    const size_t start3 = (recall_indexed_len_ >= 3) ? (recall_indexed_len_ - 2) : 0;
+    for (size_t i = start3; i + 3 <= n; ++i) {
+        recall_push(recall_h3_[hash3(history[i], history[i + 1], history[i + 2])], (uint32_t) i);
+    }
+    const size_t start4 = (recall_indexed_len_ >= 4) ? (recall_indexed_len_ - 3) : 0;
+    for (size_t i = start4; i + 4 <= n; ++i) {
+        recall_push(recall_h4_[hash4(history[i], history[i + 1], history[i + 2], history[i + 3])], (uint32_t) i);
+    }
+    recall_indexed_len_ = n;
+}
+
+std::vector<int32_t> SpeculativeEngine::recall_search(const std::vector<int32_t> & history,
+                                                      int32_t last_token,
+                                                      int min_n,
+                                                      int max_m) const {
+    if (min_n < 3 || recall_h3_.empty() || history.size() <= (size_t) min_n) {
+        return ngram_suffix_search(history, last_token, min_n, max_m);
+    }
+    const size_t cur_len = history.size();
+    if (max_m <= 0 || cur_len < 4) return {};
+
+    constexpr size_t max_ext_limit = 24;
+    bool   found     = false;
+    size_t match_pos = 0;
+    size_t match_n   = 0;
+    size_t best_len  = 0;
+
+    auto eval_bucket = [&](const RecallBucket & b, size_t n_key) {
+        if (b.cnt == 0 || cur_len <= n_key) return;
+        const size_t suffix_start = cur_len - (n_key - 1);
+        for (int k = 0; k < (int) b.cnt; ++k) {
+            // Iterate newest-first so recency wins ties!
+            const int idx = ((int) b.wr - 1 - k) & (RECALL_WAYS - 1);
+            const size_t j = (size_t) b.pos[idx];
+            if (j + n_key >= cur_len) continue;
+            if (history[j + n_key - 1] != last_token) continue;
+            bool ok = true;
+            for (size_t m = 0; m + 1 < n_key; ++m) {
+                if (history[j + m] != history[suffix_start + m]) { ok = false; break; }
+            }
+            if (!ok) continue;
+            size_t ext = 0;
+            const size_t max_ext = std::min({ max_ext_limit, j, suffix_start });
+            while (ext < max_ext && history[j - 1 - ext] == history[suffix_start - 1 - ext]) {
+                ++ext;
+            }
+            const size_t total_len = n_key + ext;
+            if (!found || total_len > best_len) {
+                found     = true;
+                match_pos = j;
+                match_n   = n_key;
+                best_len  = total_len;
+            }
+        }
+    };
+
+    if (cur_len >= 4) {
+        const uint32_t h4 = hash4(history[cur_len - 3], history[cur_len - 2], history[cur_len - 1], last_token);
+        eval_bucket(recall_h4_[h4], 4);
+    }
+    if (!found && min_n <= 3 && cur_len >= 3) {
+        const uint32_t h3 = hash3(history[cur_len - 2], history[cur_len - 1], last_token);
+        eval_bucket(recall_h3_[h3], 3);
+    }
+    if (!found) return {};
+
+    // Row-cost lane cap: preserve full <=15 copy for short n-grams, and only unlock wide lanes (23/31)
+    // when backward context match depth confirms strong landing probability (edit / verbatim copy spans)!
+    size_t lane_cap = (size_t) max_m;
+    if (lane_cap > 15) {
+        if (best_len < 5)      lane_cap = 15;
+        else if (best_len < 6) lane_cap = 23;
+    }
+    size_t copy_max = std::min(lane_cap, cur_len - (match_pos + match_n));
+    if (copy_max < std::min((size_t) min_n, (size_t) max_m)) return {};
+    copy_max = snap_recall_bucket(copy_max, (size_t) max_m);
+    if (copy_max == 0) return {};
+
+    std::vector<int32_t> out;
+    out.reserve(copy_max);
+    for (size_t k = 0; k < copy_max; ++k) out.push_back(history[match_pos + match_n + k]);
+    return out;
 }
 
 // Longest-suffix-first n-gram matching with RDNA4 WMMA tile-aligned bucket snapping ({3,7,15,31}).
@@ -78,16 +190,10 @@ std::vector<int32_t> SpeculativeEngine::ngram_suffix_search(const std::vector<in
     size_t copy_max = std::min((size_t) max_m, cur_len - (match_pos + n));
     if (copy_max < std::min((size_t) min_n, (size_t) max_m)) return out;
 
-    // Snap truncated tail matches to clean tile-aligned buckets ({3, 7, 12, 15, 31}) so
-    // code-edit N-gram bursts emit K=12..15 tokens/round while keeping verify HIP Graph count minimal!
-    if (copy_max < (size_t) max_m && max_m >= 7) {
-        if (copy_max >= 31)      copy_max = 31;
-        else if (copy_max >= 15) copy_max = 15;
-        else if (copy_max >= 12) copy_max = 12;
-        else if (copy_max >= 7)  copy_max = 7;
-        else if (copy_max >= 3)  copy_max = 3;
-        else return out;
-    }
+    // Snap truncated tail matches to clean tile-aligned buckets ({3, 7, 11, 15, 23, 31}) so
+    // wide-lane Recall bursts emit up to K=31 tokens/round while keeping verify HIP Graph count minimal!
+    copy_max = snap_recall_bucket(copy_max, (size_t) max_m);
+    if (copy_max == 0) return out;
 
     out.reserve(copy_max);
     for (size_t k = 0; k < copy_max; ++k) {
@@ -122,7 +228,13 @@ DraftProposal SpeculativeEngine::propose(const std::vector<int32_t> & history, i
     };
 
     if (cfg_.mode == SpecMode::NGRAM || cfg_.mode == SpecMode::HYBRID) {
-        auto ng = ngram_suffix_search(history, last_token, cfg_.ngram_n, cfg_.ngram_m);
+        recall_sync(history);
+        // When a neural drafter is attached in HYBRID mode, require >=4-token match depth before
+        // overriding MTP with Recall so incidental 3-gram hits never waste wide MoE verify lanes.
+        const int eff_min_n = (cfg_.mode == SpecMode::HYBRID && hook_ != nullptr)
+                                  ? std::max(4, cfg_.ngram_n)
+                                  : cfg_.ngram_n;
+        auto ng = recall_search(history, last_token, eff_min_n, cfg_.ngram_m);
         if (!ng.empty()) {
             prop.tokens = std::move(ng);
             prop.draft_probs.assign(prop.tokens.size(), 1.0f);
@@ -139,6 +251,27 @@ DraftProposal SpeculativeEngine::propose(const std::vector<int32_t> & history, i
     if (active == SpecMode::MTP || active == SpecMode::MTP_GREEDY) {
         const bool greedy = (active == SpecMode::MTP_GREEDY || cfg_.temperature <= 0.0f);
         if (hook_ && hook_->draft_linear(history, last_token, cfg_.draft_len, greedy, prop.tokens, prop.draft_probs)) {
+            // Wave 3: MTP-to-Recall Grafting! If HYBRID MTP bridges across an edit/new identifier back onto
+            // a known context suffix, extend the draft up to K=31 via O(1) Recall for ZERO extra lm_head cost!
+            if (cfg_.mode == SpecMode::HYBRID && !prop.tokens.empty() && (int) prop.tokens.size() < cfg_.ngram_m) {
+                std::vector<int32_t> vhist = history;
+                vhist.push_back(last_token);
+                for (size_t i = 0; i + 1 < prop.tokens.size(); ++i) vhist.push_back(prop.tokens[i]);
+                const int rem = cfg_.ngram_m - (int) prop.tokens.size();
+                auto graft = recall_search(vhist, prop.tokens.back(), std::max(4, cfg_.ngram_n), rem);
+                if (graft.size() >= 4) {
+                    const size_t total = std::min((size_t) cfg_.ngram_m, prop.tokens.size() + graft.size());
+                    const size_t target_k = snap_recall_bucket(total, (size_t) cfg_.ngram_m);
+                    if (target_k > prop.tokens.size()) {
+                        const size_t add = std::min(graft.size(), target_k - prop.tokens.size());
+                        for (size_t k = 0; k < add; ++k) {
+                            prop.tokens.push_back(graft[k]);
+                            prop.draft_probs.push_back(1.0f);
+                        }
+                        ++stats_.ngram_hits;
+                    }
+                }
+            }
             prop.source = active;
             fill_linear_parents(prop);
             ++stats_.neural_proposals;
