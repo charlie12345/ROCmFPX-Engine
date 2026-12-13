@@ -1870,6 +1870,41 @@ private:
             });
             return JVal::make_list(std::move(out));
         }
+        if (name == "dictsort") {
+            JList out;
+            if (v.is_dict() && v.mval) {
+                bool case_sens = !args.empty() ? args[0].truthy() : false;
+                std::string by = (args.size() >= 2) ? args[1].to_string() : "key";
+                bool rev       = (args.size() >= 3) ? args[2].truthy() : false;
+                if (auto it = kw.find("case_sensitive"); it != kw.end()) case_sens = it->second.truthy();
+                if (auto it = kw.find("by");             it != kw.end()) by = it->second.to_string();
+                if (auto it = kw.find("reverse");        it != kw.end()) rev = it->second.truthy();
+
+                std::vector<size_t> idx(v.mval->keys.size());
+                for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
+                auto norm_str = [&](const std::string & s) -> std::string {
+                    if (case_sens) return s;
+                    std::string r = s;
+                    for (char & c : r) c = (char) std::tolower((unsigned char) c);
+                    return r;
+                };
+                std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
+                    int c = 0;
+                    if (by == "value") {
+                        c = jval_compare(v.mval->vals[a], v.mval->vals[b]);
+                    } else {
+                        c = norm_str(v.mval->keys[a]).compare(norm_str(v.mval->keys[b]));
+                        if (c == 0) c = v.mval->keys[a].compare(v.mval->keys[b]);
+                    }
+                    return rev ? (c > 0) : (c < 0);
+                });
+                out.reserve(idx.size());
+                for (size_t i : idx) {
+                    out.push_back(JVal::make_list({ JVal::make_str(v.mval->keys[i]), v.mval->vals[i] }));
+                }
+            }
+            return JVal::make_list(std::move(out));
+        }
         if (name == "first") {
             if (v.is_list() && v.lval && !v.lval->empty()) return v.lval->front();
             if (v.is_str() && !v.sval.empty()) return JVal::make_str(std::string(1, v.sval.front()));
@@ -2436,7 +2471,8 @@ JinjaRenderResult render_chat_template(const std::string & tmpl,
     if (res.ok) {
         res.thinking_open = ends_with_open_think(res.text, "<think>", "</think>") ||
                             ends_with_open_think(res.text, "<thought>", "</thought>") ||
-                            ends_with_open_think(res.text, "<|thought|>", "<|/thought|>");
+                            ends_with_open_think(res.text, "<|thought|>", "<|/thought|>") ||
+                            ends_with_open_think(res.text, "<|channel>thought\n", "<channel|>");
     }
     return res;
 }
@@ -2483,10 +2519,11 @@ ChatTemplateProfile build_chat_template_profile(const ModelConfig & cfg,
     // Auto-detect thinking delimiters from template + tokenizer vocab.
     struct ThinkPair { const char * s; const char * e; };
     static const ThinkPair kPairs[] = {
-        { "<think>",      "</think>"      },
-        { "<thought>",    "</thought>"    },
-        { "<|thought|>",  "<|/thought|>"  },
-        { "<|thinking|>", "<|/thinking|>" },
+        { "<|channel>thought\n", "<channel|>"   },
+        { "<think>",             "</think>"     },
+        { "<thought>",           "</thought>"   },
+        { "<|thought|>",         "<|/thought|>" },
+        { "<|thinking|>",        "<|/thinking|>" },
     };
     for (const auto & tp : kPairs) {
         const bool in_tmpl = (prof.effective_tmpl.find(tp.e) != std::string::npos);
@@ -2507,6 +2544,7 @@ ChatTemplateProfile build_chat_template_profile(const ModelConfig & cfg,
     prof.uses_mistral_tc   = (t.find("[TOOL_CALLS]") != std::string::npos) || (tok.find_token_id("[TOOL_CALLS]") >= 0);
     prof.uses_deepseek_tc  = (t.find("tool\xe2\x96\x81" "call") != std::string::npos);
     prof.uses_glm_tc       = (t.find("<arg_key>") != std::string::npos);
+    prof.uses_gemma4_tc    = (t.find("<|tool_call>") != std::string::npos) || (tok.find_token_id("<|tool_call>") >= 0);
 
     // Auto-collect canonical end-of-turn stop token IDs present in this model's vocabulary.
     static const char * kStopToks[] = {
@@ -2514,6 +2552,7 @@ ChatTemplateProfile build_chat_template_profile(const ModelConfig & cfg,
         "<|eot_id|>",
         "<|eom_id|>",
         "<end_of_turn>",
+        "<turn|>",
         "<\xef\xbd\x9c" "end\xe2\x96\x81" "of\xe2\x96\x81" "sentence\xef\xbd\x9c>",
         "<|endoftext|>",
         "<|return|>",
@@ -2542,6 +2581,13 @@ ChatTemplateProfile build_chat_template_profile(const ModelConfig & cfg,
                 std::find(prof.stop_token_ids.begin(), prof.stop_token_ids.end(), gid) == prof.stop_token_ids.end()) {
                 prof.stop_token_ids.push_back(gid);
             }
+        }
+    }
+    if (prof.uses_gemma4_tc) {
+        const int32_t trid = tok.find_token_id("<|tool_response>");
+        if (trid >= 0 &&
+            std::find(prof.stop_token_ids.begin(), prof.stop_token_ids.end(), trid) == prof.stop_token_ids.end()) {
+            prof.stop_token_ids.push_back(trid);
         }
     }
     return prof;

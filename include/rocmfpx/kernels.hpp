@@ -161,7 +161,9 @@ bool launch_moe_ffn(KernelContext & kctx,
                     float swiglu_limit = 0.0f,
                     int moe_n_group = 1,
                     int moe_topk_group = 1,
-                    const float * X_router = nullptr);
+                    const float * X_router = nullptr,
+                    const float * exp_probs_scale = nullptr,
+                    bool use_geglu = false);
 
 // 7. Embedding lookup (supports Q6_K, Q8_0, Q8_0_ROCMFPX, Q4_0_ROCMI4, Q4_T/Q3_T/Q2_T, F16, BF16, F32).
 void launch_embed_lookup(const DeviceTensor & embd, const int32_t * token_ids_dev,
@@ -383,15 +385,16 @@ void launch_logprobs_shard_f32(const float * logits, const int32_t * targets, fl
 //     Scaled RoPE (Linear / Llama-3 / YaRN / Interleaved), DeepSeek MLA (Compressed KV + Matrix Absorption),
 //     and Tencent HY4 (iHC Independent Hyper-Connections, Gated MLA, Learnable Sink, Clamped SwiGLU).
 struct RopeScalingParams {
-    uint32_t scaling_type     = 0;        // 0=NONE, 1=LINEAR, 2=LLAMA3, 3=YARN
-    float    freq_base        = 10000.0f;
-    float    factor           = 1.0f;
-    uint32_t orig_ctx         = 0;
-    float    low_freq_factor  = 1.0f;
-    float    high_freq_factor = 4.0f;
-    float    beta_fast        = 32.0f;
-    float    beta_slow        = 1.0f;
-    bool     interleaved      = false;    // false=Neox (d, d+half), true=Interleaved (2d, 2d+1)
+    uint32_t scaling_type          = 0;        // 0=NONE, 1=LINEAR, 2=LLAMA3, 3=YARN, 4=PROPORTIONAL
+    float    freq_base             = 10000.0f;
+    float    factor                = 1.0f;
+    uint32_t orig_ctx              = 0;
+    float    low_freq_factor       = 1.0f;
+    float    high_freq_factor      = 4.0f;
+    float    beta_fast             = 32.0f;
+    float    beta_slow             = 1.0f;
+    float    partial_rotary_factor = 1.0f;     // Proportional RoPE active fraction (e.g. 0.25 on Gemma 4 global)
+    bool     interleaved           = false;    // false=Neox (d, d+half), true=Interleaved (2d, 2d+1)
 };
 
 void launch_add_bias_f32(float * x, const void * bias, TensorType bias_type,
@@ -412,10 +415,12 @@ void launch_rope_scaled_kv_store(float * q, float * k, const float * v,
                                  const float * q_norm_w = nullptr,
                                  const float * k_norm_w = nullptr,
                                  float norm_eps = 1e-6f,
-                                 bool norm_add_one = false);
+                                 bool norm_add_one = false,
+                                 bool v_norm_no_weight = false,
+                                 bool kv_ring = false);
 
-// General FlashAttention over FP16 KV cache supporting sliding_window, attn_logit_softcap,
-// per-head learnable_sink_param, and arbitrary head_dim_k != head_dim_v (all AMD archs).
+// General FlashAttention over FP16 KV cache supporting sliding_window, kv_ring, attn_logit_softcap,
+// per-head learnable_sink_param, GQA Split-KV decode, WMMA tiled prefill, and arbitrary head_dim_k/v (all AMD archs).
 void launch_attention_general_f16(const float * q, const uint16_t * k_cache, const uint16_t * v_cache,
                                   float * out, int64_t n_tokens, int64_t pos_start,
                                   int64_t n_head, int64_t n_head_kv,
@@ -423,7 +428,9 @@ void launch_attention_general_f16(const float * q, const uint16_t * k_cache, con
                                   int64_t max_seq, float scale,
                                   int64_t sliding_window, float attn_softcap,
                                   const float * attn_sink, hipStream_t stream,
-                                  const int32_t * d_pos = nullptr);
+                                  const int32_t * d_pos = nullptr,
+                                  bool kv_ring = false,
+                                  KernelContext * kctx = nullptr);
 
 // DeepSeek-V2/V3/R1 & Tencent HY4 MLA: rotate Q_rope + K_rope & write compressed [c_kv | k_pe] FP16 KV cache.
 void launch_mla_rope_and_kv_store(float * q_full, float * kv_a,

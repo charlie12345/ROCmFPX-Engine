@@ -3343,6 +3343,380 @@ bool test_dedup_multitoken_moe_shexp(int dev) {
     return ok;
 }
 
+bool test_gemma4_kernels_and_templates(int dev) {
+    std::printf("[TEST 17] Gemma 4 Parity: Proportional RoPE (D=512, K=V, v_norm), Ring-SWA + Split-KV + WMMA Prefill, GeGLU MoE + per_expert_scale, Jinja dictsort on GPU[%d]\n", dev);
+    (void) hipSetDevice(dev);
+    hipStream_t st = nullptr;
+    (void) hipStreamCreateWithFlags(&st, hipStreamNonBlocking);
+    KernelContext kctx;
+    if (!kctx.init(dev, 8ull * 1024 * 1024, 8ull * 1024 * 1024, st, true) ||
+        !kctx.init_moe(64, 16, 4, 256, 128)) {
+        std::printf("  KernelContext init failed | FAIL\n");
+        return false;
+    }
+
+    auto rel_l2 = [](const std::vector<float> & a, const std::vector<float> & b) -> double {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double d = (double) a[i] - (double) b[i];
+            num += d * d;
+            den += (double) b[i] * (double) b[i];
+        }
+        return std::sqrt(num / std::max(den, 1e-18));
+    };
+
+    std::mt19937 rng(424242);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+
+    // 1. Proportional RoPE (D=512, partial_rotary_factor=0.25, theta=1e6) + K=V aliasing + v_norm + WMMA Prefill + Split-KV Decode!
+    const int64_t H = 8, HKV = 2, D = 512, T_pre = 48, max_seq = 128;
+    const float eps = 1e-6f;
+    std::vector<float> h_q((size_t) ((T_pre + 1) * H * D)), h_k((size_t) ((T_pre + 1) * HKV * D));
+    std::vector<float> h_qn((size_t) D), h_kn((size_t) D);
+    for (float & v : h_q)  v = ud(rng);
+    for (float & v : h_k)  v = ud(rng);
+    for (float & v : h_qn) v = 0.5f + 0.5f * std::abs(ud(rng));
+    for (float & v : h_kn) v = 0.1f + 0.2f * std::abs(ud(rng));
+
+    // Exact FP64 CPU reference for Q, K (proportional RoPE + norm), V (unweighted RMSNorm from raw K!), and attention!
+    std::vector<double> ref_q((size_t) ((T_pre + 1) * H * D));
+    std::vector<double> ref_k((size_t) ((T_pre + 1) * HKV * D));
+    std::vector<double> ref_v((size_t) ((T_pre + 1) * HKV * D));
+    const int rope_angles = (int) std::floor(0.25 * (double) D * 0.5); // 64
+    auto cpu_norm_rope = [&](const float * src, const float * nw, int64_t pos, bool do_rope, double * dst) {
+        double ss = 0.0;
+        for (int64_t d = 0; d < D; ++d) ss += (double) src[d] * (double) src[d];
+        const double inv = 1.0 / std::sqrt(ss / (double) D + (double) eps);
+        for (int64_t d = 0; d < D; ++d) dst[d] = (double) src[d] * inv * (nw ? (double) nw[d] : 1.0);
+        if (do_rope) {
+            const int64_t half = D / 2;
+            for (int p = 0; p < rope_angles; ++p) {
+                const double inv_f = 1.0 / std::pow(1000000.0, (double) (2 * p) / (double) D);
+                const double ang   = (double) pos * inv_f;
+                const double c = std::cos(ang), s = std::sin(ang);
+                const double v0 = dst[p], v1 = dst[p + half];
+                dst[p]        = v0 * c - v1 * s;
+                dst[p + half] = v0 * s + v1 * c;
+            }
+        }
+    };
+    for (int64_t t = 0; t <= T_pre; ++t) {
+        for (int64_t h = 0; h < H; ++h) {
+            cpu_norm_rope(h_q.data() + (t * H + h) * D, h_qn.data(), t, true, ref_q.data() + (t * H + h) * D);
+        }
+        for (int64_t h = 0; h < HKV; ++h) {
+            cpu_norm_rope(h_k.data() + (t * HKV + h) * D, h_kn.data(), t, true,  ref_k.data() + (t * HKV + h) * D);
+            cpu_norm_rope(h_k.data() + (t * HKV + h) * D, nullptr,     t, false, ref_v.data() + (t * HKV + h) * D);
+        }
+    }
+    std::vector<float> ref_out((size_t) ((T_pre + 1) * H * D), 0.0f);
+    for (int64_t t = 0; t <= T_pre; ++t) {
+        for (int64_t h = 0; h < H; ++h) {
+            const int64_t hkv = (h * HKV) / H;
+            const double * qv = ref_q.data() + (t * H + h) * D;
+            std::vector<double> sc((size_t) (t + 1));
+            double mx = -1e30;
+            for (int64_t k = 0; k <= t; ++k) {
+                const double * kv = ref_k.data() + (k * HKV + hkv) * D;
+                double dot = 0.0;
+                for (int64_t d = 0; d < D; ++d) dot += qv[d] * kv[d];
+                sc[(size_t) k] = dot; // Gemma 4 scale = 1.0!
+                mx = std::max(mx, dot);
+            }
+            double l = 0.0;
+            for (int64_t k = 0; k <= t; ++k) { sc[(size_t) k] = std::exp(sc[(size_t) k] - mx); l += sc[(size_t) k]; }
+            for (int64_t d = 0; d < D; ++d) {
+                double acc = 0.0;
+                for (int64_t k = 0; k <= t; ++k) acc += sc[(size_t) k] * ref_v[(size_t) ((k * HKV + hkv) * D + d)];
+                ref_out[(size_t) ((t * H + h) * D + d)] = (float) (acc / l);
+            }
+        }
+    }
+
+    float * dq = nullptr, * dk = nullptr, * dqn = nullptr, * dkn = nullptr, * dout = nullptr;
+    uint16_t * dk_c = nullptr, * dv_c = nullptr;
+    (void) hipMalloc(&dq,   (size_t) (T_pre * H * D) * 4);
+    (void) hipMalloc(&dk,   (size_t) (T_pre * HKV * D) * 4);
+    (void) hipMalloc(&dqn,  (size_t) D * 4);
+    (void) hipMalloc(&dkn,  (size_t) D * 4);
+    (void) hipMalloc(&dout, (size_t) (T_pre * H * D) * 4);
+    (void) hipMalloc(&dk_c, (size_t) (HKV * max_seq * D) * 2);
+    (void) hipMalloc(&dv_c, (size_t) (HKV * max_seq * D) * 2);
+    (void) hipMemcpy(dqn, h_qn.data(), (size_t) D * 4, hipMemcpyHostToDevice);
+    (void) hipMemcpy(dkn, h_kn.data(), (size_t) D * 4, hipMemcpyHostToDevice);
+
+    RopeScalingParams rp{};
+    rp.scaling_type = 4u; // PROPORTIONAL
+    rp.freq_base    = 1000000.0f;
+    rp.partial_rotary_factor = 0.25f;
+
+    // Prefill T=48 (tests WMMA Tiled GQA Prefill + K=V aliasing + v_norm!)
+    (void) hipMemcpy(dq, h_q.data(), (size_t) (T_pre * H * D) * 4, hipMemcpyHostToDevice);
+    (void) hipMemcpy(dk, h_k.data(), (size_t) (T_pre * HKV * D) * 4, hipMemcpyHostToDevice);
+    launch_rope_scaled_kv_store(dq, dk, dk, dk_c, dv_c, T_pre, 0, H, HKV, D, D, D,
+                                rp, max_seq, st, nullptr, dqn, dkn, eps, false, /*v_norm_no_weight=*/true, false);
+    launch_attention_general_f16(dq, dk_c, dv_c, dout, T_pre, 0, H, HKV, D, D,
+                                 max_seq, 1.0f, 0, 0.0f, nullptr, st, nullptr, false, &kctx);
+    std::vector<float> gpu_pre((size_t) (T_pre * H * D));
+    (void) hipMemcpyAsync(gpu_pre.data(), dout, gpu_pre.size() * 4, hipMemcpyDeviceToHost, st);
+    (void) hipStreamSynchronize(st);
+    std::vector<float> ref_pre(ref_out.begin(), ref_out.begin() + (ptrdiff_t) gpu_pre.size());
+    const double err_pre = rel_l2(gpu_pre, ref_pre);
+
+    // Decode T=1 at pos=48 (tests GQA Split-KV Decode on D=512!)
+    (void) hipMemcpy(dq, h_q.data() + T_pre * H * D,   (size_t) (H * D) * 4, hipMemcpyHostToDevice);
+    (void) hipMemcpy(dk, h_k.data() + T_pre * HKV * D, (size_t) (HKV * D) * 4, hipMemcpyHostToDevice);
+    launch_rope_scaled_kv_store(dq, dk, dk, dk_c, dv_c, 1, T_pre, H, HKV, D, D, D,
+                                rp, max_seq, st, nullptr, dqn, dkn, eps, false, /*v_norm_no_weight=*/true, false);
+    launch_attention_general_f16(dq, dk_c, dv_c, dout, 1, T_pre, H, HKV, D, D,
+                                 max_seq, 1.0f, 0, 0.0f, nullptr, st, nullptr, false, &kctx);
+    std::vector<float> gpu_dec((size_t) (H * D));
+    (void) hipMemcpyAsync(gpu_dec.data(), dout, gpu_dec.size() * 4, hipMemcpyDeviceToHost, st);
+    (void) hipStreamSynchronize(st);
+    std::vector<float> ref_dec(ref_out.begin() + (ptrdiff_t) (T_pre * H * D), ref_out.end());
+    const double err_dec = rel_l2(gpu_dec, ref_dec);
+
+    (void) hipFree(dq); (void) hipFree(dk); (void) hipFree(dqn); (void) hipFree(dkn);
+    (void) hipFree(dout); (void) hipFree(dk_c); (void) hipFree(dv_c);
+
+    // 2. GeGLU MoE + per_expert_scale parity (Q4_0_ROCMI4 T=1 decode & T=32 WMMA prefill vs CPU FP64!)
+    const int64_t Dm = 256, Dff = 128, E = 16, K_u = 4, Tm = 32;
+    auto make_q4_swiz = [&](int64_t M, int64_t K, int64_t planes, std::vector<float> & out_f32) -> DeviceTensor {
+        const size_t rb = row_nbytes(TensorType::Q4_0_ROCMI4, K);
+        std::vector<uint8_t> raw((size_t) (planes * M) * rb);
+        std::uniform_int_distribution<int> bd(0, 255);
+        for (auto & b : raw) b = (uint8_t) bd(rng);
+        for (int64_t r = 0; r < planes * M; ++r) {
+            for (int64_t bk = 0; bk < K / 32; ++bk) raw[(size_t) r * rb + (size_t) bk * 17 + 16] = (uint8_t) (0x20 + (bd(rng) & 0x1F));
+        }
+        out_f32.resize((size_t) (planes * M * K));
+        for (int64_t r = 0; r < planes * M; ++r) {
+            const uint8_t * rp_b = raw.data() + (size_t) r * rb;
+            for (int64_t bk = 0; bk < K / 32; ++bk) {
+                const uint8_t * blk = rp_b + (size_t) bk * 17;
+                const float sc = ue4m3_to_f32_host(blk[16]) * 0.25f;
+                for (int i = 0; i < 16; ++i) {
+                    int q0 = (int) (blk[i] & 0x0Fu); if (q0 >= 8) q0 -= 16;
+                    int q1 = (int) (blk[i] >> 4);    if (q1 >= 8) q1 -= 16;
+                    out_f32[(size_t) (r * K + bk * 32 + i)]      = (float) q0 * sc;
+                    out_f32[(size_t) (r * K + bk * 32 + i + 16)] = (float) q1 * sc;
+                }
+            }
+        }
+        std::vector<uint8_t> sw(raw.size());
+        const size_t pb = (size_t) M * rb;
+        for (int64_t p = 0; p < planes; ++p) {
+            MemoryManager::preswizzle_tile16(raw.data() + (size_t) p * pb, sw.data() + (size_t) p * pb, TensorType::Q4_0_ROCMI4, M, K);
+        }
+        DeviceTensor dt{};
+        (void) hipMalloc(&dt.ptr, sw.size());
+        (void) hipMemcpy(dt.ptr, sw.data(), sw.size(), hipMemcpyHostToDevice);
+        dt.type = TensorType::Q4_0_ROCMI4; dt.layout = WeightLayout::AMD_TILE16_SWIZ; dt.tier = MemoryTier::VRAM;
+        dt.device_id = dev; dt.ne[0] = K; dt.ne[1] = M; dt.ne[2] = planes; dt.ne[3] = 1;
+        dt.nbytes = sw.size(); dt.tensor_scale = 0.25f;
+        return dt;
+    };
+    std::vector<float> wg_f, wu_f, wd_f, hx((size_t) (Tm * Dm)), hr((size_t) (E * Dm)), hps((size_t) E);
+    for (float & v : hx)  v = ud(rng) * 0.5f;
+    for (float & v : hr)  v = ud(rng) * 0.3f;
+    for (float & v : hps) v = 0.7f + 0.6f * std::abs(ud(rng));
+    DeviceTensor Wg = make_q4_swiz(Dff, Dm,  E, wg_f);
+    DeviceTensor Wu = make_q4_swiz(Dff, Dm,  E, wu_f);
+    DeviceTensor Wd = make_q4_swiz(Dm,  Dff, E, wd_f);
+    float * dx = nullptr, * dr = nullptr, * dps = nullptr, * dy1 = nullptr, * dy32 = nullptr;
+    (void) hipMalloc(&dx,   hx.size() * 4);  (void) hipMemcpy(dx,  hx.data(),  hx.size() * 4,  hipMemcpyHostToDevice);
+    (void) hipMalloc(&dr,   hr.size() * 4);  (void) hipMemcpy(dr,  hr.data(),  hr.size() * 4,  hipMemcpyHostToDevice);
+    (void) hipMalloc(&dps,  hps.size() * 4); (void) hipMemcpy(dps, hps.data(), hps.size() * 4, hipMemcpyHostToDevice);
+    (void) hipMalloc(&dy1,  (size_t) Dm * 4);
+    (void) hipMalloc(&dy32, (size_t) (Tm * Dm) * 4);
+    DeviceTensor Wr{}; Wr.ptr = dr; Wr.type = TensorType::F32; Wr.layout = WeightLayout::GGUF_ROW_MAJOR;
+    Wr.tier = MemoryTier::VRAM; Wr.ne[0] = Dm; Wr.ne[1] = E; Wr.tensor_scale = 1.0f;
+
+    (void) launch_moe_ffn(kctx, Wr, Wg, Wu, Wd, dx, dy1,  1,  (int) E, (int) K_u, nullptr, nullptr, true, st, false,
+                          nullptr, nullptr, nullptr, nullptr, nullptr, false, 1.0f, 0.0f, 1, 1, nullptr, dps, /*use_geglu=*/true);
+    (void) launch_moe_ffn(kctx, Wr, Wg, Wu, Wd, dx, dy32, Tm, (int) E, (int) K_u, nullptr, nullptr, true, st, false,
+                          nullptr, nullptr, nullptr, nullptr, nullptr, false, 1.0f, 0.0f, 1, 1, nullptr, dps, /*use_geglu=*/true);
+    std::vector<float> gy1((size_t) Dm), gy32((size_t) (Tm * Dm));
+    std::vector<int32_t> g_ids32((size_t) (Tm * K_u));
+    (void) hipMemcpyAsync(gy1.data(),  dy1,  gy1.size() * 4,  hipMemcpyDeviceToHost, st);
+    (void) hipMemcpyAsync(gy32.data(), dy32, gy32.size() * 4, hipMemcpyDeviceToHost, st);
+    (void) hipMemcpyAsync(g_ids32.data(), kctx.moe_topk_ids, g_ids32.size() * 4, hipMemcpyDeviceToHost, st);
+    (void) hipStreamSynchronize(st);
+
+    // CPU FP64 GeGLU MoE reference
+    std::vector<float> ref_moe((size_t) (Tm * Dm), 0.0f);
+    int topk_mismatches = 0;
+    for (int64_t t = 0; t < Tm; ++t) {
+        std::vector<double> lg((size_t) E, 0.0);
+        double mx = -1e30;
+        for (int64_t e = 0; e < E; ++e) {
+            double s = 0.0;
+            for (int64_t c = 0; c < Dm; ++c) s += (double) hx[(size_t) (t * Dm + c)] * (double) hr[(size_t) (e * Dm + c)];
+            lg[(size_t) e] = s; mx = std::max(mx, s);
+        }
+        double sum_p = 0.0;
+        for (int64_t e = 0; e < E; ++e) { lg[(size_t) e] = std::exp(lg[(size_t) e] - mx); sum_p += lg[(size_t) e]; }
+        std::vector<std::pair<double, int>> pr;
+        for (int64_t e = 0; e < E; ++e) pr.push_back({ lg[(size_t) e] / sum_p, (int) e });
+        std::sort(pr.begin(), pr.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+        for (int i = 0; i < K_u; ++i) {
+            bool found = false;
+            for (int j = 0; j < K_u; ++j) if (g_ids32[(size_t) (t * K_u + j)] == pr[(size_t) i].second) found = true;
+            if (!found) ++topk_mismatches;
+        }
+        double top_s = 0.0;
+        for (int i = 0; i < K_u; ++i) top_s += pr[(size_t) i].first;
+        std::vector<double> acc((size_t) Dm, 0.0);
+        for (int i = 0; i < K_u; ++i) {
+            const int e = pr[(size_t) i].second;
+            const double w = (pr[(size_t) i].first / top_s) * (double) hps[(size_t) e];
+            std::vector<double> h((size_t) Dff, 0.0);
+            for (int64_t r = 0; r < Dff; ++r) {
+                double gv = 0.0, uv = 0.0;
+                for (int64_t c = 0; c < Dm; ++c) {
+                    const double xv = (double) hx[(size_t) (t * Dm + c)];
+                    gv += xv * (double) wg_f[(size_t) ((e * Dff + r) * Dm + c)];
+                    uv += xv * (double) wu_f[(size_t) ((e * Dff + r) * Dm + c)];
+                }
+                const double inner = 0.7978845608028654 * (gv + 0.044715 * gv * gv * gv);
+                h[(size_t) r] = 0.5 * gv * (1.0 + std::tanh(inner)) * uv;
+            }
+            for (int64_t r = 0; r < Dm; ++r) {
+                double dv = 0.0;
+                for (int64_t c = 0; c < Dff; ++c) dv += h[(size_t) c] * (double) wd_f[(size_t) ((e * Dm + r) * Dff + c)];
+                acc[(size_t) r] += w * dv;
+            }
+        }
+        for (int64_t r = 0; r < Dm; ++r) ref_moe[(size_t) (t * Dm + r)] = (float) acc[(size_t) r];
+    }
+    std::vector<float> ref_m1(ref_moe.begin(), ref_moe.begin() + (ptrdiff_t) Dm);
+    const double err_moe1  = rel_l2(gy1,  ref_m1);
+    const double err_moe32 = rel_l2(gy32, ref_moe);
+
+    (void) hipFree(Wg.ptr); (void) hipFree(Wu.ptr); (void) hipFree(Wd.ptr);
+
+    // 2b. Q6_0_ROCMFPX GeGLU MoE + per_expert_scale parity (T=1 GPU-fused & T=32 RDNA4 INT8-WMMA!)
+    auto make_q6_swiz = [&](int64_t M, int64_t K, int64_t planes, std::vector<float> & out_f32) -> DeviceTensor {
+        const size_t rb = row_nbytes(TensorType::Q6_0_ROCMFPX, K);
+        std::vector<uint8_t> raw((size_t) (planes * M) * rb);
+        std::uniform_int_distribution<int> bd(0, 255);
+        for (auto & b : raw) b = (uint8_t) bd(rng);
+        for (int64_t r = 0; r < planes * M; ++r) {
+            for (int64_t bk = 0; bk < K / 32; ++bk) {
+                raw[(size_t) r * rb + (size_t) bk * 26 + 24] = (uint8_t) (0x20 + (bd(rng) & 0x1F));
+                raw[(size_t) r * rb + (size_t) bk * 26 + 25] = (uint8_t) (0x20 + (bd(rng) & 0x1F));
+            }
+        }
+        out_f32.resize((size_t) (planes * M * K));
+        for (int64_t r = 0; r < planes * M; ++r) {
+            const uint8_t * rp_b = raw.data() + (size_t) r * rb;
+            for (int64_t bk = 0; bk < K / 32; ++bk) {
+                const uint8_t * blk = rp_b + (size_t) bk * 26;
+                const float sc0 = ue4m3_to_f32_host(blk[24]) * 0.125f;
+                const float sc1 = ue4m3_to_f32_host(blk[25]) * 0.125f;
+                for (int i = 0; i < 32; ++i) {
+                    const int bitpos = i * 6;
+                    const int bi = bitpos >> 3, sh = bitpos & 7;
+                    uint32_t w = (uint32_t) blk[bi] | ((uint32_t) blk[bi + 1] << 8);
+                    int q = (int) ((w >> sh) & 0x3Fu);
+                    q = (q < 32) ? q : ((q == 32) ? -32 : -(q & 31));
+                    out_f32[(size_t) (r * K + bk * 32 + i)] = (float) q * (i < 16 ? sc0 : sc1);
+                }
+            }
+        }
+        std::vector<uint8_t> sw(raw.size());
+        const size_t pb = (size_t) M * rb;
+        for (int64_t p = 0; p < planes; ++p) {
+            MemoryManager::preswizzle_tile16(raw.data() + (size_t) p * pb, sw.data() + (size_t) p * pb, TensorType::Q6_0_ROCMFPX, M, K);
+        }
+        DeviceTensor dt{};
+        (void) hipMalloc(&dt.ptr, sw.size());
+        (void) hipMemcpy(dt.ptr, sw.data(), sw.size(), hipMemcpyHostToDevice);
+        dt.type = TensorType::Q6_0_ROCMFPX; dt.layout = WeightLayout::AMD_TILE16_SWIZ; dt.tier = MemoryTier::VRAM;
+        dt.device_id = dev; dt.ne[0] = K; dt.ne[1] = M; dt.ne[2] = planes; dt.ne[3] = 1;
+        dt.nbytes = sw.size(); dt.tensor_scale = 0.125f;
+        return dt;
+    };
+    std::vector<float> wg6_f, wu6_f, wd6_f;
+    DeviceTensor Wg6 = make_q6_swiz(Dff, Dm,  E, wg6_f);
+    DeviceTensor Wu6 = make_q6_swiz(Dff, Dm,  E, wu6_f);
+    DeviceTensor Wd6 = make_q6_swiz(Dm,  Dff, E, wd6_f);
+    (void) launch_moe_ffn(kctx, Wr, Wg6, Wu6, Wd6, dx, dy1,  1,  (int) E, (int) K_u, nullptr, nullptr, true, st, false,
+                          nullptr, nullptr, nullptr, nullptr, nullptr, false, 1.0f, 0.0f, 1, 1, nullptr, dps, /*use_geglu=*/true);
+    (void) launch_moe_ffn(kctx, Wr, Wg6, Wu6, Wd6, dx, dy32, Tm, (int) E, (int) K_u, nullptr, nullptr, true, st, false,
+                          nullptr, nullptr, nullptr, nullptr, nullptr, false, 1.0f, 0.0f, 1, 1, nullptr, dps, /*use_geglu=*/true);
+    std::vector<float> gy6_1((size_t) Dm), gy6_32((size_t) (Tm * Dm));
+    (void) hipMemcpyAsync(gy6_1.data(),  dy1,  gy6_1.size() * 4,  hipMemcpyDeviceToHost, st);
+    (void) hipMemcpyAsync(gy6_32.data(), dy32, gy6_32.size() * 4, hipMemcpyDeviceToHost, st);
+    (void) hipStreamSynchronize(st);
+    std::vector<float> ref_moe6((size_t) (Tm * Dm), 0.0f);
+    for (int64_t t = 0; t < Tm; ++t) {
+        std::vector<double> lg((size_t) E, 0.0);
+        double mx = -1e30;
+        for (int64_t e = 0; e < E; ++e) {
+            double s = 0.0;
+            for (int64_t c = 0; c < Dm; ++c) s += (double) hx[(size_t) (t * Dm + c)] * (double) hr[(size_t) (e * Dm + c)];
+            lg[(size_t) e] = s; mx = std::max(mx, s);
+        }
+        double sum_p = 0.0;
+        for (int64_t e = 0; e < E; ++e) { lg[(size_t) e] = std::exp(lg[(size_t) e] - mx); sum_p += lg[(size_t) e]; }
+        std::vector<std::pair<double, int>> pr;
+        for (int64_t e = 0; e < E; ++e) pr.push_back({ lg[(size_t) e] / sum_p, (int) e });
+        std::sort(pr.begin(), pr.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+        double top_s = 0.0;
+        for (int i = 0; i < K_u; ++i) top_s += pr[(size_t) i].first;
+        std::vector<double> acc((size_t) Dm, 0.0);
+        for (int i = 0; i < K_u; ++i) {
+            const int e = pr[(size_t) i].second;
+            const double w = (pr[(size_t) i].first / top_s) * (double) hps[(size_t) e];
+            std::vector<double> h((size_t) Dff, 0.0);
+            for (int64_t r = 0; r < Dff; ++r) {
+                double gv = 0.0, uv = 0.0;
+                for (int64_t c = 0; c < Dm; ++c) {
+                    const double xv = (double) hx[(size_t) (t * Dm + c)];
+                    gv += xv * (double) wg6_f[(size_t) ((e * Dff + r) * Dm + c)];
+                    uv += xv * (double) wu6_f[(size_t) ((e * Dff + r) * Dm + c)];
+                }
+                const double inner = 0.7978845608028654 * (gv + 0.044715 * gv * gv * gv);
+                h[(size_t) r] = 0.5 * gv * (1.0 + std::tanh(inner)) * uv;
+            }
+            for (int64_t r = 0; r < Dm; ++r) {
+                double dv = 0.0;
+                for (int64_t c = 0; c < Dff; ++c) dv += h[(size_t) c] * (double) wd6_f[(size_t) ((e * Dm + r) * Dff + c)];
+                acc[(size_t) r] += w * dv;
+            }
+        }
+        for (int64_t r = 0; r < Dm; ++r) ref_moe6[(size_t) (t * Dm + r)] = (float) acc[(size_t) r];
+    }
+    std::vector<float> ref_m6_1(ref_moe6.begin(), ref_moe6.begin() + (ptrdiff_t) Dm);
+    const double err_fp6_1  = rel_l2(gy6_1,  ref_m6_1);
+    const double err_fp6_32 = rel_l2(gy6_32, ref_moe6);
+
+    (void) hipFree(Wg6.ptr); (void) hipFree(Wu6.ptr); (void) hipFree(Wd6.ptr);
+    (void) hipFree(dx); (void) hipFree(dr); (void) hipFree(dps); (void) hipFree(dy1); (void) hipFree(dy32);
+
+    // 3. Jinja dictsort + Gemma 4 HF config & tensor mapping sanity
+    Json jctx = Json::make_obj();
+    Json jd = Json::make_obj();
+    jd.set("zeta", Json::make_int(1)); jd.set("Alpha", Json::make_int(2)); jd.set("beta", Json::make_int(3));
+    jctx.set("d", std::move(jd));
+    auto jr = render_jinja_template("{% for k, v in d | dictsort %}{{ k }}={{ v }};{% endfor %}", jctx);
+    const bool jinja_ok = jr.ok && (jr.text == "Alpha=2;beta=3;zeta=1;");
+    const bool map_ok   = (map_hf_tensor_name("model.language_model.layers.0.router.scale") == "blk.0.ffn_router_scale.weight") &&
+                          (map_hf_tensor_name("model.language_model.layers.0.router.per_expert_scale") == "blk.0.exp_probs_scale.weight") &&
+                          (map_hf_tensor_name("model.language_model.layers.0.layer_scalar") == "blk.0.layer_scalar.weight") &&
+                          (map_hf_tensor_name("model.vision_tower.encoder.weight") == "__skip__");
+
+    kctx.destroy();
+    (void) hipStreamDestroy(st);
+
+    const bool ok = (err_pre < 5e-3 && err_dec < 5e-3 && err_moe1 < 2e-2 && err_moe32 < 2e-2 &&
+                     err_fp6_1 < 2e-2 && err_fp6_32 < 2e-2 && topk_mismatches == 0 && jinja_ok && map_ok);
+    std::printf("  PropRoPE+K=V+vNorm(Pre=%.2e Dec=%.2e) | GeGLU_MoE(I4:%.2e/%.2e FP6:%.2e/%.2e) | JinjaDictsort=%s Map=%s | %s\n",
+                err_pre, err_dec, err_moe1, err_moe32, err_fp6_1, err_fp6_32, jinja_ok ? "OK" : "FAIL", map_ok ? "OK" : "FAIL", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -3367,6 +3741,7 @@ int main() {
     ok &= test_rocmfp6_wmma_hc320_hybrid_shexp_and_df2_inject_graph(test_dev);
     ok &= test_universal_architectures_and_hy4(test_dev);
     ok &= test_dedup_multitoken_moe_shexp(test_dev);
+    ok &= test_gemma4_kernels_and_templates(test_dev);
     std::printf("\n=== ROCmFPX Engine Self-Test: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }

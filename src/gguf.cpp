@@ -4,6 +4,7 @@
 #include "rocmfpx/json.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <queue>
 #include <sstream>
 
 namespace rocmfpx {
@@ -195,14 +197,17 @@ std::vector<int32_t> SimpleTokenizer::encode(const std::string & text, bool add_
     static std::unordered_map<std::string, uint8_t> u2b;
     std::call_once(tables_once, [&]() { build_gpt2_byte_tables(b2u, u2b); });
 
-    // Match special control tokens (Qwen, GLM-4.7, MiniCPM5, Llama-3, Gemma, DeepSeek, Harmony) verbatim when parse_special is enabled!
+    // Match special control tokens (Qwen, GLM-4.7, MiniCPM5, Llama-3, Gemma/Gemma4, DeepSeek, Harmony) verbatim when parse_special is enabled!
     static const char * kSpecials[] = {
         "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>",
         "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
         "[gMASK]", "<sop>", "<eop>", "<|system|>", "<|user|>", "<|assistant|>", "<|observation|>",
         "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>",
         "<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>", "<|end_header_id|>",
-        "<|eot_id|>", "<|eom_id|>", "<start_of_turn>", "<end_of_turn>", "<|return|>"
+        "<|eot_id|>", "<|eom_id|>", "<start_of_turn>", "<end_of_turn>", "<|return|>",
+        "<bos>", "<eos>", "<pad>", "<unk>", "<|turn>", "<turn|>", "<|channel>", "<channel|>",
+        "<|think|>", "<|tool>", "<tool|>", "<|tool_call>", "<tool_call|>",
+        "<|tool_response>", "<tool_response|>", "<|\"|>"
     };
     static const char * kTypedSpecials[] = {
         "<s>", "</s>", "<tools>", "</tools>", "<function", "</function>", "<param", "</param>"
@@ -348,6 +353,114 @@ std::vector<int32_t> SimpleTokenizer::encode(const std::string & text, bool add_
                 chunks.push_back(seg.substr(cps[i].beg, cps[j - 1].end - cps[i].beg));
                 i = j;
             }
+        } else if (token_to_id.find("\xE2\x96\x81") != token_to_id.end()) {
+            // SentencePiece-style BPE (Gemma 2 / Gemma 3 / Gemma 4):
+            // 1. Replace ASCII space ' ' -> U+2581 ('▁') across the entire segment
+            // 2. Split into UTF-8 codepoints (falling back to <0xXX> byte tokens for unmapped codepoints)
+            // 3. Run O(N log N) doubly-linked-list + min-heap BPE merges (exact match to HF tokenizers BPE!)
+            std::string norm;
+            norm.reserve(seg.size() + seg.size() / 4);
+            for (char c : seg) {
+                if (c == ' ') norm.append("\xE2\x96\x81", 3);
+                else          norm.push_back(c);
+            }
+            struct SymNode {
+                std::string text;
+                int prev = -1;
+                int next = -1;
+                bool alive = true;
+            };
+            std::vector<SymNode> nodes;
+            nodes.reserve(norm.size());
+            auto push_byte_fallback = [&](const std::string & raw_bytes) {
+                char hexbuf[8];
+                for (unsigned char b : raw_bytes) {
+                    std::snprintf(hexbuf, sizeof(hexbuf), "<0x%02X>", (unsigned) b);
+                    SymNode nd;
+                    nd.text = hexbuf;
+                    nodes.push_back(std::move(nd));
+                }
+            };
+            for (size_t i = 0; i < norm.size(); ) {
+                const uint8_t b0 = (uint8_t) norm[i];
+                size_t len = 1;
+                if ((b0 & 0xE0u) == 0xC0u && i + 1 < norm.size())      len = 2;
+                else if ((b0 & 0xF0u) == 0xE0u && i + 2 < norm.size()) len = 3;
+                else if ((b0 & 0xF8u) == 0xF0u && i + 3 < norm.size()) len = 4;
+                std::string cp = norm.substr(i, len);
+                if (token_to_id.find(cp) != token_to_id.end()) {
+                    SymNode nd;
+                    nd.text = std::move(cp);
+                    nodes.push_back(std::move(nd));
+                } else {
+                    push_byte_fallback(cp);
+                }
+                i += len;
+            }
+            const int N = (int) nodes.size();
+            for (int i = 0; i < N; ++i) {
+                nodes[i].prev = i - 1;
+                nodes[i].next = (i + 1 < N) ? (i + 1) : -1;
+            }
+            struct MergeCand {
+                int32_t rank;
+                int     left;
+                int     right;
+                bool operator>(const MergeCand & o) const {
+                    return (rank != o.rank) ? (rank > o.rank) : (left > o.left);
+                }
+            };
+            std::priority_queue<MergeCand, std::vector<MergeCand>, std::greater<MergeCand>> pq;
+            auto try_push = [&](int l, int r) {
+                if (l < 0 || r < 0 || !nodes[l].alive || !nodes[r].alive) return;
+                std::string pair;
+                pair.reserve(nodes[l].text.size() + 1 + nodes[r].text.size());
+                pair.append(nodes[l].text);
+                pair.push_back(' ');
+                pair.append(nodes[r].text);
+                auto it = merge_ranks.find(pair);
+                if (it != merge_ranks.end()) {
+                    pq.push({ it->second, l, r });
+                }
+            };
+            for (int i = 0; i + 1 < N; ++i) try_push(i, i + 1);
+            while (!pq.empty()) {
+                const MergeCand top = pq.top();
+                pq.pop();
+                const int l = top.left, r = top.right;
+                if (!nodes[l].alive || !nodes[r].alive || nodes[l].next != r) continue;
+                // Re-verify pair rank in case node text was updated by an earlier merge!
+                std::string pair;
+                pair.reserve(nodes[l].text.size() + 1 + nodes[r].text.size());
+                pair.append(nodes[l].text);
+                pair.push_back(' ');
+                pair.append(nodes[r].text);
+                auto it = merge_ranks.find(pair);
+                if (it == merge_ranks.end() || it->second != top.rank) continue;
+
+                nodes[l].text += nodes[r].text;
+                nodes[r].alive = false;
+                const int rn = nodes[r].next;
+                nodes[l].next = rn;
+                if (rn >= 0) nodes[rn].prev = l;
+                try_push(nodes[l].prev, l);
+                try_push(l, rn);
+            }
+            for (int cur = 0; cur >= 0 && cur < N; cur = nodes[cur].next) {
+                if (!nodes[cur].alive) break;
+                auto it = token_to_id.find(nodes[cur].text);
+                if (it != token_to_id.end()) {
+                    out.push_back(it->second);
+                } else {
+                    char hexbuf[8];
+                    for (unsigned char b : nodes[cur].text) {
+                        std::snprintf(hexbuf, sizeof(hexbuf), "<0x%02X>", (unsigned) b);
+                        auto bit = token_to_id.find(hexbuf);
+                        if (bit != token_to_id.end()) out.push_back(bit->second);
+                    }
+                }
+            }
+            return;
         } else {
             size_t i = 0;
             while (i < seg.size()) {
@@ -427,6 +540,19 @@ std::string SimpleTokenizer::decode_token(int32_t id) const {
     if (id < 0 || (size_t) id >= id_to_token.size()) return "";
     const std::string & tok = id_to_token[id];
     if (!is_byte_level) {
+        // SentencePiece ByteFallback (<0xXX>) -> raw byte
+        if (tok.size() == 6 && tok[0] == '<' && tok[1] == '0' && tok[2] == 'x' && tok[5] == '>') {
+            auto hex_v = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                return -1;
+            };
+            const int hi = hex_v(tok[3]), lo = hex_v(tok[4]);
+            if (hi >= 0 && lo >= 0) {
+                return std::string(1, (char) ((hi << 4) | lo));
+            }
+        }
         // SentencePiece U+2581 space replacement
         std::string res;
         for (size_t i = 0; i < tok.size(); ) {
@@ -514,9 +640,16 @@ static bool read_text_file(const std::string & path, std::string & out) {
 }
 
 std::string map_hf_tensor_name(const std::string & hf_in) {
-    // Strip optional VLM wrapper prefix ("language_model.") used by Gemma3-VL / HY4-VL / Qwen-VL checkpoints.
+    // Skip multimodal vision/audio tower weights cleanly on VLM checkpoints (Gemma 4, Gemma 3-VL, Qwen-VL).
+    if (hf_in.rfind("model.vision_tower.", 0) == 0 || hf_in.rfind("model.embed_vision.", 0) == 0 ||
+        hf_in.rfind("model.audio_tower.", 0) == 0  || hf_in.rfind("model.embed_audio.", 0) == 0 ||
+        hf_in.rfind("vision_tower.", 0) == 0       || hf_in.rfind("multi_modal_projector.", 0) == 0) {
+        return "__skip__";
+    }
+    // Strip optional VLM wrapper prefix ("language_model." or "model.language_model.") used by Gemma3-VL / Gemma4 / HY4-VL / Qwen-VL.
     std::string hf = hf_in;
-    if (hf.rfind("language_model.", 0) == 0) hf = hf.substr(15);
+    if (hf.rfind("language_model.", 0) == 0)       hf = hf.substr(15);
+    else if (hf.rfind("model.language_model.", 0) == 0) hf = "model." + hf.substr(21);
 
     if (hf == "model.embed_tokens.weight" || hf == "tok_embeddings.weight") return "token_embd.weight";
     if (hf == "model.norm.weight" || hf == "norm.weight")                   return "output_norm.weight";
@@ -537,7 +670,11 @@ std::string map_hf_tensor_name(const std::string & hf_in) {
     if (rest == "input_layernorm.weight")              return bp + "attn_norm.weight";
     if (rest == "post_attention_layernorm.weight")     return bp + "post_attention_norm.weight";
     if (rest == "pre_feedforward_layernorm.weight")    return bp + "ffn_norm.weight";
+    if (rest == "pre_feedforward_layernorm_2.weight")  return bp + "ffn_norm_2.weight";
     if (rest == "post_feedforward_layernorm.weight")   return bp + "post_ffn_norm.weight";
+    if (rest == "post_feedforward_layernorm_1.weight") return bp + "post_ffn_norm_1.weight";
+    if (rest == "post_feedforward_layernorm_2.weight") return bp + "post_ffn_norm_2.weight";
+    if (rest == "layer_scalar")                        return bp + "layer_scalar.weight";
     if (rest == "self_attn.q_proj.weight")             return bp + "attn_q.weight";
     if (rest == "self_attn.k_proj.weight")             return bp + "attn_k.weight";
     if (rest == "self_attn.v_proj.weight")             return bp + "attn_v.weight";
@@ -574,12 +711,19 @@ std::string map_hf_tensor_name(const std::string & hf_in) {
     if (rest == "mlp.down_proj.weight")                return bp + "ffn_down.weight";
     if (rest == "mlp.post_fc2_norm.weight" ||
         rest == "mlp.combine_output_norm.weight")      return bp + "post_ffn_norm.weight";
-    if (rest == "mlp.gate.weight")                     return bp + "ffn_gate_inp.weight";
+    if (rest == "mlp.gate.weight" ||
+        rest == "router.proj.weight")                  return bp + "ffn_gate_inp.weight";
+    if (rest == "router.scale")                        return bp + "ffn_router_scale.weight";
+    if (rest == "router.per_expert_scale")             return bp + "exp_probs_scale.weight";
     if (rest == "mlp.gate.e_score_correction_bias")    return bp + "exp_probs_b.bias";
     if (rest == "mlp.experts.gate_up_proj" ||
-        rest == "mlp.experts.gate_up_proj.weight")     return bp + "ffn_gate_up_exps.weight";
+        rest == "mlp.experts.gate_up_proj.weight" ||
+        rest == "experts.gate_up_proj" ||
+        rest == "experts.gate_up_proj.weight")         return bp + "ffn_gate_up_exps.weight";
     if (rest == "mlp.experts.down_proj" ||
-        rest == "mlp.experts.down_proj.weight")        return bp + "ffn_down_exps.weight";
+        rest == "mlp.experts.down_proj.weight" ||
+        rest == "experts.down_proj" ||
+        rest == "experts.down_proj.weight")            return bp + "ffn_down_exps.weight";
     if (rest == "mlp.routed_expert_down_proj.weight")  return bp + "ffn_moe_in_proj.weight";
     if (rest == "mlp.routed_expert_up_proj.weight")    return bp + "ffn_moe_out_proj.weight";
     if (rest == "mlp.shared_expert.gate_proj.weight" ||
@@ -696,11 +840,13 @@ std::string serialize_model_config_json(const ModelConfig & c, bool tok_byte_lev
     j.set("rope_beta_slow", Json::make_num((double) c.rope_beta_slow));
     j.set("rope_mscale", Json::make_num((double) c.rope_mscale));
     j.set("rope_mscale_all_dim", Json::make_num((double) c.rope_mscale_all_dim));
+    j.set("rope_partial_factor", Json::make_num((double) c.rope_partial_factor));
     j.set("rope_interleaved", Json::make_bool(c.rope_interleaved));
     j.set("rms_eps", Json::make_num((double) c.rms_eps));
     j.set("rms_weight_plus1", Json::make_bool(c.rms_weight_plus1));
     j.set("embed_scale", Json::make_num((double) c.embed_scale));
     j.set("use_geglu", Json::make_bool(c.use_geglu));
+    j.set("use_geglu_moe", Json::make_bool(c.use_geglu_moe));
     j.set("swiglu_limit", Json::make_num((double) c.swiglu_limit));
     j.set("query_pre_attn_scalar", Json::make_num((double) c.query_pre_attn_scalar));
     j.set("attn_logit_softcap", Json::make_num((double) c.attn_logit_softcap));
@@ -712,6 +858,12 @@ std::string serialize_model_config_json(const ModelConfig & c, bool tok_byte_lev
         for (uint8_t v : c.is_sliding_window) a.arr.push_back(Json::make_int(v ? 1 : 0));
         j.set("is_sliding_window", std::move(a));
     }
+    j.set("global_head_dim", Json::make_int(c.global_head_dim));
+    j.set("global_n_head_kv", Json::make_int(c.global_n_head_kv));
+    j.set("attention_k_eq_v", Json::make_bool(c.attention_k_eq_v));
+    j.set("use_v_norm", Json::make_bool(c.use_v_norm));
+    j.set("has_dual_ffn", Json::make_bool(c.has_dual_ffn));
+    j.set("gemma4_router", Json::make_bool(c.gemma4_router));
     j.set("use_mla", Json::make_bool(c.use_mla));
     j.set("gated_mla", Json::make_bool(c.gated_mla));
     j.set("learnable_sink", Json::make_bool(c.learnable_sink));
@@ -819,11 +971,13 @@ bool deserialize_model_config_json(const std::string & json_str, ModelConfig & c
     c.rope_beta_slow      = (float) j.num_or("rope_beta_slow", 1.0);
     c.rope_mscale         = (float) j.num_or("rope_mscale", 1.0);
     c.rope_mscale_all_dim = (float) j.num_or("rope_mscale_all_dim", 0.0);
+    c.rope_partial_factor = (float) j.num_or("rope_partial_factor", 1.0);
     c.rope_interleaved    = j.bool_or("rope_interleaved", false);
     c.rms_eps             = (float) j.num_or("rms_eps", 1e-6);
     c.rms_weight_plus1    = j.bool_or("rms_weight_plus1", false);
     c.embed_scale         = (float) j.num_or("embed_scale", 1.0);
     c.use_geglu           = j.bool_or("use_geglu", false);
+    c.use_geglu_moe       = j.bool_or("use_geglu_moe", false);
     c.swiglu_limit        = (float) j.num_or("swiglu_limit", 0.0);
     c.query_pre_attn_scalar = (float) j.num_or("query_pre_attn_scalar", 0.0);
     c.attn_logit_softcap  = (float) j.num_or("attn_logit_softcap", 0.0);
@@ -835,6 +989,12 @@ bool deserialize_model_config_json(const std::string & json_str, ModelConfig & c
         for (const auto & el : a->arr) c.is_sliding_window.push_back((el.is_num() && el.ival != 0) ? 1 : 0);
     }
     if (c.is_sliding_window.size() < c.n_layer_all) c.is_sliding_window.resize(c.n_layer_all, 0);
+    c.global_head_dim     = (uint32_t) j.int_or("global_head_dim", 0);
+    c.global_n_head_kv    = (uint32_t) j.int_or("global_n_head_kv", 0);
+    c.attention_k_eq_v    = j.bool_or("attention_k_eq_v", false);
+    c.use_v_norm          = j.bool_or("use_v_norm", false);
+    c.has_dual_ffn        = j.bool_or("has_dual_ffn", false);
+    c.gemma4_router       = j.bool_or("gemma4_router", false);
     c.use_mla             = j.bool_or("use_mla", false);
     c.gated_mla           = j.bool_or("gated_mla", false);
     c.learnable_sink      = j.bool_or("learnable_sink", false);
@@ -997,7 +1157,21 @@ static bool load_hf_tokenizer_json(const std::string & dir, ModelConfig & cfg, S
     }
     if (vocab.empty()) return false;
     if (cfg.n_vocab == 0) cfg.n_vocab = (uint32_t) vocab.size();
-    tok.init_from_vocab(std::move(vocab), std::move(merges), cfg.bos_token_id, cfg.eos_token_id, true, std::move(special));
+    bool is_byte_level = true;
+    if (const Json * norm = root.get("normalizer"); norm && norm->is_obj()) {
+        if (norm->str_or("type") == "Replace" && norm->str_or("content") == "\xE2\x96\x81") {
+            is_byte_level = false;
+        }
+    }
+    if (is_byte_level) {
+        bool has_spm = false, has_gpt2_sp = false;
+        for (const auto & tk : vocab) {
+            if (tk == "\xE2\x96\x81") has_spm = true;
+            else if (tk == "\xC4\xA0") has_gpt2_sp = true;
+        }
+        if (has_spm && !has_gpt2_sp) is_byte_level = false;
+    }
+    tok.init_from_vocab(std::move(vocab), std::move(merges), cfg.bos_token_id, cfg.eos_token_id, is_byte_level, std::move(special));
     return true;
 }
 
@@ -1034,9 +1208,10 @@ bool parse_hf_config_json_str(const std::string & raw, ModelConfig & cfg) {
             cfg.rope_freq_base = (float) r.num_or("rope_theta", cfg.rope_freq_base);
         }
         const std::string rt = r.str_or("rope_type", r.str_or("type", ""));
-        if (rt == "linear")       cfg.rope_scaling_type = RopeScalingType::LINEAR;
-        else if (rt == "llama3")  cfg.rope_scaling_type = RopeScalingType::LLAMA3;
-        else if (rt == "yarn")    cfg.rope_scaling_type = RopeScalingType::YARN;
+        if (rt == "linear")            cfg.rope_scaling_type = RopeScalingType::LINEAR;
+        else if (rt == "llama3")       cfg.rope_scaling_type = RopeScalingType::LLAMA3;
+        else if (rt == "yarn")         cfg.rope_scaling_type = RopeScalingType::YARN;
+        else if (rt == "proportional") cfg.rope_scaling_type = RopeScalingType::PROPORTIONAL;
         cfg.rope_factor           = (float) r.num_or("factor", cfg.rope_factor);
         cfg.rope_orig_ctx         = (uint32_t) r.int_or("original_max_position_embeddings", cfg.rope_orig_ctx);
         cfg.rope_low_freq_factor  = (float) r.num_or("low_freq_factor", cfg.rope_low_freq_factor);
@@ -1045,6 +1220,9 @@ bool parse_hf_config_json_str(const std::string & raw, ModelConfig & cfg) {
         cfg.rope_beta_slow        = (float) r.num_or("beta_slow", cfg.rope_beta_slow);
         cfg.rope_mscale           = (float) r.num_or("mscale", cfg.rope_mscale);
         cfg.rope_mscale_all_dim   = (float) r.num_or("mscale_all_dim", cfg.rope_mscale_all_dim);
+        if (r.get("partial_rotary_factor") && r.get("partial_rotary_factor")->is_num()) {
+            cfg.rope_partial_factor = (float) r.num_or("partial_rotary_factor", cfg.rope_partial_factor);
+        }
         if (r.get("mrope_interleaved") && r.get("mrope_interleaved")->is_bool()) {
             cfg.rope_interleaved = r.get("mrope_interleaved")->bval;
         }
@@ -1068,19 +1246,24 @@ bool parse_hf_config_json_str(const std::string & raw, ModelConfig & cfg) {
 
     cfg.rms_eps = (float) j.num_or("rms_norm_eps", 1e-6);
 
-    // Gemma 2 / Gemma 3 specifics
-    const bool is_gemma = (cfg.architecture == "gemma" || cfg.architecture == "gemma2" ||
-                           cfg.architecture == "gemma3" || cfg.architecture == "gemma3_text");
+    // Gemma 2 / Gemma 3 / Gemma 4 specifics
+    const bool is_gemma  = (cfg.architecture == "gemma" || cfg.architecture == "gemma2" ||
+                            cfg.architecture == "gemma3" || cfg.architecture == "gemma3_text");
+    const bool is_gemma4 = (cfg.architecture == "gemma4" || cfg.architecture == "gemma4_text");
     const std::string hact = j.str_or("hidden_activation", j.str_or("hidden_act", "silu"));
-    cfg.use_geglu             = (hact == "gelu_pytorch_tanh" || hact == "gelu" || hact == "gelu_new" || is_gemma);
-    cfg.rms_weight_plus1      = is_gemma;
-    cfg.embed_scale           = is_gemma ? std::sqrt((float) std::max<uint32_t>(1, cfg.n_embd)) : 1.0f;
-    cfg.query_pre_attn_scalar = (float) j.num_or("query_pre_attn_scalar", 0.0);
+    cfg.use_geglu             = (hact == "gelu_pytorch_tanh" || hact == "gelu" || hact == "gelu_new" || is_gemma || is_gemma4);
+    cfg.rms_weight_plus1      = is_gemma; // Gemma 4 uses plain RMSNorm weight (NOT 1 + w)!
+    cfg.embed_scale           = (is_gemma || is_gemma4) ? std::sqrt((float) std::max<uint32_t>(1, cfg.n_embd)) : 1.0f;
+    cfg.query_pre_attn_scalar = (float) j.num_or("query_pre_attn_scalar", is_gemma4 ? 1.0 : 0.0);
     cfg.attn_logit_softcap    = (float) j.num_or("attn_logit_softcapping", 0.0);
     cfg.final_logit_softcap   = (float) j.num_or("final_logit_softcapping", 0.0);
     cfg.swiglu_limit          = (float) j.num_or("swiglu_limit", 0.0);
     cfg.sliding_window        = (uint32_t) j.int_or("sliding_window", 0);
     cfg.sliding_window_pattern = (uint32_t) j.int_or("sliding_window_pattern", 0);
+    cfg.global_head_dim       = (uint32_t) j.int_or("global_head_dim", 0);
+    cfg.global_n_head_kv      = (uint32_t) j.int_or("num_global_key_value_heads", 0);
+    cfg.attention_k_eq_v      = j.bool_or("attention_k_eq_v", false);
+    cfg.use_v_norm            = is_gemma4;
 
     // DeepSeek-V2/V3/R1 & Tencent HY4 MLA + Gated MLA + iHC
     cfg.kv_lora_rank     = (uint32_t) j.int_or("kv_lora_rank", 0);
@@ -1111,10 +1294,15 @@ bool parse_hf_config_json_str(const std::string & raw, ModelConfig & cfg) {
         cfg.hc_eps       = (float) j.num_or("hc_eps", 1e-6);
     }
 
-    // MoE parameters (standard, DeepSeek-V3, MiniCPM5, Tencent HY4 / HY4-flash)
+    // MoE parameters (standard, DeepSeek-V3, MiniCPM5, Tencent HY4 / HY4-flash, Gemma 4)
     cfg.n_expert        = (uint32_t) j.int_or("num_experts", j.int_or("num_local_experts", j.int_or("n_routed_experts", 0)));
-    cfg.n_expert_used   = (uint32_t) j.int_or("num_experts_per_tok", 0);
+    cfg.n_expert_used   = (uint32_t) j.int_or("num_experts_per_tok", j.int_or("top_k_experts", 0));
     cfg.n_ff_exp        = (uint32_t) j.int_or("moe_intermediate_size", 0);
+    if (is_gemma4 && j.bool_or("enable_moe_block", cfg.n_expert > 0)) {
+        cfg.has_dual_ffn  = true;
+        cfg.gemma4_router = true;
+        cfg.use_geglu_moe = cfg.use_geglu;
+    }
     const uint32_t n_sh = (uint32_t) j.int_or("n_shared_experts", 0);
     cfg.n_ff_shexp      = (uint32_t) j.int_or("shared_expert_intermediate_size", n_sh > 0 ? n_sh * cfg.n_ff_exp : 0);
     cfg.moe_n_group     = (uint32_t) j.int_or("n_group", 1);
@@ -1425,11 +1613,45 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
                     }
                 }
                 std::string mapped = map_hf_tensor_name(tname);
+                if (mapped == "__skip__") continue;
                 if (!mapped.empty()) ti.name = mapped;
                 ti.type = safetensors_dtype_to_type(entry.str_or("dtype"));
                 if (const Json * shp = entry.get("shape"); shp && shp->is_arr()) {
                     ti.n_dims = (uint32_t) std::min<size_t>(shp->arr.size(), 4);
                     for (uint32_t d = 0; d < ti.n_dims; ++d) ti.ne[d] = shp->arr[ti.n_dims - 1 - d].ival;
+                }
+                // Virtually split fused 3D [E, 2*d_ff, K] gate_up_proj into separate ffn_gate_exps + ffn_up_exps
+                // with zero extra copy (enables clean per-expert quantization, UE4M3 scales, and direct BF16 load!).
+                const std::string gu_suf = "ffn_gate_up_exps.weight";
+                if (ti.name.size() > gu_suf.size() &&
+                    ti.name.compare(ti.name.size() - gu_suf.size(), gu_suf.size(), gu_suf) == 0 &&
+                    ti.n_dims == 3 && (ti.ne[1] % 2 == 0) && ti.ne[2] > 0 &&
+                    (ti.type == TensorType::BF16 || ti.type == TensorType::F16 || ti.type == TensorType::F32)) {
+                    const std::string pfx = ti.name.substr(0, ti.name.size() - gu_suf.size());
+                    const int64_t half_m  = ti.ne[1] / 2;
+                    const size_t  half_b  = (size_t) half_m * row_nbytes(ti.type, ti.ne[0]);
+                    const size_t  exp_b   = half_b * 2;
+                    GgufTensorInfo gti = ti, uti = ti;
+                    gti.name      = pfx + "ffn_gate_exps.weight";
+                    uti.name      = pfx + "ffn_up_exps.weight";
+                    gti.ne[1]     = half_m;
+                    uti.ne[1]     = half_m;
+                    gti.nbytes    = (size_t) ti.ne[2] * half_b;
+                    uti.nbytes    = (size_t) ti.ne[2] * half_b;
+                    gti.shard_idx = -1;
+                    uti.shard_idx = -1;
+                    gti.virtual_slices.reserve((size_t) ti.ne[2]);
+                    uti.virtual_slices.reserve((size_t) ti.ne[2]);
+                    for (int64_t e = 0; e < ti.ne[2]; ++e) {
+                        const uint64_t base_off = ti.abs_offset + (uint64_t) e * exp_b;
+                        gti.virtual_slices.push_back({ (int) si, base_off,          half_b });
+                        uti.virtual_slices.push_back({ (int) si, base_off + half_b, half_b });
+                    }
+                    tensor_index_[gti.name] = tensors_.size();
+                    tensors_.push_back(std::move(gti));
+                    tensor_index_[uti.name] = tensors_.size();
+                    tensors_.push_back(std::move(uti));
+                    continue;
                 }
             }
 
@@ -1484,6 +1706,26 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
     if (!is_rocmfpx_v1) {
         container_format_ = "hf_safetensors";
         (void) load_hf_config_json(base_dir, cfg_);
+        // Merge extra EOS token IDs from generation_config.json if present (e.g. Gemma 4 [1, 106, 50]).
+        std::string graw;
+        if (read_text_file(base_dir + "/generation_config.json", graw)) {
+            Json gc;
+            JsonParser gjp(graw);
+            if (gjp.parse(gc) && gc.is_obj()) {
+                if (const Json * eos = gc.get("eos_token_id"); eos && eos->is_arr()) {
+                    for (const auto & el : eos->arr) {
+                        if (!el.is_num()) continue;
+                        const int32_t eid = (int32_t) el.ival;
+                        if (cfg_.eos_token_id < 0) {
+                            cfg_.eos_token_id = eid;
+                        } else if (eid != cfg_.eos_token_id &&
+                                   std::find(cfg_.extra_eos_token_ids.begin(), cfg_.extra_eos_token_ids.end(), eid) == cfg_.extra_eos_token_ids.end()) {
+                            cfg_.extra_eos_token_ids.push_back(eid);
+                        }
+                    }
+                }
+            }
+        }
         if (const auto * te = find_tensor("token_embd.weight")) cfg_.n_vocab = (uint32_t) te->ne[1];
         cfg_.tied_embeddings = (find_tensor("output.weight") == nullptr);
     }

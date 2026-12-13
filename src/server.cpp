@@ -249,8 +249,9 @@ std::string render_tools_block(const Json * tools, ParamTypeMap & param_types, b
 
 struct PromptBuildResult {
     std::vector<int32_t> tokens;
-    int                  prefix_ckpt_len = 0;
-    bool                 thinking_active = false;
+    int                  prefix_ckpt_len  = 0;
+    bool                 thinking_active  = false;
+    bool                 thinking_allowed = true;
     ParamTypeMap         param_types;
 };
 
@@ -316,11 +317,24 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
         }
         if (const Json * jr = req.get("reasoning_effort"); jr && !extra_kw.get("reasoning_effort")) {
             extra_kw.set("reasoning_effort", *jr);
+            if (jr->is_str() && !extra_kw.get("enable_thinking")) {
+                if (jr->sval == "none" || jr->sval == "off") {
+                    extra_kw.set("enable_thinking", Json::make_bool(false));
+                } else if (prof.effective_tmpl.find("enable_thinking") != std::string::npos &&
+                           prof.effective_tmpl.find("reasoning_effort") == std::string::npos) {
+                    extra_kw.set("enable_thinking", Json::make_bool(true));
+                }
+            }
         } else if (const Json * jro = req.get("reasoning"); jro && jro->is_obj() && !extra_kw.get("reasoning_effort")) {
             if (const Json * jeff = jro->get("effort"); jeff && jeff->is_str()) {
                 extra_kw.set("reasoning_effort", *jeff);
-                if (jeff->sval == "none" || jeff->sval == "off") {
-                    if (!extra_kw.get("enable_thinking")) extra_kw.set("enable_thinking", Json::make_bool(false));
+                if (!extra_kw.get("enable_thinking")) {
+                    if (jeff->sval == "none" || jeff->sval == "off") {
+                        extra_kw.set("enable_thinking", Json::make_bool(false));
+                    } else if (prof.effective_tmpl.find("enable_thinking") != std::string::npos &&
+                               prof.effective_tmpl.find("reasoning_effort") == std::string::npos) {
+                        extra_kw.set("enable_thinking", Json::make_bool(true));
+                    }
                 }
             }
         }
@@ -338,7 +352,7 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
                 // Strip trailing assistant end-of-turn delimiter so generation continues the partial assistant reply.
                 static const char * kEotSuf[] = {
                     "<|im_end|>\n", "<|im_end|>", "<|eot_id|>", "<end_of_turn>\n", "<end_of_turn>",
-                    "</s>\n", "</s>", "<|endoftext|>\n", "<|endoftext|>",
+                    "<turn|>\n", "<turn|>", "</s>\n", "</s>", "<|endoftext|>\n", "<|endoftext|>",
                 };
                 bool stripped = false;
                 for (const char * suf : kEotSuf) {
@@ -361,10 +375,16 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
             }
             auto ids = tok.encode(jres.text, false, /*parse_special=*/true);
             res.tokens.insert(res.tokens.end(), ids.begin(), ids.end());
-            res.thinking_active = jres.thinking_open;
+            res.thinking_active  = jres.thinking_open;
+            const bool closed_empty_think =
+                (!prof.think_end.empty() && jres.text.size() >= prof.think_end.size() &&
+                 jres.text.compare(jres.text.size() - prof.think_end.size(), prof.think_end.size(), prof.think_end) == 0);
+            const bool explicit_no_think = (extra_kw.get("enable_thinking") && extra_kw.get("enable_thinking")->is_bool() &&
+                                            !extra_kw.get("enable_thinking")->bval);
+            res.thinking_allowed = res.thinking_active || (!closed_empty_think && !explicit_no_think);
 
             // Locate end of leading system+tools turn for 0.15ms multi-turn KV prefix checkpointing.
-            static const char * kTurnEnds[] = { "<|im_end|>\n", "<|eot_id|>", "<end_of_turn>\n", "[/AVAILABLE_TOOLS]", "<|user|>", "<\xef\xbd\x9c" "User\xef\xbd\x9c>" };
+            static const char * kTurnEnds[] = { "<|im_end|>\n", "<|eot_id|>", "<end_of_turn>\n", "<turn|>\n", "[/AVAILABLE_TOOLS]", "<|user|>", "<\xef\xbd\x9c" "User\xef\xbd\x9c>" };
             for (const char * te : kTurnEnds) {
                 size_t p = jres.text.find(te);
                 if (p != std::string::npos) {
@@ -438,7 +458,8 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
         if (!j_et->bval) effort = "off";
         else if (effort == "off") effort = is_qwen38 ? "xhigh" : "high";
     }
-    res.thinking_active = (effort != "off");
+    res.thinking_active  = (effort != "off");
+    res.thinking_allowed = res.thinking_active;
 
     if (is_qwen38) {
         // Exact official Qwen3.8-Flash-Next (qwen4exp) GGUF tokenizer.chat_template!
@@ -1147,6 +1168,63 @@ bool parse_tool_call_block(const std::string & raw,
         }
     }
 
+    // Format 1e: Gemma 4 tool_call format:
+    //   call:NAME{key1:<|"|>val1<|"|>,key2:123,nested:{a:<|"|>b<|"|>}}
+    if (trimmed.rfind("call:", 0) == 0) {
+        size_t lb = trimmed.find('{', 5);
+        out.name = trim_ws(lb == std::string::npos ? trimmed.substr(5) : trimmed.substr(5, lb - 5));
+        if (!out.name.empty()) {
+            if (lb == std::string::npos) {
+                out.arguments_json = "{}";
+                return true;
+            }
+            size_t rb = trimmed.rfind('}');
+            const std::string body = (rb != std::string::npos && rb >= lb) ? trimmed.substr(lb, rb - lb + 1) : trimmed.substr(lb);
+            // Convert Gemma 4 custom JSON-like syntax (<|"|> strings + unquoted object keys) -> strict JSON!
+            const std::string g4q = "<|\"|>";
+            std::string js;
+            js.reserve(body.size() + 32);
+            size_t i = 0, n = body.size();
+            auto is_key_char = [](char c) -> bool {
+                return std::isalnum((unsigned char) c) || c == '_' || c == '-' || c == '$';
+            };
+            while (i < n) {
+                if (body.compare(i, g4q.size(), g4q) == 0) {
+                    i += g4q.size();
+                    size_t endq = body.find(g4q, i);
+                    std::string sv = (endq == std::string::npos) ? body.substr(i) : body.substr(i, endq - i);
+                    js += json_escape(sv);
+                    i = (endq == std::string::npos) ? n : (endq + g4q.size());
+                } else if (body[i] == '"') {
+                    js.push_back('"');
+                    ++i;
+                    while (i < n) {
+                        char sc = body[i++];
+                        js.push_back(sc);
+                        if (sc == '\\' && i < n) js.push_back(body[i++]);
+                        else if (sc == '"') break;
+                    }
+                } else if (is_key_char(body[i])) {
+                    size_t b = i;
+                    while (i < n && is_key_char(body[i])) ++i;
+                    size_t sp = i;
+                    while (sp < n && std::isspace((unsigned char) body[sp])) ++sp;
+                    if (sp < n && body[sp] == ':') {
+                        js += json_escape(body.substr(b, i - b));
+                    } else {
+                        js.append(body, b, i - b);
+                    }
+                } else {
+                    js.push_back(body[i++]);
+                }
+            }
+            Json jargs;
+            JsonParser gjp(js);
+            out.arguments_json = (gjp.parse(jargs) && jargs.is_obj()) ? json_dump(jargs) : "{}";
+            return true;
+        }
+    }
+
     // Format 2: Fallback JSON format: {"name": "...", "arguments": {...}} or {"name": "...", "parameters": {...}}
     Json j;
     JsonParser jp(trimmed);
@@ -1246,6 +1324,7 @@ public:
           uses_mistral_tc_(prof && prof->uses_mistral_tc),
           uses_deepseek_tc_(prof && prof->uses_deepseek_tc),
           uses_glm_tc_(prof && prof->uses_glm_tc),
+          uses_gemma4_tc_(prof && prof->uses_gemma4_tc),
           param_types_(param_types),
           on_reasoning_(std::move(on_reasoning)),
           on_content_(std::move(on_content)),
@@ -1328,8 +1407,8 @@ private:
 
     void enter_tool_call() {
         state_ = ST_TOOL_CALL;
-        active_tc_open_  = is_minicpm5_ ? "<function name=\"" : "<tool_call>";
-        active_tc_close_ = is_minicpm5_ ? "</function>"       : "</tool_call>";
+        active_tc_open_  = is_minicpm5_ ? "<function name=\"" : (uses_gemma4_tc_ ? "<|tool_call>" : "<tool_call>");
+        active_tc_close_ = is_minicpm5_ ? "</function>"       : (uses_gemma4_tc_ ? "<tool_call|>" : "</tool_call>");
         reset_tool_state();
     }
 
@@ -1620,6 +1699,7 @@ private:
                 if (uses_mistral_tc_)  direct_tc.push_back({ "[TOOL_CALLS]", "" });
                 if (uses_deepseek_tc_) direct_tc.push_back({ "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>",
                                                              "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>" });
+                if (uses_gemma4_tc_)   direct_tc.push_back({ "<|tool_call>", "<tool_call|>" });
             }
 
             size_t pos_th = pending_.find(tag);
@@ -1675,6 +1755,7 @@ private:
                 if (uses_mistral_tc_)  tc_tags.push_back({ "[TOOL_CALLS]", "" });
                 if (uses_deepseek_tc_) tc_tags.push_back({ "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>",
                                                            "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>" });
+                if (uses_gemma4_tc_)   tc_tags.push_back({ "<|tool_call>", "<tool_call|>" });
             }
 
             const bool can_enter_think = (!think_closed_ && !think_start_tag_.empty() && tool_count_ == 0);
@@ -1744,6 +1825,7 @@ private:
     bool    uses_mistral_tc_     = false;
     bool    uses_deepseek_tc_    = false;
     bool    uses_glm_tc_         = false;
+    bool    uses_gemma4_tc_      = false;
     std::string active_tc_open_  = "<tool_call>";
     std::string active_tc_close_ = "</tool_call>";
     const ParamTypeMap & param_types_;
@@ -2946,21 +3028,22 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             SamplingParams sp;
             const bool is_minicpm5 = (engine.config().architecture == "minicpm5_moe");
             const bool is_qwen38   = (engine.config().architecture == "qwen4exp");
+            const bool is_gemma4   = (engine.config().architecture == "gemma4" || engine.config().architecture == "gemma4_text");
             const bool has_temp    = (body.get("temperature") && body.get("temperature")->is_num());
-            const double def_temp  = is_qwen38 ? (pbr.thinking_active ? 1.0 : 0.7) : 0.6;
+            const double def_temp  = is_gemma4 ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 1.0 : 0.7) : 0.6);
             const double req_temp  = body.num_or("temperature", def_temp);
             const bool   is_zero_t = (has_temp && req_temp <= 1e-6);
             // Official sampling defaults when client omits parameters; explicit temperature=0 runs exact greedy.
             sp.temperature        = (float) req_temp;
-            sp.top_p              = (float) body.num_or("top_p", is_zero_t ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 0.95 : 0.80) : (has_temp ? 1.0 : 0.95)));
-            sp.top_k              = (int)   body.int_or("top_k", is_zero_t ? 0   : (is_qwen38 ? 20 : (has_temp ? 0 : 20)));
+            sp.top_p              = (float) body.num_or("top_p", is_zero_t ? 1.0 : (is_gemma4 ? 0.95 : (is_qwen38 ? (pbr.thinking_active ? 0.95 : 0.80) : (has_temp ? 1.0 : 0.95))));
+            sp.top_k              = (int)   body.int_or("top_k", is_zero_t ? 0   : (is_gemma4 ? 64   : (is_qwen38 ? 20 : (has_temp ? 0 : 20))));
             sp.min_p              = (float) body.num_or("min_p", 0.0);
             const double rep_pen  = (body.get("repetition_penalty") && body.get("repetition_penalty")->is_num())
                                         ? body.num_or("repetition_penalty", 1.0)
                                         : body.num_or("repeat_penalty", 1.0);
             sp.repetition_penalty = (float) rep_pen;
             sp.presence_penalty   = (float) body.num_or("presence_penalty",
-                                                        (has_temp || is_minicpm5) ? 0.0 : (is_qwen38 ? (pbr.thinking_active ? 0.0 : 1.5) : 1.5));
+                                                        (has_temp || is_minicpm5 || is_gemma4) ? 0.0 : (is_qwen38 ? (pbr.thinking_active ? 0.0 : 1.5) : 1.5));
             sp.frequency_penalty  = (float) body.num_or("frequency_penalty", 0.0);
             sp.seed               = (uint64_t) std::max<int64_t>(0, body.int_or("seed", 0));
             sp.cache_prompt       = body.bool_or("cache_prompt", true);
@@ -2977,9 +3060,11 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
 
             const int32_t id_think_end = tmpl_profile.id_think_end;
             const int32_t id_tc_start  = tmpl_profile.uses_minicpm_xml ? tok.find_token_id("<function")
-                                                                       : tok.find_token_id("<tool_call>");
+                                       : (tmpl_profile.uses_gemma4_tc  ? tok.find_token_id("<|tool_call>")
+                                                                       : tok.find_token_id("<tool_call>"));
             const int32_t id_tc_end    = tmpl_profile.uses_minicpm_xml ? tok.find_token_id("</function>")
-                                                                       : tok.find_token_id("</tool_call>");
+                                       : (tmpl_profile.uses_gemma4_tc  ? tok.find_token_id("<tool_call|>")
+                                                                       : tok.find_token_id("</tool_call>"));
             for (int32_t sid : tmpl_profile.stop_token_ids) {
                 sp.stop_token_ids.push_back(sid);
             }
@@ -2992,7 +3077,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             const std::string cmpl_id = cid_buf;
 
             const bool has_req_tools = (body.get("tools") && body.get("tools")->is_arr() && !body.get("tools")->arr.empty());
-            const bool think_disabled = !pbr.thinking_active;
+            const bool think_disabled = !pbr.thinking_allowed;
 
             std::lock_guard<std::mutex> lk(gpu_mtx);
 
@@ -3287,22 +3372,27 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             SamplingParams sp;
             const bool is_minicpm5 = (engine.config().architecture == "minicpm5_moe");
             const bool is_qwen38   = (engine.config().architecture == "qwen4exp");
+            const bool is_gemma4   = (engine.config().architecture == "gemma4" || engine.config().architecture == "gemma4_text");
             const bool has_temp    = (body.get("temperature") && body.get("temperature")->is_num());
-            const double def_temp  = is_qwen38 ? (pbr.thinking_active ? 1.0 : 0.7) : 0.6;
+            const double def_temp  = is_gemma4 ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 1.0 : 0.7) : 0.6);
             const double req_temp  = body.num_or("temperature", def_temp);
             const bool   is_zero_t = (has_temp && req_temp <= 1e-6);
             sp.temperature        = (float) req_temp;
-            sp.top_p              = (float) body.num_or("top_p", is_zero_t ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 0.95 : 0.80) : (has_temp ? 1.0 : 0.95)));
-            sp.top_k              = (int)   body.int_or("top_k", is_zero_t ? 0   : (is_qwen38 ? 20 : (has_temp ? 0 : 20)));
+            sp.top_p              = (float) body.num_or("top_p", is_zero_t ? 1.0 : (is_gemma4 ? 0.95 : (is_qwen38 ? (pbr.thinking_active ? 0.95 : 0.80) : (has_temp ? 1.0 : 0.95))));
+            sp.top_k              = (int)   body.int_or("top_k", is_zero_t ? 0   : (is_gemma4 ? 64   : (is_qwen38 ? 20 : (has_temp ? 0 : 20))));
             sp.repetition_penalty = (float) body.num_or("repetition_penalty", body.num_or("repeat_penalty", 1.0));
-            sp.presence_penalty   = (float) body.num_or("presence_penalty", (has_temp || is_minicpm5) ? 0.0 : (is_qwen38 ? (pbr.thinking_active ? 0.0 : 1.5) : 1.5));
+            sp.presence_penalty   = (float) body.num_or("presence_penalty", (has_temp || is_minicpm5 || is_gemma4) ? 0.0 : (is_qwen38 ? (pbr.thinking_active ? 0.0 : 1.5) : 1.5));
             sp.seed               = (uint64_t) std::max<int64_t>(0, body.int_or("seed", 0));
             sp.cache_prompt       = body.bool_or("cache_prompt", true);
             for (int32_t sid : tmpl_profile.stop_token_ids) sp.stop_token_ids.push_back(sid);
 
             const int32_t id_think_end = tmpl_profile.id_think_end;
-            const int32_t id_tc_start  = tmpl_profile.uses_minicpm_xml ? tok.find_token_id("<function") : tok.find_token_id("<tool_call>");
-            const int32_t id_tc_end    = tmpl_profile.uses_minicpm_xml ? tok.find_token_id("</function>") : tok.find_token_id("</tool_call>");
+            const int32_t id_tc_start  = tmpl_profile.uses_minicpm_xml ? tok.find_token_id("<function")
+                                       : (tmpl_profile.uses_gemma4_tc  ? tok.find_token_id("<|tool_call>")
+                                                                       : tok.find_token_id("<tool_call>"));
+            const int32_t id_tc_end    = tmpl_profile.uses_minicpm_xml ? tok.find_token_id("</function>")
+                                       : (tmpl_profile.uses_gemma4_tc  ? tok.find_token_id("<tool_call|>")
+                                                                       : tok.find_token_id("</tool_call>"));
             const bool has_req_tools   = (chat_req.get("tools") && chat_req.get("tools")->is_arr() && !chat_req.get("tools")->arr.empty());
 
             const int64_t created = unix_now_s();
@@ -3434,7 +3524,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                         }
                         return true;
                     },
-                    tmpl_profile.uses_minicpm_xml, &tmpl_profile, has_req_tools, !pbr.thinking_active);
+                    tmpl_profile.uses_minicpm_xml, &tmpl_profile, has_req_tools, !pbr.thinking_allowed);
 
                 RunMetrics m;
                 const bool gen_ok = engine.generate_tokens(
@@ -3515,7 +3605,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                     [&](const std::string & rtxt) -> bool { full_reasoning += rtxt; return true; },
                     [&](const std::string & ctxt) -> bool { full_content   += ctxt; return true; },
                     [&](const ParsedToolCall & tc) -> bool { full_tools.push_back(tc); return true; },
-                    nullptr, tmpl_profile.uses_minicpm_xml, &tmpl_profile, has_req_tools, !pbr.thinking_active);
+                    nullptr, tmpl_profile.uses_minicpm_xml, &tmpl_profile, has_req_tools, !pbr.thinking_allowed);
                 RunMetrics m;
                 const bool gen_ok = engine.generate_tokens(
                     pbr.tokens, max_tokens, sp, m,

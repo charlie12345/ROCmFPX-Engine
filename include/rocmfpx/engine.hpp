@@ -42,15 +42,27 @@ struct EngineOptions {
 };
 
 struct LayerWeights {
-    bool is_recurrent = false;
-    bool is_moe       = false;
-    int  owner_rank   = 0; // For LAYER_PARALLEL
+    bool     is_recurrent  = false;
+    bool     is_moe        = false;
+    bool     is_swa        = false;
+    bool     k_eq_v        = false;
+    bool     kv_is_ring    = false;
+    bool     has_dual_ffn  = false;
+    int      owner_rank    = 0; // For LAYER_PARALLEL
+    uint32_t head_dim_k    = 0;
+    uint32_t head_dim_v    = 0;
+    uint32_t n_head_kv_loc = 0;
+    int64_t  kv_cap        = 0; // Allocated KV slots for this layer
+    float    layer_scalar  = 1.0f;
 
     DeviceTensor attn_norm;
     DeviceTensor post_attn_norm;  // Pre-FFN norm on Llama/Qwen/DeepSeek/HY4
-    DeviceTensor attn_post_norm;  // Post-attention norm on Gemma2/3 & HY4 (self_attn.post_proj_norm)
-    DeviceTensor ffn_pre_norm;    // Separate pre-FFN norm on Gemma2/3 (pre_feedforward_layernorm)
-    DeviceTensor ffn_post_norm;   // Post-FFN norm on Gemma2/3 & HY4 (post_feedforward_layernorm / combine_output_norm)
+    DeviceTensor attn_post_norm;  // Post-attention norm on Gemma2/3/4 & HY4 (self_attn.post_proj_norm)
+    DeviceTensor ffn_pre_norm;    // Separate pre-FFN norm on Gemma2/3/4 (pre_feedforward_layernorm)
+    DeviceTensor ffn_pre_norm_2;  // Gemma 4 MoE branch pre-FFN norm (pre_feedforward_layernorm_2)
+    DeviceTensor ffn_post_norm;   // Post-FFN norm on Gemma2/3/4 & HY4 (post_feedforward_layernorm / combine_output_norm)
+    DeviceTensor ffn_post_norm_1; // Gemma 4 Dense branch post-FFN norm (post_feedforward_layernorm_1)
+    DeviceTensor ffn_post_norm_2; // Gemma 4 MoE branch post-FFN norm (post_feedforward_layernorm_2)
 
     // Standard full-attention weights (+ optional QKV/O biases & learnable sink)
     DeviceTensor w_q;
@@ -114,9 +126,11 @@ struct LayerWeights {
     DeviceTensor w_ffn_up;
     DeviceTensor w_ffn_down;
 
-    // MoE FFN weights (Qwen4 / Qwen3.8 / DeepSeek / Mixtral / MiniCPM5)
+    // MoE FFN weights (Qwen4 / Qwen3.8 / DeepSeek / Mixtral / MiniCPM5 / Gemma 4)
     DeviceTensor w_router;
+    DeviceTensor ffn_router_scale; // Gemma 4 router.scale pre-scaled by hidden_size^-0.5
     DeviceTensor exp_probs_b;
+    DeviceTensor exp_probs_scale;  // Gemma 4 router.per_expert_scale [n_expert]
     DeviceTensor w_gate_exps;
     DeviceTensor w_up_exps;
     DeviceTensor w_down_exps;
@@ -187,6 +201,8 @@ struct RankState {
     float * d_ihc_mix     = nullptr; // [T, 2 * hc_count]
     float * d_moe_lat_in  = nullptr; // [T, routed_expert_hidden_size]
     float * d_moe_lat_out = nullptr; // [T, routed_expert_hidden_size]
+    float * d_ffn_branch1 = nullptr; // [T, n_embd] Gemma 4 parallel dense MLP branch output
+    float * d_router_in   = nullptr; // [T, n_embd] Gemma 4 RMSNorm'd router input
     float * d_logits    = nullptr; // [max_verify_T, n_vocab]
     int32_t * d_tok_ids = nullptr; // [max_batch_tokens]
     int32_t * d_pos     = nullptr; // [1] device position scalar for zero-recapture HIP Graphs!

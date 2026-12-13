@@ -50,6 +50,7 @@ struct ChatTemplateProfile {
     bool                 uses_mistral_tc   = false;
     bool                 uses_deepseek_tc  = false;
     bool                 uses_glm_tc       = false;
+    bool                 uses_gemma4_tc    = false;
 };
 
 ChatTemplateProfile build_chat_template_profile(const ModelConfig & cfg,

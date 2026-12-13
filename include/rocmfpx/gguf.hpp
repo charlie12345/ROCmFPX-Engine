@@ -29,10 +29,11 @@ struct GgufTensorInfo {
 };
 
 enum class RopeScalingType : uint32_t {
-    NONE   = 0,
-    LINEAR = 1,
-    LLAMA3 = 2,
-    YARN   = 3,
+    NONE         = 0,
+    LINEAR       = 1,
+    LLAMA3       = 2,
+    YARN         = 3,
+    PROPORTIONAL = 4, // Gemma 4 proportional partial RoPE (only first partial_rotary_factor pairs rotate)
 };
 
 // Model-agnostic architecture hyperparameters auto-detected from any GGUF or HF safetensors file.
@@ -62,20 +63,28 @@ struct ModelConfig {
     float       rope_beta_slow       = 1.0f;  // YaRN beta_slow
     float       rope_mscale          = 1.0f;  // YaRN mscale
     float       rope_mscale_all_dim  = 0.0f;  // YaRN mscale_all_dim (0 => use mscale^2 directly)
+    float       rope_partial_factor  = 1.0f;  // Proportional RoPE partial_rotary_factor (e.g. 0.25 on Gemma 4 global layers)
     bool        rope_interleaved     = false; // True for interleaved (2i, 2i+1) RoPE (DeepSeek MLA / GLM-4 / HY4)
     float       rms_eps         = 1e-6f;
     bool        rms_weight_plus1 = false; // Gemma/Gemma2/Gemma3 (1 + w) RMSNorm
 
-    // Gemma 2 / Gemma 3 / general attention & activation options
-    float       embed_scale          = 1.0f;  // sqrt(n_embd) for Gemma2/Gemma3
-    bool        use_geglu            = false; // GeGLU (gelu_pytorch_tanh) for Gemma2/Gemma3
+    // Gemma 2 / Gemma 3 / Gemma 4 / general attention & activation options
+    float       embed_scale          = 1.0f;  // sqrt(n_embd) for Gemma2/Gemma3/Gemma4
+    bool        use_geglu            = false; // GeGLU (gelu_pytorch_tanh) for Gemma2/Gemma3/Gemma4
+    bool        use_geglu_moe        = false; // GeGLU activation inside routed MoE experts (Gemma 4)
     float       swiglu_limit         = 0.0f;  // Clamped SwiGLU limit (10.0 for Tencent HY4 / GPT-OSS)
     float       query_pre_attn_scalar = 0.0f; // >0 => attn_scale = 1/sqrt(query_pre_attn_scalar)
     float       attn_logit_softcap   = 0.0f;  // Gemma2 attention softcapping (e.g. 50.0)
-    float       final_logit_softcap  = 0.0f;  // Gemma2 final logit softcapping (e.g. 30.0)
+    float       final_logit_softcap  = 0.0f;  // Gemma2/Gemma4 final logit softcapping (e.g. 30.0)
     uint32_t    sliding_window       = 0;     // Per-layer SWA window (0 = full causal)
     uint32_t    sliding_window_pattern = 0;   // Gemma3 cadence (e.g. 6 => every 6th layer global)
     std::vector<uint8_t> is_sliding_window;   // Per-layer SWA flag
+    uint32_t    global_head_dim      = 0;     // Full-attention layer head_dim when different from SWA (512 on Gemma 4)
+    uint32_t    global_n_head_kv     = 0;     // Full-attention layer n_head_kv when different from SWA (2 on Gemma 4)
+    bool        attention_k_eq_v     = false; // Full-attention layers reuse k_proj output as raw V (Gemma 4)
+    bool        use_v_norm           = false; // Per-head unweighted RMSNorm on V before KV store (Gemma 4)
+    bool        has_dual_ffn         = false; // Parallel Dense MLP + Sparse MoE FFN with 4 post/pre norms + layer_scalar (Gemma 4)
+    bool        gemma4_router        = false; // Unweighted RMSNorm * router_scale * hidden_size^-0.5 -> proj -> softmax -> topk -> renorm * per_expert_scale
 
     // DeepSeek-V2/V3/R1 & Tencent HY4 Multi-Head Latent Attention (MLA) + Gated MLA + Learnable Sink
     bool        use_mla          = false;

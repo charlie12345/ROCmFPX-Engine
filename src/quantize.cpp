@@ -406,6 +406,7 @@ bool is_sensitive_tensor(const std::string & name) {
     if (name.find("norm") != std::string::npos) return true;
     if (name.find("bias") != std::string::npos) return true;
     if (name.find("scale") != std::string::npos) return true;
+    if (name.find("layer_scalar") != std::string::npos) return true;
     if (name.find("ffn_gate_inp") != std::string::npos) return true;
     if (name.find("exp_probs_b") != std::string::npos) return true;
     if (name.find("ssm_conv1d") != std::string::npos) return true;
@@ -584,11 +585,15 @@ int main(int argc, char ** argv) {
                 ti.name.find("attn_q_b.weight") != std::string::npos ||
                 ti.name.find("attn_kv_a_mqa.weight") != std::string::npos ||
                 ti.name.find("attn_output.weight") != std::string::npos ||
+                (out_cfg.n_expert > 0 && (ti.name.find("attn_q.weight") != std::string::npos ||
+                                          ti.name.find("attn_k.weight") != std::string::npos ||
+                                          ti.name.find("attn_v.weight") != std::string::npos)) ||
                 ti.name.find("nextn.eh_proj.weight") != std::string::npos ||
                 ti.name.find("nextn.embed_tokens.weight") != std::string::npos ||
                 ti.name.find("nextn.shared_head.weight") != std::string::npos ||
-                (out_cfg.n_expert > 0 && ti.name.rfind("blk.0.ffn_", 0) == 0)) {
-                // Keep embeddings, lm_head, MLA attention projections, MTP eh_proj, and MoE dense L0 at Q8_0!
+                (out_cfg.n_expert > 0 && ti.name.rfind("blk.0.ffn_", 0) == 0 &&
+                 ti.name.find("_exps.") == std::string::npos)) {
+                // Keep embeddings, lm_head, attention projections on MoE models, MTP eh_proj, and MoE dense L0 at Q8_0!
                 tgt = (ti.ne[0] % 32 == 0) ? TensorType::Q8_0 : ti.type;
             }
             const auto tr = get_type_traits(tgt);
