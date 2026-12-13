@@ -285,6 +285,7 @@ struct RankState {
         std::vector<std::vector<uint8_t>> kv_k_s_raw;
         std::vector<std::vector<uint8_t>> kv_v_raw;
         std::vector<std::vector<uint8_t>> kv_v_s_raw;
+        std::vector<uint8_t>              mtp_kv_mla_raw;
     };
     PrefixCkptSlot          prefix_ckpts[MAX_PREFIX_CKPTS];
 
@@ -296,10 +297,12 @@ struct RankState {
     DeviceTensor  mtp_hc_head_norm;
     DeviceTensor  mtp_hc_head_down;
     DeviceTensor  mtp_hc_head_up;
+    DeviceTensor  mtp_head_norm;   // Non-HC MLA MTP shared_head_norm (DeepSeek-V3 / GLM-4.7-Flash)
     DeviceTensor  mtp_lm_head;     // Fast Q4_0_ROCMI4 swizzled draft LM head (~0.45ms!, shared by MTP & DFlash2)
     LayerWeights  mtp_layer;
     uint16_t *    mtp_kv_k         = nullptr;
     uint16_t *    mtp_kv_v         = nullptr;
+    uint16_t *    mtp_kv_mla       = nullptr; // Compressed MLA FP16 KV for MTP layer [max_seq, kv_lora + qk_rope]
     int8_t *      mtp_kv_k_q       = nullptr;
     uint16_t *    mtp_kv_k_s       = nullptr;
     int8_t *      mtp_kv_v_q       = nullptr;

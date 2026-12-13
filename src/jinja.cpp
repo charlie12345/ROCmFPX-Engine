@@ -2529,6 +2529,21 @@ ChatTemplateProfile build_chat_template_profile(const ModelConfig & cfg,
         std::find(prof.stop_token_ids.begin(), prof.stop_token_ids.end(), cfg.eos_token_id) == prof.stop_token_ids.end()) {
         prof.stop_token_ids.push_back(cfg.eos_token_id);
     }
+    for (int32_t eid : cfg.extra_eos_token_ids) {
+        if (eid >= 0 &&
+            std::find(prof.stop_token_ids.begin(), prof.stop_token_ids.end(), eid) == prof.stop_token_ids.end()) {
+            prof.stop_token_ids.push_back(eid);
+        }
+    }
+    if (prof.uses_glm_tc || t.find("<|observation|>") != std::string::npos) {
+        for (const char * gst : { "<|user|>", "<|observation|>" }) {
+            const int32_t gid = tok.find_token_id(gst);
+            if (gid >= 0 &&
+                std::find(prof.stop_token_ids.begin(), prof.stop_token_ids.end(), gid) == prof.stop_token_ids.end()) {
+                prof.stop_token_ids.push_back(gid);
+            }
+        }
+    }
     return prof;
 }
 

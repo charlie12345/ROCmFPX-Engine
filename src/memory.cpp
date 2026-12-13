@@ -1183,6 +1183,33 @@ bool MemoryManager::load_tensor(const GgufFile & file,
         }
     }
 
+    // Auto-upcast 1D norms/biases/scales/sinks and tiny conv/shexp-gate weights stored as BF16/F16
+    // in Hugging Face safetensors to F32 (all RMSNorm / sink / router-bias / conv1d kernels expect F32!).
+    const bool need_f32_upcast =
+        (out.type == TensorType::BF16 || out.type == TensorType::F16) &&
+        !allow_preswizzle &&
+        (ti.n_dims == 1 ||
+         ti.name.find("norm") != std::string::npos ||
+         ti.name.find("ffn_gate_inp_shexp") != std::string::npos ||
+         ti.name.find("ssm_conv1d") != std::string::npos ||
+         ti.name.find("ple_conv1d") != std::string::npos ||
+         (ti.name.find("ihc_") != std::string::npos &&
+          (ti.name.find("scale") != std::string::npos || ti.name.find("base") != std::string::npos)));
+    std::vector<float> f32_upcast;
+    if (need_f32_upcast) {
+        const size_t n_el = slice_bytes / 2;
+        f32_upcast.resize(n_el);
+        const uint16_t * src16 = (const uint16_t *) upload_ptr;
+        if (out.type == TensorType::BF16) {
+            for (size_t i = 0; i < n_el; ++i) f32_upcast[i] = bf16_to_f32_host(src16[i]);
+        } else {
+            for (size_t i = 0; i < n_el; ++i) f32_upcast[i] = fp16_to_f32_host(src16[i]);
+        }
+        upload_ptr  = (const uint8_t *) f32_upcast.data();
+        slice_bytes = n_el * sizeof(float);
+        out.type    = TensorType::F32;
+    }
+
     out.nbytes = slice_bytes;
 
     // Tier selection: Tier 0 VRAM vs Tier 1 Pinned Host RAM overflow.
@@ -1432,6 +1459,33 @@ bool MemoryManager::load_tensor_ranges(const GgufFile & file,
             out.layout = WeightLayout::AMD_TILE16_SWIZ;
             ++stats_.preswizzled_tensors;
         }
+    }
+
+    // Auto-upcast 1D norms/biases/scales/sinks and tiny conv/shexp-gate weights stored as BF16/F16
+    // in Hugging Face safetensors to F32 (all RMSNorm / sink / router-bias / conv1d kernels expect F32!).
+    const bool need_f32_upcast =
+        (out.type == TensorType::BF16 || out.type == TensorType::F16) &&
+        !allow_preswizzle &&
+        (ti.n_dims == 1 ||
+         ti.name.find("norm") != std::string::npos ||
+         ti.name.find("ffn_gate_inp_shexp") != std::string::npos ||
+         ti.name.find("ssm_conv1d") != std::string::npos ||
+         ti.name.find("ple_conv1d") != std::string::npos ||
+         (ti.name.find("ihc_") != std::string::npos &&
+          (ti.name.find("scale") != std::string::npos || ti.name.find("base") != std::string::npos)));
+    std::vector<float> f32_upcast;
+    if (need_f32_upcast) {
+        const size_t n_el = slice_bytes / 2;
+        f32_upcast.resize(n_el);
+        const uint16_t * src16 = (const uint16_t *) upload_ptr;
+        if (out.type == TensorType::BF16) {
+            for (size_t i = 0; i < n_el; ++i) f32_upcast[i] = bf16_to_f32_host(src16[i]);
+        } else {
+            for (size_t i = 0; i < n_el; ++i) f32_upcast[i] = fp16_to_f32_host(src16[i]);
+        }
+        upload_ptr  = (const uint8_t *) f32_upcast.data();
+        slice_bytes = n_el * sizeof(float);
+        out.type    = TensorType::F32;
     }
 
     out.nbytes = slice_bytes;

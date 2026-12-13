@@ -3,10 +3,11 @@
 >
 > - **Status:** `ROCmFPX-Engine` and its embedded Web Dashboard are **alpha software** under active development. Expect rough edges and breaking changes.
 > - **Tested Hardware Only:** This engine has **only been tested on AMD Radeon AI PRO R9700 (`gfx1201`)** (single-GPU and dual-GPU) at the moment. Code paths for RDNA2, RDNA3, and Strix / Strix Halo / Gorgon (`RDNA3.5`) are included experimentally and have **not yet been verified on physical hardware**.
-> - **Tested Models Only:** **Only the three models listed in the [Tested Models](#tested-models-quants--verified-results) section below have been end-to-end hardware-tested:**
+> - **Tested Models Only:** **Only the four models listed in the [Tested Models](#tested-models-quants--verified-results) section below have been end-to-end hardware-tested:**
 >   1. **`Qwen4-35B-A3B`**
 >   2. **`MiniCPM5-15B-A2.5B`**
 >   3. **`Qwen3.8-Flash-Next`**
+>   4. **`GLM-4.7-Flash`** *(30B-A3B MLA + 64E/4A MoE + built-in MTP, full 202,752 native ctx on 1× R9700)*
 >   Additional architecture paths (Qwen2/2.5, Llama-3, Mistral, Gemma 2/3, DeepSeek-V2/V3/R1 & Kimi K2 MLA, and Tencent HY4 / HY4-flash text backbones) are implemented and verified against CPU FP64 parity in `[TEST 15]`, but have **not yet been physically benchmarked end-to-end on real checkpoints**.
 > - **Alpha Web Dashboard:** The built-in browser dashboard starts automatically in `--server` mode (restricted to localhost / LAN / Tailscale) and can be **turned off completely** by passing `--no-webui`.
 
@@ -104,7 +105,7 @@ cmake --build build -j"$(nproc)"
 Every build produces three binaries in `build/`:
 - `build/rocmfpx-engine` — main CLI, benchmark, perplexity evaluator, OpenAI `/v1` API server, and alpha Web Dashboard
 - `build/rocmfpx-quantize` — standalone multithreaded `.safetensors` / `.gguf` quantizer & pre-swizzler
-- `build/test-rocmfpx-engine` — 15-test GPU self-test suite
+- `build/test-rocmfpx-engine` — 16-test GPU self-test suite
 
 ### Step 3: Verify Your Build
 
@@ -183,6 +184,7 @@ If you only want the headless OpenAI API (`/v1/chat/completions`, `/v1/models`, 
 - Pass **`--no-webui`** to any launcher script:
   ```bash
   ./start-qwen38.sh --no-webui
+  ./start-glm47.sh --no-webui
   ./start-server.sh --no-webui
   ./start-minicpm5.sh --no-webui
   ```
@@ -196,7 +198,7 @@ When `--no-webui` is active, `GET /`, `GET /index.html`, and all `/api/*` dashbo
 - **Dual Container Support (`.safetensors` + `.gguf`)**:
   - **Native Pre-Swizzled ROCmFPX `.safetensors` (`rocmfpx_v1`)**: stores `AMD_TILE16_SWIZ` weights, Prism Hadamard-256 signs, scales, `ModelConfig`, and tokenizer in a single self-contained `.safetensors` file for **~1.8×–2.6× faster loading** with **100% bit-exact greedy parity** and **zero throughput loss**.
   - **Standard Hugging Face `.safetensors`** (single file or sharded directory with `config.json` + `tokenizer.json`) AND **full `.gguf` v3 support**.
-  - **Standalone `rocmfpx-quantize` CLI**: lossless `.gguf -> pre-swizzled .safetensors` repacking (~1.1–1.5 GB/s) and direct BF16/F16/F32 -> `Q4_T_ROCMFPX` / `Q4_0_ROCMI4` / `Q3_T_ROCMFPX` / `Q2_T_ROCMFPX` / `Q8_0` quantization with optional **Prism Hadamard-256** (`--hadamard 256`).
+  - **Standalone `rocmfpx-quantize` CLI**: lossless `.gguf -> pre-swizzled .safetensors` repacking (~1.1–1.5 GB/s) and direct BF16/F16/F32 (including per-expert sharded Hugging Face MoE checkpoints via automatic virtual 3D stacking) -> `Q4_T_ROCMFPX` / `Q6_0_ROCMFPX` / `Q4_0_ROCMI4` / `Q3_T_ROCMFPX` / `Q2_T_ROCMFPX` / `Q8_0` quantization with automatic per-tensor/per-expert `UE4M3` `.scale` dynamic-range normalization and optional **Prism Hadamard-256** (`--hadamard 256`).
 - **Single-GPU, Asymmetric Dual-GPU, & Dual-USB4 Multi-Node Tensor Parallelism (`TP=2`)**: Multi-GPU TP over RCCL plus direct PCIe Gen5 P2P fused AllReduce + residual add + RMSNorm/Q8 inside full-model **2-GPU HIP Graphs**, AND **2-node Dual-USB4 distributed TP** across two desktops, Strix Point, Strix Halo, or Gorgon Halo machines over mainline Linux 7.2+ `thunderbolt_stream` (`/dev/tbstream0..3`, 4 parallel channels across 2 cables) OR multi-stream TCP / IP-over-USB4 (`--usb4 tcp:4` or dual `thunderbolt0`/`thunderbolt1` links) with HIP-Graph-capturable coherent-ring collectives, bit-identical BF16-wire compression (or `--usb4-f32`), and host-direct `--usb4-sync` model transfer. Includes automatic **Asymmetric TP MoE Sharding** (`--tp-split auto|<r0,r1,...>`) using 64-aligned per-layer Bresenham splits so mixed-headroom GPUs (e.g., `32 GiB` headless + `21 GiB` desktop GPU) stay 100% VRAM-resident with zero host spill while preserving RDNA4 INT8-WMMA prefill and zero-CPU `AMD_TILE16_SWIZ` loading.
 - **Native Long Context (256K–1M Tokens)**:
   - FP16 and per-32-element `Q8_0` KV cache (`--kv-type q8_0`, auto-enabled at `ctx >= 262144`) with FP64-phase RoPE.
@@ -207,7 +209,7 @@ When `--no-webui` is active, `GET /`, `GET /index.html`, and all `/api/*` dashbo
 - **Universal Architecture & Tencent HY4 Support (Portable Across RDNA2/3/3.5/4, CPU-FP64 Parity Verified via `[TEST 15]`)**:
   - **Standard Dense & MoE Transformers (`Llama 2/3`, `Mistral`/`Mixtral`, `Qwen2/2.5/3`)**: GQA/MHA, optional QKV/O projection biases (`F32`/`BF16`/`F16`), and Scaled RoPE (Default, Linear, Meta Llama-3 smoothstep, YaRN NTK-by-parts + `mscale`, Neox & Interleaved pairing).
   - **Gemma 2 / Gemma 3 (including VLM `text_config` & `language_model.` unwrapping)**: `embed_scale = sqrt(d_model)`, `RMSNorm(1 + w)` including per-head `q_norm`/`k_norm`, GeGLU (`gelu_pytorch_tanh`), 4-norm layers (pre/post-attention + pre/post-FFN), per-layer Sliding-Window Attention (`sliding_window_pattern` / `layer_types`) with dual local/global `rope_theta`, `query_pre_attn_scalar`, `attn_logit_softcap`, and `final_logit_softcap`.
-  - **DeepSeek-V2 / V3 / R1 & Kimi K2**: Multi-Head Latent Attention (**MLA**) with 57× smaller compressed `[c_kv | k_pe]` FP16 KV cache and exact Matrix-Absorption (`Q_nope @ W_UK` + `O_lat @ W_UV^T`), Interleaved YaRN RoPE, and Group-Limited Top-K MoE Routing (`n_group`, `topk_group`, `e_score_correction_bias`, `routed_scaling_factor`, `first_k_dense_replace`).
+  - **DeepSeek-V2 / V3 / R1, Kimi K2 & GLM-4.7-Flash (`glm4_moe_lite`)**: Multi-Head Latent Attention (**MLA**) with 57× smaller compressed `[c_kv | k_pe]` FP16 KV cache, zero-dequant HIP-Graph-capturable Matrix-Absorption (`k_mla_absorb_q_t16` / `k_mla_unabsorb_o_t16`), FlashMLA-style 10-head cooperative Split-KV decode (`k_mla_splitkv_part_mqa`), WMMA Tensor-Core Tiled FlashMLA prefill (`rocBLAS` BF16 StridedBatchedGEMM), built-in `blk.{n_layer}` MLA MTP neural speculative decoding, Interleaved YaRN/Standard RoPE, and Group-Limited / `noaux_tc` Sigmoid MoE Routing (`n_group`, `topk_group`, `e_score_correction_bias`, `routed_scaling_factor`, `first_k_dense_replace`).
   - **Tencent HY4 (`hy_v4` / `hy_v4_vl`) & HY4-flash (`hy_v4_flash`) Text Backbones**: Independent Hyper-Connections (**iHC**: `hc_attn_layer`/`hc_mlp_layer`/`hc_head`, `hc_mult=4`, `hc_magnitude=2.0`), **Gated MLA** (`linear_gate.weight` sigmoid gate) + **Learnable Attention Sink** (`learnable_sink_param`) + `post_proj_norm`, **Clamped SwiGLU** (`swiglu_limit=10.0`), automatic load-time splitting of fused 3D `mlp.experts.gate_up_proj` (1-GPU & TP), and `Hy4-flash` per-layer SWA + **Latent-Routed MoE** (`routed_expert_down_proj`/`up_proj`). *(Note: `Hy4-flash` 127 GB Engram N-gram tables, DSA sparse indexers — where dense MLA is an exact superset — and multimodal Vision encoders are not yet implemented.)*
 - **Built-In OpenAI-Compatible HTTP/SSE Server & Universal Jinja2 Chat Templates**: `/health`, `/v1/models`, `/v1/chat/completions` (streaming & non-streaming), **`/v1/completions` (`echo=true`, FP64-accumulated sharded GPU `logprobs`, `max_tokens=0` for `lm-evaluation-harness`)**, `/v1/tokenize`, UTF-8-safe JSON escaping for split BPE byte-tokens, standalone zero-dependency MIT **Jinja2 chat-template engine** (`include/rocmfpx/jinja.hpp` + `src/jinja.cpp`) that renders each model's own embedded `tokenizer.chat_template` / `chat_template.jinja` / `tokenizer_config.json` (or `--chat-template <file>` override, with automatic ChatML / Llama 3 / Mistral / Gemma / DeepSeek fallbacks), auto-detected thinking tags (`<think>`, `<thought>`, `<|thought|>`) with missing-`</think>` tool-call recovery, universal tool-call parser (Qwen XML, Hermes/OpenAI JSON, MiniCPM XML, GLM `<arg_key>`, Llama `<|python_tag|>`, Mistral `[TOOL_CALLS]`, DeepSeek `<｜tool▁call▁begin｜>`), incremental SSE tool-argument streaming, and **18-slot Host-RAM prefix checkpointing** (KV-backed `sys+tools` slot 0 surviving unrelated side queries + end-of-prompt slot 1 + periodic 4K-token recurrent checkpoint ring for instant compaction and rewind hits at 0 VRAM cost).
 
@@ -373,7 +375,8 @@ For large BF16 checkpoints that exceed one GPU's VRAM, enable Tier-1 pinned Host
 
 | Format (`-t`) | Bits / Weight | Alignment Req | Best For | Recommended Flags |
 |---|---:|---|---|---|
-| **`Q4_T_ROCMFPX`** | `~4.37 bpw` | `K % 256 == 0` | **Best quality / lowest PPL & KLD** (near-lossless vs BF16) | `--hadamard 256 --trellis-beam 8` *(or `16` for even tighter PPL)* |
+| **`Q6_0_ROCMFPX`** | `~6.50 bpw` | `K % 32 == 0` | **Lossless near-Q8_0 quality** at 22% smaller size (auto `.scale`) | `-t Q6_0_ROCMFPX` *(no Hadamard needed)* |
+| **`Q4_T_ROCMFPX`** | `~4.37 bpw` | `K % 256 == 0` | **Best 4-bit quality / lowest PPL & KLD** (near-lossless vs BF16) | `--hadamard 256 --trellis-beam 8` *(or `16` for even tighter PPL)* |
 | **`Q4_0_ROCMI4`** | `~4.25 bpw` | `K % 32 == 0` | **Maximum decode & prefill speed** on RDNA4/3/3.5 | `--hadamard 256` *(optional; omit if targeting max speed without FWHT)* |
 | **`Q3_T_ROCMFPX`** | `~3.37 bpw` | `K % 256 == 0` | **Compact VRAM** while keeping strong coherence | `--hadamard 256 --trellis-beam 8` |
 | **`Q2_T_ROCMFPX`** | `~2.37 bpw` | `K % 256 == 0` | Ultra-compact experiments *(avoid crushing attention/SSM to 2-bit)* | `--hadamard 256 --trellis-beam 8` |
@@ -593,7 +596,32 @@ Native pre-swizzled `rocmfpx_v1` `.safetensors` (`Qwen3.8-Flash-Next-Q2_0_ROCME8
 - **Pre-Swizzled `.safetensors` (`rocmfpx_v1`) vs `.gguf` Load Time (82.70 GiB, 2× TP)**: **`18.01 s`** vs **`47.22 s`** (**`2.62×` faster startup**, **29.2 s saved** per launch; warm OS cache **`~10 s`**).
 - **Quality (`WikiText-2` PPL, 32 chunks / 8,192 scored tokens, multi-GPU TP exact FP64 cross-entropy)**: **`11.1498 ± 0.3506`** (`28.9 s` total; pure 2.25-bit `Q2_0_ROCME8` — exact BF16 KLD requires streaming the 330 GiB BF16 reference from NVMe and is pending).
 - **Live OpenAI Server (`ctx=32768`, `F16` KV, Hybrid DFlash2 `B=8`)**: Verified **`119.00 tok/s`** warm steady-state decode over `/v1/chat/completions` (`68.3 ms` prefill) alongside the live Web Dashboard (`/`).
-- **Self-Test & Kernel Parity**: All 15 GPU/CPU self-tests pass (`test-rocmfpx-engine`, including `Q2_0_ROCME8` / `Q2_0_ROCMFPX` / `Q6_0_ROCMFPX` swiz+GEMV+WMMA, `[TEST 8]` DFlash2 kernels, `[TEST 9]` asymmetric TP MoE split + bit-exact `AMD_TILE16_SWIZ` dim-0 & dim-1 slicing, `[TEST 10]` Dual-USB4 4-stream nonce pairing + F32/BF16 AllReduce + 10× HIP Graph replay + fused HC-Norm-Q8 + 4 MiB host-direct CRC sync, `[TEST 11]` universal MIT Jinja2 chat-template engine across Llama3 / Mistral / Gemma / DeepSeek / ChatML + real embedded GGUF templates, `[TEST 12]` `GQA=12` WMMA FA2 + Split-KV F16/Q8_0, Wave32-direct DFlash2 Split-KV, and sharded GPU Penalty + Top-K parity, `[TEST 13]` Split-KV incremental FA2, dynamic-meta DFlash2 HIP Graph multi-context replay, work-stealing parallel NVMe LRU cache + async prefetch, and Hybrid N-gram `K=12/15` bucket snapping, `[TEST 14]` bit-exact `0.00e+00` SWAR `Q6_0_ROCMFPX` 64-code decoder, 4-warp zero-inner-sync K4 INT8-WMMA (`Q6_0_ROCMFPX` & `Q4_0_ROCMI4`), fused HC-320 (RDNA4 WMMA & portable Wave32), hybrid asymmetric `Q2_0_ROCME8`+`Q4_0_ROCMI4` MoE+Shared-Expert fusion, zero-sync `dflash2_inject_context` HIP Graph parity, and FP64 sharded logprob kernel `LPShard=2.56e-08`, and `[TEST 15]` Universal Architecture + Tencent HY4 CPU-FP64 parity: F32/BF16 QKV bias `0.00e+00`, 4-mode Scaled RoPE `2.38e-07`, Gemma 2/3 GeGLU+SWA+softcap `7.33e-08`, DeepSeek/HY4 compressed-KV Matrix-Absorption Gated MLA + Learnable Sink vs decompressed CPU FP64 `1.66e-03`, Tencent HY4 iHC `8.16e-08`, Clamped SwiGLU `7.63e-06`, DeepSeek-V3 Group-Limited MoE Router `EXACT / 5.28e-08`, `Hy4-flash` Latent-Routed MoE `2.15e-03`, and real HF `config.json`/tensor-map/round-trip verification). Also multi-architecture compile-verified across `gfx1030`, `gfx1100`, `gfx1150`, and `gfx1201`.
+- **Self-Test & Kernel Parity**: All 16 GPU/CPU self-tests pass (`test-rocmfpx-engine`, including `[TEST 15]` MLA absorption error `2.04e-04`, `LatMoE=1.63e-07`, and `[TEST 16]` deduplicated multi-token `T=8`/`T=15` MoE+Shexp HIP Graph verify, fused HC, and fused BA). Also multi-architecture compile-verified across `gfx1030`, `gfx1100`, `gfx1150`, and `gfx1201`.
+
+---
+
+### D. `GLM-4.7-Flash` (`zai-org/GLM-4.7-Flash` — 30B-A3B, 47L MLA + 64E/4A Sigmoid MoE + 1 Shared Expert + Built-In `blk.47` MLA MTP, 202,752 Native Context)
+
+Directly quantized from the 48-shard Hugging Face BF16 checkpoint via `rocmfpx-quantize` (automatic virtual 3D per-expert stacking + automatic per-tensor/per-expert `UE4M3` `.scale` + embedded `tokenizer.json` & `chat_template.jinja` in a single self-contained `.safetensors` file). Verified against a clean-room NumPy FP64 Layer-0/Layer-1 oracle (`L1.router` top-4 expert match `4/4` identical `[41, 10, 4, 12]` within `0.0004` routing weight) and `6/6` token-for-token `/v1/tokenize` parity vs HF `tokenizers`:
+
+#### 1. Tested Quants, VRAM Residency & WikiText-2 Quality (`16 chunks / 4,096 scored tokens`)
+
+| Quant | Disk Size | Quantize Time | Cold Load (`1× R9700`) | WikiText-2 PPL | ΔPPL vs `Q8_0` | Single-R9700 Max Native Context (0 GTT Spill) |
+|---|---:|---:|---:|---:|---:|---|
+| **`Q8_0`** *(lossless ref, 2× TP)* | `30.91 GiB` | `53.7 s` (`589 MB/s`) | — | **`12.1566 ± 0.6340`** | baseline | `2× R9700` (`20.2 / 11.7 GiB`) |
+| **`Q6_0_ROCMFPX`** *(w/ `.scale`)* | **`24.02 GiB`** | `53.5 s` (`460 MB/s`) | `2.41 s` | **`12.1287 ± 0.6227`** | **`-0.028` (lossless)** | Up to **~100K ctx** on `1× R9700` (**full 202K** on `2× TP`) |
+| **`Q4_0_ROCMI4`** *(w/ `.scale` + `Q8_0` Attn/L0/MTP-eh)* | **`16.64 GiB`** | `44.7 s` (`381 MB/s`) | **`1.75 s`** | **`13.7560 ± 0.7408`** | `+1.599` *(was `+2.45` pre-`.scale`)* | **FULL 202,752 native ctx** (`27.14 GiB` incl. MTP!) |
+
+#### 2. Single-R9700 Throughput & Speculative Decoding (`GLM-4.7-Flash-Q4_0_ROCMI4.safetensors`, Full `ctx=202752`)
+
+| Benchmark / Mode (`1× R9700`, `26.0–27.1 GiB VRAM`, 0 GTT Spill) | Throughput | Notes |
+|---|---:|---|
+| **Prefill `PP512` / `PP2048` / `PP8192` / `PP32768`** *(WMMA Tiled FlashMLA)* | **`3,518` / `3,909` / `2,631` / `1,131 tok/s`** | `145 ms` (`PP512`) · `524 ms` (`PP2048`, **3.66×** vs scalar) |
+| **Plain Autoregressive Decode (`--spec none`, short / `2K` / `8K` / `32K`)** | **`99.4` / `76.4` / `50.9` / `21.4 tok/s`** | 10-head cooperative Split-KV MLA (**8.5×** faster @ `32K`) |
+| **Built-In `blk.47` MLA MTP (`--spec mtp-greedy --draft-len 1`)** | **`125.1–147.2 tok/s`** | **`75.9%–85.3%`** acceptance (`0.60 ms/round` draft, HIP-graphed) |
+| **Hybrid MTP + N-gram Code Refactoring (`--spec hybrid --draft-len 1`)** | **`144.2 tok/s`** | OpenAI `/v1/chat/completions`, `89.2 ms` TTFT |
+| **4-Session Multi-App Prefix Bounce (`2.4K–3.1K` system prompts, MLA+MTP KV)** | **`72.3–83.9 ms` TTFT (`10.8×–12.0×` faster)** | `4/4` **100% bit-exact SHA-256** cold vs warm parity |
+| **OpenAI Server Verification (`./start-glm47.sh`)** | **ALL PASS** | Embedded Jinja2 template, `<think>` separation (0 leaked tags), native XML `<tool_call><arg_key>` + multi-turn `role=tool` |
 
 ---
 
@@ -633,7 +661,7 @@ src/
   server.cpp                 # POSIX HTTP/1.1 + SSE server, GPU telemetry, HF downloader, upload & quantizer jobs
   quantize.cpp               # Standalone rocmfpx-quantize CLI (GGUF/BF16 -> pre-swizzled .safetensors)
   cli.cpp                    # CLI entrypoint
-  tests.cpp                  # 15-test verification suite (incl. Universal Arch/MLA/HY4 iHC, SWAR FP6, K4 WMMA, HC-320, hybrid Shexp, DFlash2 Graph, Split-KV FA2, NVMe, USB4, Jinja2)
+  tests.cpp                  # 16-test verification suite (incl. Universal Arch/MLA/HY4 iHC, SWAR FP6, K4 WMMA, HC-320, dedup MoE+Shexp, DFlash2 Graph, Split-KV FA2, NVMe, USB4, Jinja2)
 scripts/
   usb4-setup.sh              # Configure Linux 7.2+ thunderbolt_stream (/dev/tbstream*) or Linux 6.x USB4 IP links
   usb4-pair.sh               # 2-node SSH pair launcher for Dual-USB4 distributed TP=2
@@ -641,6 +669,7 @@ scripts/
   run_scientific_niah.py     # Non-repeating prose 2D NIAH + RULER Multi-Key / State-Update + NoLiMa harness
   run_scientific_piqa.py     # Official log-likelihood PIQA evaluator (lm-evaluation-harness exact spec)
   test_long_context.py       # Quick long-context Needle-in-a-Haystack smoke verifier
+start-glm47.sh               # GLM-4.7-Flash 1x R9700 202K-ctx pre-swizzled .safetensors + MLA MTP launcher
 start-qwen38.sh              # Qwen3.8-Flash-Next 2x R9700 pre-swizzled .safetensors + DFlash2 launcher
 start-server.sh              # Qwen4-35B-A3B 2x R9700 1M-ctx server launcher
 start-minicpm5.sh            # MiniCPM5-15B-A2.5B 2x R9700 512K-ctx server launcher

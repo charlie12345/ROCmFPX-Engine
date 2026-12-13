@@ -179,6 +179,62 @@ void quantize_row_rocmi4(const float * x, uint8_t * dst, int64_t K) {
     }
 }
 
+// Quantize a single FP32 row (length K % 32 == 0) -> Q6_0_ROCMFPX (26B per 32 weights, per-16 UE4M3 scales).
+void quantize_row_rocmfp6(const float * x, uint8_t * dst, int64_t K) {
+    const auto & lut = ue4m3_lut();
+    const int64_t nb = K / 32;
+    auto enc6 = [](int q) -> uint32_t {
+        if (q >= 0) return (uint32_t) q;
+        if (q <= -32) return 32u;
+        return 32u | (uint32_t) (-q);
+    };
+    for (int64_t b = 0; b < nb; ++b) {
+        uint8_t * out = dst + (size_t) b * 26;
+        for (int half = 0; half < 2; ++half) {
+            const float * xh = x + b * 32 + half * 16;
+            float amax = 0.0f;
+            for (int i = 0; i < 16; ++i) amax = std::max(amax, std::abs(xh[i]));
+            uint8_t sc_u8 = lut.encode(amax / 31.5f);
+            float d = ue4m3_to_f32_host(sc_u8);
+            if (amax > 0.0f) {
+                uint8_t best_u = sc_u8;
+                float best_err = 1e30f;
+                for (int du = -1; du <= 1; ++du) {
+                    int cand = (int) sc_u8 + du;
+                    if (cand < 1 || cand > 126) continue;
+                    float cd = ue4m3_to_f32_host((uint8_t) cand);
+                    float inv = 1.0f / cd;
+                    float err = 0.0f;
+                    for (int i = 0; i < 16; ++i) {
+                        int q = (int) std::lrintf(xh[i] * inv);
+                        q = std::max(-32, std::min(31, q));
+                        float diff = xh[i] - (float) q * cd;
+                        err += diff * diff;
+                    }
+                    if (err < best_err) { best_err = err; best_u = (uint8_t) cand; }
+                }
+                sc_u8 = best_u;
+                d = ue4m3_to_f32_host(sc_u8);
+            }
+            const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            out[24 + half] = sc_u8;
+            uint8_t * p = out + half * 12;
+            for (int g = 0; g < 4; ++g) {
+                uint32_t c[4];
+                for (int i = 0; i < 4; ++i) {
+                    int q = (int) std::lrintf(xh[g * 4 + i] * inv_d);
+                    q = std::max(-32, std::min(31, q));
+                    c[i] = enc6(q);
+                }
+                const uint32_t v = c[0] | (c[1] << 6) | (c[2] << 12) | (c[3] << 18);
+                p[g * 3 + 0] = (uint8_t) (v & 0xFFu);
+                p[g * 3 + 1] = (uint8_t) ((v >> 8) & 0xFFu);
+                p[g * 3 + 2] = (uint8_t) ((v >> 16) & 0xFFu);
+            }
+        }
+    }
+}
+
 // Quantize a single FP32 row (length K % 32 == 0) -> Q8_0 (34B per 32 weights).
 void quantize_row_q8_0(const float * x, uint8_t * dst, int64_t K) {
     const int64_t nb = K / 32;
@@ -367,6 +423,7 @@ bool should_preswizzle_tensor(const std::string & name, TensorType type, uint32_
     if (name.find("ssm_beta.weight") != std::string::npos) return false;
     if (name.find("ffn_gate_inp") != std::string::npos) return false;
     if (name.find("_inject.weight") != std::string::npos) return false;
+    if (name.find("attn_kv_b.weight") != std::string::npos) return false; // MLA W_kv_b consumed row-major!
     if (type != TensorType::Q2_T_ROCMFPX && type != TensorType::Q3_T_ROCMFPX &&
         type != TensorType::Q4_T_ROCMFPX && type != TensorType::Q4_0_ROCMI4 &&
         type != TensorType::Q4_0_ROCMFP4_FAST &&
@@ -384,6 +441,7 @@ TensorType parse_quant_type(const std::string & s, bool & is_copy) {
     for (char & c : u) c = (char) std::toupper((unsigned char) c);
     if (u == "COPY" || u == "REPACK" || u == "AUTO") { is_copy = true; return TensorType::UNKNOWN; }
     if (u == "Q4_0_ROCMI4" || u == "ROCMI4" || u == "Q4_I4") return TensorType::Q4_0_ROCMI4;
+    if (u == "Q6_0_ROCMFPX" || u == "ROCMFP6" || u == "Q6_FP6") return TensorType::Q6_0_ROCMFPX;
     if (u == "Q4_T_ROCMFPX" || u == "Q4_T" || u == "TRELLIS4") return TensorType::Q4_T_ROCMFPX;
     if (u == "Q3_T_ROCMFPX" || u == "Q3_T" || u == "TRELLIS3") return TensorType::Q3_T_ROCMFPX;
     if (u == "Q2_T_ROCMFPX" || u == "Q2_T" || u == "TRELLIS2") return TensorType::Q2_T_ROCMFPX;
@@ -407,9 +465,11 @@ struct OutputPlanItem {
     TensorType out_type = TensorType::F32;
     uint32_t   n_dims   = 1;
     int64_t    ne[4]    = { 1, 1, 1, 1 };
-    bool       will_quantize   = false;
-    bool       will_hadamard   = false;
-    bool       will_preswizzle = false;
+    bool       will_quantize       = false;
+    bool       will_hadamard       = false;
+    bool       will_preswizzle     = false;
+    bool       has_companion_scale = false;
+    bool       is_scale_for_prev   = false;
     uint64_t   rel_begin = 0;
     uint64_t   rel_end   = 0;
     const char * st_dtype = "U8";
@@ -423,7 +483,7 @@ void print_usage() {
         "Options:\n"
         "  -i, --input <path>      Input GGUF, .safetensors file, or Hugging Face model directory\n"
         "  -o, --output <path>     Output pre-swizzled ROCmFPX .safetensors file\n"
-        "  -t, --type <fmt>        copy (zero-loss repack) | Q4_0_ROCMI4 | Q4_T_ROCMFPX | Q3_T_ROCMFPX | Q2_T_ROCMFPX | Q8_0\n"
+        "  -t, --type <fmt>        copy (zero-loss repack) | Q4_0_ROCMI4 | Q6_0_ROCMFPX | Q4_T_ROCMFPX | Q3_T_ROCMFPX | Q2_T_ROCMFPX | Q8_0\n"
         "  --hadamard <0|256>      Enable Prism Hadamard-256 weight rotation when quantizing (default 0)\n"
         "  --trellis-beam <N>      Viterbi beam width for Q2_T/Q3_T/Q4_T (default 8, higher = better PPL)\n"
         "  --no-preswizzle         Store weights row-major instead of AMD_TILE16_SWIZ\n"
@@ -518,8 +578,17 @@ int main(int argc, char ** argv) {
 
         if (can_quant_2d3d) {
             TensorType tgt = req_type;
-            if (ti.name == "token_embd.weight" || ti.name == "output.weight") {
-                // Keep embeddings / lm_head high-precision Q8_0 (or Q4_0_ROCMI4 if K % 32 == 0).
+            if (ti.name == "token_embd.weight" || ti.name == "output.weight" ||
+                ti.name.find("attn_kv_b.weight") != std::string::npos ||
+                ti.name.find("attn_q_a.weight") != std::string::npos ||
+                ti.name.find("attn_q_b.weight") != std::string::npos ||
+                ti.name.find("attn_kv_a_mqa.weight") != std::string::npos ||
+                ti.name.find("attn_output.weight") != std::string::npos ||
+                ti.name.find("nextn.eh_proj.weight") != std::string::npos ||
+                ti.name.find("nextn.embed_tokens.weight") != std::string::npos ||
+                ti.name.find("nextn.shared_head.weight") != std::string::npos ||
+                (out_cfg.n_expert > 0 && ti.name.rfind("blk.0.ffn_", 0) == 0)) {
+                // Keep embeddings, lm_head, MLA attention projections, MTP eh_proj, and MoE dense L0 at Q8_0!
                 tgt = (ti.ne[0] % 32 == 0) ? TensorType::Q8_0 : ti.type;
             }
             const auto tr = get_type_traits(tgt);
@@ -559,7 +628,26 @@ int main(int argc, char ** argv) {
             out_nbytes = ti.nbytes;
         }
         item.rel_end = out_nbytes; // temporary store size
+        const bool need_scale = item.will_quantize &&
+                                (item.out_type == TensorType::Q4_0_ROCMI4 || item.out_type == TensorType::Q6_0_ROCMFPX) &&
+                                item.name.size() > 7 &&
+                                item.name.compare(item.name.size() - 7, 7, ".weight") == 0;
+        item.has_companion_scale = need_scale;
         plan.push_back(std::move(item));
+        if (need_scale) {
+            OutputPlanItem sitem;
+            const auto & prev = plan.back();
+            sitem.name              = prev.name.substr(0, prev.name.size() - 7) + ".scale";
+            sitem.out_type          = TensorType::F32;
+            sitem.st_dtype          = "F32";
+            sitem.n_dims            = 1;
+            const int64_t n_planes  = prev.ne[2] * prev.ne[3];
+            sitem.ne[0]             = n_planes;
+            sitem.is_scale_for_prev = true;
+            sitem.inline_bytes.resize((size_t) n_planes * sizeof(float), 0);
+            sitem.rel_end           = sitem.inline_bytes.size();
+            plan.push_back(std::move(sitem));
+        }
     }
 
     // Add Hadamard sign blobs
@@ -636,7 +724,7 @@ int main(int argc, char ** argv) {
         entry.set("data_offsets", std::move(offs));
         hdr.set(item.name, std::move(entry));
 
-        if (item.src_ti != nullptr) {
+        if (item.src_ti != nullptr || item.is_scale_for_prev) {
             Json tma = Json::make_arr();
             tma.arr.push_back(Json::make_int((int64_t) (uint32_t) item.out_type));
             tma.arr.push_back(Json::make_int((int64_t) item.n_dims));
@@ -719,15 +807,62 @@ int main(int argc, char ** argv) {
             const uint8_t * write_ptr = raw_in;
 
             if (item.will_quantize) {
-                const int64_t K      = item.ne[0];
-                const int64_t n_rows = item.ne[1] * item.ne[2] * item.ne[3];
-                const size_t  in_rb  = row_nbytes(ti.type, K);
-                const size_t  out_rb = row_nbytes(item.out_type, K);
+                const int64_t K        = item.ne[0];
+                const int64_t M_plane  = item.ne[1];
+                const int64_t n_planes = item.ne[2] * item.ne[3];
+                const int64_t n_rows   = M_plane * n_planes;
+                const size_t  in_rb    = row_nbytes(ti.type, K);
+                const size_t  out_rb   = row_nbytes(item.out_type, K);
                 std::vector<uint8_t> q_rowmajor((size_t) n_rows * out_rb);
                 const int8_t * signs = nullptr;
                 if (item.will_hadamard) {
                     auto sit = out_cfg.hadamard_signs.find((uint32_t) K);
                     if (sit != out_cfg.hadamard_signs.end()) signs = sit->second.data();
+                }
+
+                // Exact per-tensor / per-expert dynamic-range scaling for UE4M3 formats (Q4_0_ROCMI4 / Q6_0_ROCMFPX):
+                // Keeps 100% of block scales in full 7-bit normal UE4M3 range [1/128..128] with ZERO subnormal underflow!
+                std::vector<float> plane_scales((size_t) n_planes, 1.0f);
+                std::vector<float> plane_inv_scales((size_t) n_planes, 1.0f);
+                if (item.has_companion_scale) {
+                    const float qmax = (item.out_type == TensorType::Q6_0_ROCMFPX) ? 31.5f : 7.5f;
+                    std::vector<float> plane_amax((size_t) n_planes, 0.0f);
+                    const int sthr = (int) std::min<int64_t>(n_threads, std::max<int64_t>(1, n_rows / 16));
+                    std::vector<std::vector<float>> local_amax((size_t) sthr, std::vector<float>((size_t) n_planes, 0.0f));
+                    std::vector<std::thread> sworkers;
+                    sworkers.reserve((size_t) sthr);
+                    for (int tw = 0; tw < sthr; ++tw) {
+                        const int64_t r0 = n_rows * tw / sthr;
+                        const int64_t r1 = n_rows * (tw + 1) / sthr;
+                        sworkers.emplace_back([&, tw, r0, r1]() {
+                            std::vector<float> frow((size_t) K);
+                            auto & lam = local_amax[(size_t) tw];
+                            for (int64_t r = r0; r < r1; ++r) {
+                                decode_row_to_f32(raw_in + (size_t) r * in_rb, ti.type, K, frow.data());
+                                if (signs) fwht256_row_inplace(frow.data(), signs, K);
+                                float rmax = 0.0f;
+                                for (int64_t c = 0; c < K; ++c) rmax = std::max(rmax, std::abs(frow[(size_t) c]));
+                                const size_t p = (size_t) (r / M_plane);
+                                if (rmax > lam[p]) lam[p] = rmax;
+                            }
+                        });
+                    }
+                    for (auto & th : sworkers) th.join();
+                    for (int tw = 0; tw < sthr; ++tw) {
+                        for (int64_t p = 0; p < n_planes; ++p) {
+                            plane_amax[(size_t) p] = std::max(plane_amax[(size_t) p], local_amax[(size_t) tw][(size_t) p]);
+                        }
+                    }
+                    for (int64_t p = 0; p < n_planes; ++p) {
+                        const float am = plane_amax[(size_t) p];
+                        const float sc = (am > 0.0f) ? std::max(am / (qmax * 128.0f), 1e-7f) : 1.0f;
+                        plane_scales[(size_t) p]     = sc;
+                        plane_inv_scales[(size_t) p] = 1.0f / sc;
+                    }
+                    if (idx + 1 < plan.size() && plan[idx + 1].is_scale_for_prev) {
+                        std::memcpy(plan[idx + 1].inline_bytes.data(), plane_scales.data(),
+                                    (size_t) n_planes * sizeof(float));
+                    }
                 }
 
                 const int use_thr = (int) std::min<int64_t>(n_threads, std::max<int64_t>(1, n_rows / 16));
@@ -741,9 +876,14 @@ int main(int argc, char ** argv) {
                         for (int64_t r = r0; r < r1; ++r) {
                             decode_row_to_f32(raw_in + (size_t) r * in_rb, ti.type, K, frow.data());
                             if (signs) fwht256_row_inplace(frow.data(), signs, K);
+                            if (item.has_companion_scale) {
+                                const float inv_s = plane_inv_scales[(size_t) (r / M_plane)];
+                                for (int64_t c = 0; c < K; ++c) frow[(size_t) c] *= inv_s;
+                            }
                             uint8_t * dst_r = q_rowmajor.data() + (size_t) r * out_rb;
                             switch (item.out_type) {
                                 case TensorType::Q4_0_ROCMI4:  quantize_row_rocmi4(frow.data(), dst_r, K); break;
+                                case TensorType::Q6_0_ROCMFPX: quantize_row_rocmfp6(frow.data(), dst_r, K); break;
                                 case TensorType::Q8_0:         quantize_row_q8_0(frow.data(), dst_r, K); break;
                                 case TensorType::Q2_T_ROCMFPX: quantize_row_trellis<2u>(frow.data(), dst_r, K, trellis_beam); break;
                                 case TensorType::Q3_T_ROCMFPX: quantize_row_trellis<3u>(frow.data(), dst_r, K, trellis_beam); break;

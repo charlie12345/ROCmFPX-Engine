@@ -11,6 +11,11 @@
 namespace rocmfpx {
 
 struct GgufTensorInfo {
+    struct TensorSlice {
+        int      shard_idx  = 0;
+        uint64_t abs_offset = 0;
+        size_t   nbytes     = 0;
+    };
     std::string name;
     uint32_t    n_dims = 0;
     int64_t     ne[4]  = { 1, 1, 1, 1 };
@@ -20,6 +25,7 @@ struct GgufTensorInfo {
     size_t      nbytes     = 0;
     int         shard_idx  = 0;     // shard file index (0 for GGUF & single-file safetensors)
     bool        is_preswizzled = false; // true when stored on disk in AMD_TILE16_SWIZ layout
+    std::vector<TensorSlice> virtual_slices; // non-empty for virtually stacked HF per-expert MoE tensors
 };
 
 enum class RopeScalingType : uint32_t {
@@ -130,6 +136,7 @@ struct ModelConfig {
     // Tokenizer metadata
     int32_t     bos_token_id = -1;
     int32_t     eos_token_id = -1;
+    std::vector<int32_t> extra_eos_token_ids; // Additional EOS IDs from HF eos_token_id arrays (e.g. GLM-4.7 <|user|>/<|observation|>)
     int32_t     pad_token_id = -1;
     bool        add_bos      = false;
     std::string chat_template; // Raw Jinja2 chat template from GGUF / tokenizer_config.json / chat_template.jinja

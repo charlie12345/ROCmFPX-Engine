@@ -364,7 +364,7 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
             res.thinking_active = jres.thinking_open;
 
             // Locate end of leading system+tools turn for 0.15ms multi-turn KV prefix checkpointing.
-            static const char * kTurnEnds[] = { "<|im_end|>\n", "<|eot_id|>", "<end_of_turn>\n", "[/AVAILABLE_TOOLS]" };
+            static const char * kTurnEnds[] = { "<|im_end|>\n", "<|eot_id|>", "<end_of_turn>\n", "[/AVAILABLE_TOOLS]", "<|user|>", "<\xef\xbd\x9c" "User\xef\xbd\x9c>" };
             for (const char * te : kTurnEnds) {
                 size_t p = jres.text.find(te);
                 if (p != std::string::npos) {
@@ -1158,6 +1158,20 @@ bool parse_tool_call_block(const std::string & raw,
         if (!a || a->is_null()) out.arguments_json = "{}";
         else if (a->is_str())   out.arguments_json = a->sval;
         else                    out.arguments_json = json_dump(*a);
+        return true;
+    }
+
+    // Format 3: Zero-argument GLM bare identifier (<tool_call>fn_name</tool_call>)
+    bool is_bare_ident = !trimmed.empty() && trimmed.size() <= 128;
+    for (char c : trimmed) {
+        if (!(std::isalnum((unsigned char) c) || c == '_' || c == '-' || c == '.')) {
+            is_bare_ident = false;
+            break;
+        }
+    }
+    if (is_bare_ident) {
+        out.name = trimmed;
+        out.arguments_json = "{}";
         return true;
     }
     return false;

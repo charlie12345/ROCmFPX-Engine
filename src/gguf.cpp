@@ -195,48 +195,167 @@ std::vector<int32_t> SimpleTokenizer::encode(const std::string & text, bool add_
     static std::unordered_map<std::string, uint8_t> u2b;
     std::call_once(tables_once, [&]() { build_gpt2_byte_tables(b2u, u2b); });
 
-    // Match special control tokens (Qwen4 & MiniCPM5 chat/thinking/tool tokens) verbatim when parse_special is enabled!
+    // Match special control tokens (Qwen, GLM-4.7, MiniCPM5, Llama-3, Gemma, DeepSeek, Harmony) verbatim when parse_special is enabled!
     static const char * kSpecials[] = {
         "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>",
-        "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>"
+        "<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>",
+        "[gMASK]", "<sop>", "<eop>", "<|system|>", "<|user|>", "<|assistant|>", "<|observation|>",
+        "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>",
+        "<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>", "<|end_header_id|>",
+        "<|eot_id|>", "<|eom_id|>", "<start_of_turn>", "<end_of_turn>", "<|return|>"
     };
     static const char * kTypedSpecials[] = {
         "<s>", "</s>", "<tools>", "</tools>", "<function", "</function>", "<param", "</param>"
     };
     std::vector<std::pair<std::string, int32_t>> specials;
+    std::unordered_set<int32_t> added_sp;
     if (parse_special) {
         for (const char * sp : kSpecials) {
             auto it = token_to_id.find(sp);
-            if (it != token_to_id.end()) specials.emplace_back(sp, it->second);
+            if (it != token_to_id.end() && added_sp.insert(it->second).second) {
+                specials.emplace_back(sp, it->second);
+            }
         }
         for (const char * sp : kTypedSpecials) {
             auto it = token_to_id.find(sp);
             if (it != token_to_id.end() &&
                 (size_t) it->second < token_is_special.size() &&
-                token_is_special[(size_t) it->second] != 0) {
+                token_is_special[(size_t) it->second] != 0 &&
+                added_sp.insert(it->second).second) {
                 specials.emplace_back(sp, it->second);
+            }
+        }
+        for (size_t id = 0; id < token_is_special.size() && id < id_to_token.size(); ++id) {
+            if (token_is_special[id] == 0) continue;
+            const std::string & s = id_to_token[id];
+            if (s.size() < 2) continue;
+            if (s.find("reserved") != std::string::npos || s.find("unused") != std::string::npos ||
+                s.find("extra_id") != std::string::npos) continue;
+            if (added_sp.insert((int32_t) id).second) {
+                specials.emplace_back(s, (int32_t) id);
             }
         }
     }
 
     auto encode_plain = [&](const std::string & seg) {
         if (seg.empty()) return;
-        // Encode byte-level GPT-2 BPE word-by-word (grouping indentation spaces & newlines cleanly).
         std::vector<std::string> chunks;
-        size_t i = 0;
-        while (i < seg.size()) {
-            size_t j = i + 1;
-            if (seg[i] == '\n' || seg[i] == '\r') {
-                while (j < seg.size() && (seg[j] == '\n' || seg[j] == '\r')) ++j;
-            } else if (seg[i] == ' ' && j < seg.size() && seg[j] == ' ') {
-                while (j < seg.size() && seg[j] == ' ') ++j;
-                // Keep final space attached to the following word (matching GPT-2/Qwen BPE) when not at EOL.
-                if (j < seg.size() && seg[j] != '\n' && seg[j] != '\r' && (j - i) > 1) --j;
-            } else {
-                while (j < seg.size() && seg[j] != ' ' && seg[j] != '\n' && seg[j] != '\r') ++j;
+        if (is_byte_level) {
+            // Exact cl100k_base / Llama-3 / Qwen / GLM-4.7 UTF-8 BPE pre-tokenizer:
+            // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+            struct CpSpan { uint32_t cp; size_t beg; size_t end; };
+            std::vector<CpSpan> cps;
+            cps.reserve(seg.size());
+            for (size_t i = 0; i < seg.size(); ) {
+                const uint8_t b0 = (uint8_t) seg[i];
+                uint32_t cp = b0;
+                size_t len = 1;
+                if ((b0 & 0xE0u) == 0xC0u && i + 1 < seg.size()) {
+                    cp = ((uint32_t) (b0 & 0x1Fu) << 6) | ((uint8_t) seg[i + 1] & 0x3Fu);
+                    len = 2;
+                } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < seg.size()) {
+                    cp = ((uint32_t) (b0 & 0x0Fu) << 12) | (((uint8_t) seg[i + 1] & 0x3Fu) << 6) | ((uint8_t) seg[i + 2] & 0x3Fu);
+                    len = 3;
+                } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < seg.size()) {
+                    cp = ((uint32_t) (b0 & 0x07u) << 18) | (((uint8_t) seg[i + 1] & 0x3Fu) << 12) |
+                         (((uint8_t) seg[i + 2] & 0x3Fu) << 6) | ((uint8_t) seg[i + 3] & 0x3Fu);
+                    len = 4;
+                }
+                cps.push_back({ cp, i, i + len });
+                i += len;
             }
-            chunks.push_back(seg.substr(i, j - i));
-            i = j;
+            auto is_nl = [](uint32_t c) -> bool { return c == '\n' || c == '\r'; };
+            auto is_ws = [](uint32_t c) -> bool {
+                return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' ||
+                       c == 0xA0u || c == 0x1680u || (c >= 0x2000u && c <= 0x200Au) ||
+                       c == 0x2028u || c == 0x2029u || c == 0x202Fu || c == 0x205Fu || c == 0x3000u;
+            };
+            auto is_dig = [](uint32_t c) -> bool { return c >= '0' && c <= '9'; };
+            auto is_let = [](uint32_t c) -> bool {
+                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return true;
+                if (c < 128u) return false;
+                if ((c >= 0xC0u && c <= 0x24Fu && c != 0xD7u && c != 0xF7u) ||
+                    (c >= 0x370u && c <= 0x1FFFu) ||
+                    (c >= 0x3040u && c <= 0x30FFu) ||
+                    (c >= 0x3400u && c <= 0x9FFFu) ||
+                    (c >= 0xAC00u && c <= 0xD7AFu) ||
+                    (c >= 0xF900u && c <= 0xFAFFu) ||
+                    (c >= 0x20000u && c <= 0x2FFFFu)) return true;
+                return false;
+            };
+            auto tolower_ascii = [](uint32_t c) -> uint32_t {
+                return (c >= 'A' && c <= 'Z') ? (c + 32u) : c;
+            };
+
+            const size_t N = cps.size();
+            size_t i = 0;
+            while (i < N) {
+                size_t j = i;
+                // 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+                if (cps[i].cp == '\'' && i + 1 < N) {
+                    const uint32_t c1 = tolower_ascii(cps[i + 1].cp);
+                    const uint32_t c2 = (i + 2 < N) ? tolower_ascii(cps[i + 2].cp) : 0u;
+                    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+                        j = i + 2;
+                    } else if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                        j = i + 3;
+                    }
+                }
+                // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+                if (j == i) {
+                    if (is_let(cps[i].cp)) {
+                        j = i + 1;
+                        while (j < N && is_let(cps[j].cp)) ++j;
+                    } else if (!is_nl(cps[i].cp) && !is_dig(cps[i].cp) && i + 1 < N && is_let(cps[i + 1].cp)) {
+                        j = i + 2;
+                        while (j < N && is_let(cps[j].cp)) ++j;
+                    }
+                }
+                // 3. \p{N}{1,3}
+                if (j == i && is_dig(cps[i].cp)) {
+                    j = i + 1;
+                    while (j < N && j < i + 3 && is_dig(cps[j].cp)) ++j;
+                }
+                // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
+                if (j == i) {
+                    size_t k = i;
+                    if (cps[k].cp == ' ' && k + 1 < N && !is_ws(cps[k + 1].cp) && !is_let(cps[k + 1].cp) && !is_dig(cps[k + 1].cp)) {
+                        ++k;
+                    }
+                    if (!is_ws(cps[k].cp) && !is_let(cps[k].cp) && !is_dig(cps[k].cp)) {
+                        j = k + 1;
+                        while (j < N && !is_ws(cps[j].cp) && !is_let(cps[j].cp) && !is_dig(cps[j].cp)) ++j;
+                        while (j < N && is_nl(cps[j].cp)) ++j;
+                    }
+                }
+                // 5. \s*[\r\n]+  |  6. \s+(?!\S)  |  7. \s+
+                if (j == i && is_ws(cps[i].cp)) {
+                    size_t k = i;
+                    size_t last_nl = N;
+                    while (k < N && is_ws(cps[k].cp)) {
+                        if (is_nl(cps[k].cp)) last_nl = k;
+                        ++k;
+                    }
+                    if (last_nl != N) {
+                        j = last_nl + 1; // \s*[\r\n]+
+                    } else if (k < N && (k - i) > 1) {
+                        j = k - 1; // \s+(?!\S) leaves last space for the following token
+                    } else {
+                        j = k; // \s+
+                    }
+                }
+                if (j == i) j = i + 1;
+                chunks.push_back(seg.substr(cps[i].beg, cps[j - 1].end - cps[i].beg));
+                i = j;
+            }
+        } else {
+            size_t i = 0;
+            while (i < seg.size()) {
+                size_t j = i + 1;
+                while (j < seg.size() && seg[j] != ' ' && seg[j] != '\n' && seg[j] != '\r') ++j;
+                chunks.push_back(seg.substr(i, j - i));
+                i = j;
+            }
         }
 
         for (const std::string & ch : chunks) {
@@ -470,7 +589,51 @@ std::string map_hf_tensor_name(const std::string & hf_in) {
     if (rest == "mlp.shared_expert.down_proj.weight" ||
         rest == "mlp.shared_experts.down_proj.weight") return bp + "ffn_down_shexp.weight";
     if (rest == "mlp.shared_expert_gate.weight")       return bp + "ffn_gate_inp_shexp.weight";
+    // Built-in MTP (NextN) prediction layer weights (DeepSeek-V3 / GLM-4.7-Flash)
+    if (rest == "eh_proj.weight")                      return bp + "nextn.eh_proj.weight";
+    if (rest == "enorm.weight")                        return bp + "nextn.enorm.weight";
+    if (rest == "hnorm.weight")                        return bp + "nextn.hnorm.weight";
+    if (rest == "shared_head.norm.weight")             return bp + "nextn.shared_head_norm.weight";
+    if (rest == "shared_head.head.weight")             return bp + "nextn.shared_head.weight";
+    if (rest == "embed_tokens.weight")                 return bp + "nextn.embed_tokens.weight";
     return "";
+}
+
+// Parse per-expert HF MoE tensor names (e.g. model.layers.L.mlp.experts.E.gate_proj.weight
+// or Mixtral model.layers.L.block_sparse_moe.experts.E.w1.weight) for virtual 3D stacking.
+static bool parse_hf_per_expert_name(const std::string & hf_in,
+                                     int & out_layer, int & out_exp, std::string & out_kind) {
+    std::string hf = hf_in;
+    if (hf.rfind("language_model.", 0) == 0) hf = hf.substr(15);
+    const std::string pfx = "model.layers.";
+    if (hf.rfind(pfx, 0) != 0) return false;
+    size_t dot = hf.find('.', pfx.size());
+    if (dot == std::string::npos) return false;
+    const std::string lstr = hf.substr(pfx.size(), dot - pfx.size());
+    if (lstr.empty()) return false;
+    for (char c : lstr) if (c < '0' || c > '9') return false;
+    const std::string rest = hf.substr(dot + 1);
+
+    std::string epfx;
+    if (rest.rfind("mlp.experts.", 0) == 0) epfx = "mlp.experts.";
+    else if (rest.rfind("block_sparse_moe.experts.", 0) == 0) epfx = "block_sparse_moe.experts.";
+    else return false;
+
+    size_t edot = rest.find('.', epfx.size());
+    if (edot == std::string::npos) return false;
+    const std::string estr = rest.substr(epfx.size(), edot - epfx.size());
+    if (estr.empty()) return false;
+    for (char c : estr) if (c < '0' || c > '9') return false;
+    const std::string tail = rest.substr(edot + 1);
+
+    if (tail == "gate_proj.weight" || tail == "w1.weight") out_kind = "ffn_gate_exps.weight";
+    else if (tail == "up_proj.weight" || tail == "w3.weight") out_kind = "ffn_up_exps.weight";
+    else if (tail == "down_proj.weight" || tail == "w2.weight") out_kind = "ffn_down_exps.weight";
+    else return false;
+
+    out_layer = std::atoi(lstr.c_str());
+    out_exp   = std::atoi(estr.c_str());
+    return true;
 }
 
 std::vector<uint8_t> pack_string_list_blob(const std::vector<std::string> & list) {
@@ -609,6 +772,11 @@ std::string serialize_model_config_json(const ModelConfig & c, bool tok_byte_lev
     }
     j.set("bos_token_id", Json::make_int(c.bos_token_id));
     j.set("eos_token_id", Json::make_int(c.eos_token_id));
+    if (!c.extra_eos_token_ids.empty()) {
+        Json a = Json::make_arr();
+        for (int32_t eid : c.extra_eos_token_ids) a.arr.push_back(Json::make_int(eid));
+        j.set("extra_eos_token_ids", std::move(a));
+    }
     j.set("pad_token_id", Json::make_int(c.pad_token_id));
     j.set("add_bos", Json::make_bool(c.add_bos));
     j.set("has_attn_gate", Json::make_bool(c.has_attn_gate));
@@ -726,6 +894,11 @@ bool deserialize_model_config_json(const std::string & json_str, ModelConfig & c
     }
     c.bos_token_id        = (int32_t) j.int_or("bos_token_id", -1);
     c.eos_token_id        = (int32_t) j.int_or("eos_token_id", -1);
+    if (const Json * a = j.get("extra_eos_token_ids"); a && a->is_arr()) {
+        for (const auto & el : a->arr) {
+            if (el.is_num()) c.extra_eos_token_ids.push_back((int32_t) el.ival);
+        }
+    }
     c.pad_token_id        = (int32_t) j.int_or("pad_token_id", -1);
     c.add_bos             = j.bool_or("add_bos", false);
     c.has_attn_gate       = j.bool_or("has_attn_gate", false);
@@ -841,7 +1014,8 @@ bool parse_hf_config_json_str(const std::string & raw, ModelConfig & cfg) {
     cfg.architecture   = j.str_or("model_type", root.str_or("model_type", "llama"));
     cfg.name           = root.str_or("_name_or_path", j.str_or("_name_or_path", cfg.architecture));
     cfg.n_layer        = (uint32_t) j.int_or("num_hidden_layers", 0);
-    cfg.n_layer_all    = cfg.n_layer;
+    cfg.n_layer_nextn  = (uint32_t) j.int_or("num_nextn_predict_layers", 0);
+    cfg.n_layer_all    = cfg.n_layer + cfg.n_layer_nextn;
     cfg.n_vocab        = (uint32_t) j.int_or("vocab_size", root.int_or("vocab_size", 0));
     cfg.n_embd         = (uint32_t) j.int_or("hidden_size", 0);
     cfg.n_ff           = (uint32_t) j.int_or("intermediate_size", 0);
@@ -921,10 +1095,11 @@ bool parse_hf_config_json_str(const std::string & raw, ModelConfig & cfg) {
         cfg.head_dim_k = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim;
         cfg.head_dim_v = (cfg.v_head_dim > 0) ? cfg.v_head_dim : cfg.qk_nope_head_dim;
         cfg.rope_dim   = cfg.qk_rope_head_dim;
-        // DeepSeek-V2/V3/R1 & HY4 MLA rotate q_pe/k_pe with interleaved pairs unless disabled
+        // DeepSeek-V2/V3/R1, Kimi-K2, & GLM-4.7 MLA rotate q_pe/k_pe with interleaved pairs unless disabled
         if (cfg.architecture == "deepseek_v2" || cfg.architecture == "deepseek_v3" ||
-            cfg.architecture == "deepseek2" || cfg.architecture == "kimi_k2") {
-            cfg.rope_interleaved = true;
+            cfg.architecture == "deepseek2" || cfg.architecture == "kimi_k2" ||
+            cfg.architecture == "glm4_moe_lite" || cfg.architecture == "glm4_moe") {
+            cfg.rope_interleaved = j.bool_or("rope_interleave", true);
         }
     }
 
@@ -950,14 +1125,26 @@ bool parse_hf_config_json_str(const std::string & raw, ModelConfig & cfg) {
     cfg.moe_norm_topk_prob        = j.bool_or("norm_topk_prob", true);
     const bool is_hy4 = (cfg.architecture == "hy_v4" || cfg.architecture == "hy_v4_vl" ||
                          cfg.architecture == "hy_v4_flash" || cfg.architecture == "hy_v3");
+    const bool is_glm_moe = (cfg.architecture == "glm4_moe_lite" || cfg.architecture == "glm4_moe");
     cfg.moe_use_sigmoid = (j.str_or("scoring_func", "") == "sigmoid") ||
-                          j.bool_or("moe_router_use_sigmoid", false) || is_hy4;
+                          (j.str_or("topk_method", "") == "noaux_tc") ||
+                          j.bool_or("moe_router_use_sigmoid", false) || is_hy4 || is_glm_moe;
 
     cfg.tied_embeddings = j.bool_or("tie_word_embeddings", root.bool_or("tie_word_embeddings", false));
     cfg.bos_token_id    = (int32_t) j.int_or("bos_token_id", root.int_or("bos_token_id", -1));
+    cfg.pad_token_id    = (int32_t) j.int_or("pad_token_id", root.int_or("pad_token_id", -1));
+    cfg.extra_eos_token_ids.clear();
     if (const Json * eos = j.get("eos_token_id") ? j.get("eos_token_id") : root.get("eos_token_id")) {
-        if (eos->is_num()) cfg.eos_token_id = (int32_t) eos->ival;
-        else if (eos->is_arr() && !eos->arr.empty() && eos->arr[0].is_num()) cfg.eos_token_id = (int32_t) eos->arr[0].ival;
+        if (eos->is_num()) {
+            cfg.eos_token_id = (int32_t) eos->ival;
+        } else if (eos->is_arr() && !eos->arr.empty()) {
+            for (const auto & el : eos->arr) {
+                if (!el.is_num()) continue;
+                const int32_t eid = (int32_t) el.ival;
+                if (cfg.eos_token_id < 0) cfg.eos_token_id = eid;
+                else if (eid != cfg.eos_token_id) cfg.extra_eos_token_ids.push_back(eid);
+            }
+        }
     }
 
     // Per-layer sliding window flags (swa_pattern on HY4-flash, layer_types on Gemma3/Mistral, or sliding_window_pattern)
@@ -1109,6 +1296,17 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
     Json tensor_meta_obj;
     bool has_tensor_meta = false;
 
+    struct PendingExpertItem {
+        int         exp_idx   = 0;
+        int         shard_idx = 0;
+        uint64_t    abs_off   = 0;
+        size_t      nbytes    = 0;
+        TensorType  type      = TensorType::UNKNOWN;
+        int64_t     ne0       = 0;
+        int64_t     ne1       = 0;
+    };
+    std::unordered_map<std::string, std::vector<PendingExpertItem>> pending_experts;
+
     for (size_t si = 0; si < shard_paths.size(); ++si) {
         ShardFile sf;
         sf.path = shard_paths[si];
@@ -1205,7 +1403,27 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
                     }
                 }
             } else {
-                // Standard HF safetensors: map tensor name + reverse PyTorch shape to GGML ne[0..3].
+                // Standard HF safetensors: collect per-expert MoE weights for virtual 3D stacking,
+                // or map standard tensor name + reverse PyTorch shape to GGML ne[0..3].
+                int pe_layer = -1, pe_exp = -1;
+                std::string pe_kind;
+                if (parse_hf_per_expert_name(tname, pe_layer, pe_exp, pe_kind)) {
+                    const TensorType pt = safetensors_dtype_to_type(entry.str_or("dtype"));
+                    const Json * shp = entry.get("shape");
+                    if (pt != TensorType::UNKNOWN && shp && shp->is_arr() && shp->arr.size() == 2) {
+                        const std::string key = "blk." + std::to_string(pe_layer) + "." + pe_kind;
+                        PendingExpertItem pe;
+                        pe.exp_idx   = pe_exp;
+                        pe.shard_idx = (int) si;
+                        pe.abs_off   = shard_data_off + rel_beg;
+                        pe.nbytes    = (size_t) (rel_end - rel_beg);
+                        pe.type      = pt;
+                        pe.ne0       = shp->arr[1].ival; // K (row length)
+                        pe.ne1       = shp->arr[0].ival; // M (num rows)
+                        pending_experts[key].push_back(pe);
+                        continue;
+                    }
+                }
                 std::string mapped = map_hf_tensor_name(tname);
                 if (!mapped.empty()) ti.name = mapped;
                 ti.type = safetensors_dtype_to_type(entry.str_or("dtype"));
@@ -1217,6 +1435,49 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
 
             tensor_index_[ti.name] = tensors_.size();
             tensors_.push_back(std::move(ti));
+        }
+    }
+
+    // Assemble virtually stacked 3D MoE expert tensors [K, M, n_experts] in deterministic name order!
+    if (!pending_experts.empty()) {
+        std::vector<std::string> pkeys;
+        pkeys.reserve(pending_experts.size());
+        for (const auto & kv : pending_experts) pkeys.push_back(kv.first);
+        std::sort(pkeys.begin(), pkeys.end());
+        for (const std::string & key : pkeys) {
+            auto & vec = pending_experts[key];
+            std::sort(vec.begin(), vec.end(),
+                      [](const PendingExpertItem & a, const PendingExpertItem & b) { return a.exp_idx < b.exp_idx; });
+            if (vec.empty()) continue;
+            bool contig = true;
+            const TensorType tt = vec[0].type;
+            const int64_t ne0 = vec[0].ne0, ne1 = vec[0].ne1;
+            const size_t  eb  = vec[0].nbytes;
+            for (size_t e = 0; e < vec.size(); ++e) {
+                if (vec[e].exp_idx != (int) e || vec[e].type != tt ||
+                    vec[e].ne0 != ne0 || vec[e].ne1 != ne1 || vec[e].nbytes != eb) {
+                    contig = false;
+                    break;
+                }
+            }
+            if (!contig) continue;
+            GgufTensorInfo vti;
+            vti.name           = key;
+            vti.type           = tt;
+            vti.n_dims         = 3;
+            vti.ne[0]          = ne0;
+            vti.ne[1]          = ne1;
+            vti.ne[2]          = (int64_t) vec.size();
+            vti.ne[3]          = 1;
+            vti.nbytes         = vec.size() * eb;
+            vti.shard_idx      = -1;
+            vti.is_preswizzled = false;
+            vti.virtual_slices.reserve(vec.size());
+            for (const auto & item : vec) {
+                vti.virtual_slices.push_back({ item.shard_idx, item.abs_off, item.nbytes });
+            }
+            tensor_index_[vti.name] = tensors_.size();
+            tensors_.push_back(std::move(vti));
         }
     }
 
@@ -1647,6 +1908,7 @@ const GgufTensorInfo * GgufFile::find_tensor(const std::string & name) const {
 }
 
 const void * GgufFile::mapped_ptr(const GgufTensorInfo & ti) const {
+    if (!ti.virtual_slices.empty()) return nullptr;
     if (ti.shard_idx < 0 || (size_t) ti.shard_idx >= shards_.size()) return nullptr;
     const auto & s = shards_[(size_t) ti.shard_idx];
     if (!s.mmap_base || ti.abs_offset + ti.nbytes > s.map_len) return nullptr;
@@ -1672,6 +1934,26 @@ bool GgufFile::read_slice(uint64_t abs_off, void * dst, size_t nbytes, int shard
 
 bool GgufFile::read_tensor_slice(const GgufTensorInfo & ti, uint64_t rel_off, void * dst, size_t nbytes) const {
     if (rel_off + nbytes > ti.nbytes) return false;
+    if (!ti.virtual_slices.empty()) {
+        uint8_t * out = (uint8_t *) dst;
+        uint64_t cur = 0;
+        uint64_t want_beg = rel_off;
+        uint64_t want_end = rel_off + nbytes;
+        for (const auto & sl : ti.virtual_slices) {
+            const uint64_t sl_beg = cur;
+            const uint64_t sl_end = cur + sl.nbytes;
+            cur = sl_end;
+            if (sl_end <= want_beg) continue;
+            if (sl_beg >= want_end) break;
+            const uint64_t copy_beg = std::max(want_beg, sl_beg);
+            const uint64_t copy_end = std::min(want_end, sl_end);
+            const size_t   len      = (size_t) (copy_end - copy_beg);
+            if (!read_slice(sl.abs_offset + (copy_beg - sl_beg), out + (copy_beg - want_beg), len, sl.shard_idx)) {
+                return false;
+            }
+        }
+        return true;
+    }
     return read_slice(ti.abs_offset + rel_off, dst, nbytes, ti.shard_idx);
 }
 
