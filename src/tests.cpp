@@ -3724,7 +3724,7 @@ bool test_wave3_wave4_batch_invariance(int dev) {
     if (hipStreamCreate(&st) != hipSuccess) return false;
     KernelContext kctx;
     if (!kctx.init(dev, 64ull * 1024 * 1024, 36ull * 1024 * 1024, st, false)) { (void) hipStreamDestroy(st); return false; }
-    if (!kctx.init_moe(128, 256, 9, 512, 128)) { kctx.destroy(); (void) hipStreamDestroy(st); return false; }
+    if (!kctx.init_moe(128, 256, 9, 512, 256)) { kctx.destroy(); (void) hipStreamDestroy(st); return false; }
     kctx.batch_invariant = true;
 
     std::mt19937 rng(20261213u);
@@ -3752,6 +3752,31 @@ bool test_wave3_wave4_batch_invariance(int dev) {
         (void) hipMalloc(&dt.ptr, sw.size());
         (void) hipMemcpy(dt.ptr, sw.data(), sw.size(), hipMemcpyHostToDevice);
         dt.type = TensorType::Q4_0_ROCMI4; dt.layout = WeightLayout::AMD_TILE16_SWIZ; dt.tier = MemoryTier::VRAM;
+        dt.device_id = dev; dt.ne[0] = K; dt.ne[1] = M; dt.ne[2] = planes; dt.ne[3] = 1;
+        dt.nbytes = sw.size(); dt.tensor_scale = 0.25f;
+        return dt;
+    };
+
+    auto make_q4t_swiz = [&](int64_t M, int64_t K, int64_t planes) -> DeviceTensor {
+        const size_t rb = row_nbytes(TensorType::Q4_T_ROCMFPX, K);
+        std::vector<uint8_t> raw((size_t) (planes * M) * rb);
+        for (auto & b : raw) b = (uint8_t) bd(rng);
+        const int64_t nb = K / 256;
+        for (int64_t r = 0; r < planes * M; ++r)
+            for (int64_t bk = 0; bk < nb; ++bk) {
+                uint32_t * w = (uint32_t *) (raw.data() + ((size_t) r * (size_t) nb + (size_t) bk) * 132u);
+                w[0] = (w[0] & 0xFFFF0000u) | 0x2C00u; // fp16 scale = 0.0625
+            }
+        const int64_t M_pad = ((M + 15) / 16) * 16;
+        std::vector<uint8_t> sw((size_t) (planes * M_pad) * rb, 0);
+        const size_t pb = (size_t) M * rb;
+        const size_t sw_pb = (size_t) M_pad * rb;
+        for (int64_t p = 0; p < planes; ++p)
+            MemoryManager::preswizzle_tile16(raw.data() + (size_t) p * pb, sw.data() + (size_t) p * sw_pb, TensorType::Q4_T_ROCMFPX, M, K);
+        DeviceTensor dt{};
+        (void) hipMalloc(&dt.ptr, sw.size());
+        (void) hipMemcpy(dt.ptr, sw.data(), sw.size(), hipMemcpyHostToDevice);
+        dt.type = TensorType::Q4_T_ROCMFPX; dt.layout = WeightLayout::AMD_TILE16_SWIZ; dt.tier = MemoryTier::VRAM;
         dt.device_id = dev; dt.ne[0] = K; dt.ne[1] = M; dt.ne[2] = planes; dt.ne[3] = 1;
         dt.nbytes = sw.size(); dt.tensor_scale = 0.25f;
         return dt;
@@ -3809,7 +3834,7 @@ bool test_wave3_wave4_batch_invariance(int dev) {
             (void) hipMemcpyAsync(got.data(), dy, got.size() * 4, hipMemcpyDeviceToHost, st);
             (void) hipStreamSynchronize(st);
             if (!check_eq(got, ref_all, B * (int) M)) {
-                std::fprintf(stderr, "    [FAIL] %s diverged at B=%d!\n", tag, B);
+                for (int ii=0; ii<B*(int)M; ++ii) if (got[ii]!=ref_all[ii]) { std::fprintf(stderr, "    [FAIL] %s diverged at B=%d! first tok=%d row=%d got=%.8f ref=%.8f diff=%.2e\n", tag, B, ii/(int)M, ii%(int)M, got[ii], ref_all[ii], got[ii]-ref_all[ii]); break; }
                 ok_l = false;
             }
         }
@@ -3818,7 +3843,9 @@ bool test_wave3_wave4_batch_invariance(int dev) {
 
     DeviceTensor W_q4_2k  = make_q4_swiz(2048,  K_lin, 1);
     DeviceTensor W_q4_12k = make_q4_swiz(12288, K_lin, 1);
-    DeviceTensor W_q6k    = make_q6k_swiz(65536, K_lin);
+    DeviceTensor W_q6k_512 = make_q6k_swiz(512,  512);
+    DeviceTensor W_q6k_2k  = make_q6k_swiz(2048, 512);
+    DeviceTensor W_q6k     = make_q6k_swiz(65536, K_lin);
     std::vector<float> h_wf32((size_t) (256 * K_lin));
     for (float & v : h_wf32) v = ud(rng) * 0.25f;
     DeviceTensor W_f32{}; W_f32.type = TensorType::F32; W_f32.layout = WeightLayout::GGUF_ROW_MAJOR;
@@ -3834,12 +3861,15 @@ bool test_wave3_wave4_batch_invariance(int dev) {
     (void) hipMalloc(&W_bf16.ptr, h_wbf16.size() * 2);
     (void) hipMemcpy(W_bf16.ptr, h_wbf16.data(), h_wbf16.size() * 2, hipMemcpyHostToDevice);
 
-    const bool ok_q4_2k  = test_linear_inv(W_q4_2k,  K_lin, "Q4_I4_M2048");
-    const bool ok_q4_12k = test_linear_inv(W_q4_12k, K_lin, "Q4_I4_M12288");
-    const bool ok_q6k    = test_linear_inv(W_q6k,    K_lin, "Q6K_M65536");
-    const bool ok_f32    = test_linear_inv(W_f32,    K_lin, "F32_M256");
-    const bool ok_bf16   = test_linear_inv(W_bf16,   K_lin, "BF16_M2048");
-    (void) hipFree(W_q4_2k.ptr); (void) hipFree(W_q4_12k.ptr); (void) hipFree(W_q6k.ptr);
+    const bool ok_q4_2k  = test_linear_inv(W_q4_2k,   K_lin, "Q4_I4_M2048");
+    const bool ok_q4_12k = test_linear_inv(W_q4_12k,  K_lin, "Q4_I4_M12288");
+    const bool ok_q6k512 = test_linear_inv(W_q6k_512, 512,   "Q6K_M512");
+    const bool ok_q6k2k  = test_linear_inv(W_q6k_2k,  512,   "Q6K_M2048");
+    const bool ok_q6k    = test_linear_inv(W_q6k,     K_lin, "Q6K_M65536") && ok_q6k512 && ok_q6k2k;
+    const bool ok_f32    = test_linear_inv(W_f32,     K_lin, "F32_M256");
+    const bool ok_bf16   = test_linear_inv(W_bf16,    K_lin, "BF16_M2048");
+    (void) hipFree(W_q4_2k.ptr); (void) hipFree(W_q4_12k.ptr);
+    (void) hipFree(W_q6k_512.ptr); (void) hipFree(W_q6k_2k.ptr); (void) hipFree(W_q6k.ptr);
     (void) hipFree(W_f32.ptr); (void) hipFree(W_bf16.ptr);
 
     // 2. launch_hc_mix_fast + launch_linear_splitk_hc_combine (d_model=2048, hc=4, lr_dim=256)
@@ -3969,6 +3999,37 @@ bool test_wave3_wave4_batch_invariance(int dev) {
     }
     (void) hipFree(Wg_e.ptr); (void) hipFree(Wu_e.ptr); (void) hipFree(Wd_e.ptr);
     (void) hipFree(Wg_s.ptr); (void) hipFree(Wu_s.ptr); (void) hipFree(Wd_s.ptr);
+
+    // 4b. Wave 5A: Compact Grouped Trellis MoE (Q4_T_ROCMFPX, 0-ULP B=1..63!)
+    {
+        const int64_t Dff_t = 256;
+        DeviceTensor Wgt_e = make_q4t_swiz(Dff_t, Dm_m, E_m);
+        DeviceTensor Wut_e = make_q4t_swiz(Dff_t, Dm_m, E_m);
+        DeviceTensor Wdt_e = make_q4t_swiz(Dm_m, Dff_t, E_m);
+        DeviceTensor Wgt_s = make_q4t_swiz(Dff_t, Dm_m, 1);
+        DeviceTensor Wut_s = make_q4t_swiz(Dff_t, Dm_m, 1);
+        DeviceTensor Wdt_s = make_q4t_swiz(Dm_m, Dff_t, 1);
+        std::vector<float> ref_moe_t((size_t) (B_max * Dm_m));
+        for (int b = 0; b < B_max; ++b) {
+            (void) launch_moe_ffn(kctx, W_rt, Wgt_e, Wut_e, Wdt_e, dx + (size_t) b * Dm_m, dy, 1, E_m, Ku_m,
+                                  nullptr, nullptr, true, st, false);
+            (void) hipMemcpyAsync(ref_moe_t.data() + (size_t) b * Dm_m, dy, (size_t) Dm_m * 4, hipMemcpyDeviceToHost, st);
+        }
+        (void) hipStreamSynchronize(st);
+        for (int B : Bs) {
+            (void) launch_moe_ffn(kctx, W_rt, Wgt_e, Wut_e, Wdt_e, dx, dy, B, E_m, Ku_m,
+                                  nullptr, nullptr, true, st, false);
+            std::vector<float> gm((size_t) (B * Dm_m));
+            (void) hipMemcpyAsync(gm.data(), dy, gm.size() * 4, hipMemcpyDeviceToHost, st);
+            (void) hipStreamSynchronize(st);
+            if (!check_eq(gm, ref_moe_t, B * (int) Dm_m)) {
+                std::fprintf(stderr, "    [FAIL] CompactMoE-Q4T diverged at B=%d!\n", B);
+                ok_moe = false;
+            }
+        }
+        (void) hipFree(Wgt_e.ptr); (void) hipFree(Wut_e.ptr); (void) hipFree(Wdt_e.ptr);
+        (void) hipFree(Wgt_s.ptr); (void) hipFree(Wut_s.ptr); (void) hipFree(Wdt_s.ptr);
+    }
     (void) hipFree(W_rt.ptr); (void) hipFree(d_rs);
 
     // 5. launch_flash_attention (F16 + Q8_0, kv_len=4354, n_head=16, n_head_kv=2, head_dim=256)

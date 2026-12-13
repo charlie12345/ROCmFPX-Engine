@@ -594,13 +594,24 @@ private:
         bool full_sync_needed = true;
     };
 
+    struct PrefillSeg {
+        int  slot_id     = -1;
+        int  tok_off     = 0;
+        int  pos_start   = 0;
+        int  len         = 0;
+        bool want_logits = false;
+    };
+
     struct BatchContext {
-        bool        is_paged_prefill = false;
-        bool        is_paged_decode  = false;
-        int         single_slot_id   = -1;
-        int         B                = 0;
-        const int * slot_ids         = nullptr;
-        const int * positions        = nullptr;
+        bool               is_paged_prefill  = false;
+        bool               is_paged_decode   = false;
+        bool               is_packed_prefill = false; // Wave 5B: 0-ULP bit-exact packed multi-prompt prefill!
+        int                single_slot_id    = -1;
+        int                B                 = 0;
+        const int *        slot_ids          = nullptr;
+        const int *        positions         = nullptr;
+        int                n_segs            = 0;
+        const PrefillSeg * segs              = nullptr;
     };
 
     struct SlotMeta {

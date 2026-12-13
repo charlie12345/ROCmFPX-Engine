@@ -284,7 +284,9 @@ bool launch_gdn_conv1d_step_t1(KernelContext & kctx,
                                const float * g_in, const float * beta_in,
                                float * ssm_state, float * out,
                                int64_t n_k_heads, int64_t n_v_heads, int64_t head_dim,
-                               int64_t d_conv, int64_t qkv_stride, float eps, hipStream_t stream);
+                               int64_t d_conv, int64_t qkv_stride, float eps, hipStream_t stream,
+                               const float * w_ssm_norm = nullptr, const float * z_in = nullptr,
+                               bool use_sigmoid_gate = false, bool fuse_norm_q8 = false);
 // Fused Prefill Conv1D (d_conv=4) + SiLU + Q/K L2-Norm + WY Pack + WMMA Chunked GDN (ZERO d_conv_out DRAM!)
 bool launch_gdn_conv1d_wy_prefill(KernelContext & kctx,
                                   const float * qkv_mixed, const float * conv_w, float * conv_state,

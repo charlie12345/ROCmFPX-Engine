@@ -272,6 +272,45 @@ With automatic **Asymmetric TP MoE Sharding** (`--tp-split auto`, 64-aligned per
   - `k_gemm_f32_lds_t16` (8-warp LDS-shared F32 router, `40×`): `0.85 ms/step` (down from `1.93 ms`).
   - `k_flash_attention_gqa_splitkv_paged<8, true>` + reduce + `k_rope_kv_store_paged` (`10×`): `0.84 ms/step` total.
 
+---
+
+### 9D. Wave 5 — Compact Trellis MoE, Zero-Shuffle `Q6_K` WMMA, 0-ULP Packed Multi-Prompt Prefill & Fused `C=1` GDN+Norm (`1× R9700`, Stock 300 W TDP)
+
+100% original MIT ROCmFPX kernels & scheduler upgrades verified with:
+- **Register Spill Audit (`llvm-readelf --notes` on unbundled `gfx1201` fatbin)**: **`TOTAL_KERNELS=618 SPILLED=0`** (`0 B` private scratch across all 618 compiled `gfx1201` kernels).
+- **Self-Test Suite (`test-rocmfpx-engine`)**: **`18 / 18 ALL PASS`**, extended in `[TEST 18]` with `Q6K_M512`/`Q6K_M2048` and `Q4_T_ROCMFPX` CompactMoE 0-ULP batch-invariance checks (`B=1, 5, 16, 24, 32, 63`).
+- **Cross-Arch Build**: clean `hipcc` compilation across `gfx1030` (RDNA2), `gfx1100` (RDNA3), and `gfx1151` (Strix Halo / RDNA3.5).
+- **GPU Faults (`journalctl -k`)**: **`0`** amdgpu page faults / GPU resets.
+- **Wave 5C `C=1` Plain Decode (`pp128/tg128`, 3-rep median)**: **`175.13 tok/s`** (peak `175.56 tok/s`, `+2.9 tok/s` over Wave 1 `172.2 tok/s`) via last-block fused Gated RMSNorm+Q8 inside `k_gdn_conv1d_step_t1_hd128` (`-30` launches/token), zero-LDS `k_moe_router_topk_f32_shexp_t1`, and `#pragma unroll 4` in `k_moe_shexp_down_q8_hc_combine_t1`.
+- **Wave 5C Cold Prefill (`--batch 4096`, F16 KV)**: `PP4096 = 11,728.9 tok/s` · `PP8192 = 11,440.5 tok/s` · `PP16384 = 10,594.3 tok/s` · `PP32768 = 9,015.1 tok/s`.
+
+#### Live HTTP/SSE Continuous Batching (`concurrency_audit.py` Audited, `max_tokens=256`, `temperature=0`, `seed=42`)
+
+- **`Qwen4-35B-A3B-Q4_0_ROCMI4.safetensors`** (`--parallel 64 --kv-type q8_0 --ctx 4096`, 63 distinct real prompts -> **`CONCURRENCY: VALID`**, `168 / 168` exact 64-hex SHA-256):
+
+| Concurrency | Streams Exact SHA-256 | Steady Decode Rate *(latest-first)* | Audited Agg Rate *(earliest-first)* | Per-Stream Mean | TTFT p50 / p99 | Peak VRAM (`1× R9700`) |
+|---:|---:|---:|---:|---:|---:|---:|
+| **`C=1`** | **1 / 1** | `118.76 tok/s` | `118.76 tok/s` | `118.76 tok/s` | `46.6 / 46.6 ms` | `22.37 GiB` |
+| **`C=8`** | **8 / 8** | `509.05 tok/s` | `501.84 tok/s` | `62.96 tok/s` | `146 / 204 ms` | `22.78 GiB` |
+| **`C=16`** | **16 / 16** | `765.43 tok/s` | `734.05 tok/s` | `46.87 tok/s` | `313 / 382 ms` | `23.25 GiB` |
+| **`C=32`** | **32 / 32** | `1,017.71 tok/s` | `945.30 tok/s` | `31.19 tok/s` | `426 / 755 ms` | `24.23 GiB` |
+| **`C=48`** | **48 / 48** | `1,193.48 tok/s` | `1,088.87 tok/s` | `24.02 tok/s` | `669 / 1,130 ms` | `25.22 GiB` |
+| **`C=63`** | **63 / 63** | **`1,327.90 tok/s`** *(+34.9 vs W4)* | **`1,196.95 tok/s`** *(+124.4 vs W4)* | `20.16 tok/s` | **`843 / 1,471 ms`** *(1.74× faster p99)* | **`26.15 GiB`** *(5.71 GiB free)* |
+
+- **`Qwen4-35B-A3B-Q4_T_ROCMFPX-ldlq-had256.safetensors`** (`--parallel 48 --kv-type q8_0 --ctx 4096`, 48 distinct real prompts -> **`CONCURRENCY: VALID`**, `81 / 81` exact 64-hex SHA-256):
+
+| Concurrency | Streams Exact SHA-256 | Steady Decode Rate *(latest-first)* | Audited Agg Rate *(earliest-first)* | Per-Stream Mean | TTFT p50 / p99 | Peak VRAM (`1× R9700`) |
+|---:|---:|---:|---:|---:|---:|---:|
+| **`C=1`** | **1 / 1** | `87.94 tok/s` | `87.94 tok/s` | `87.94 tok/s` | `52.2 / 52.2 ms` | `22.18 GiB` |
+| **`C=32`** | **32 / 32** | **`856.71 tok/s`** *(+43.2% vs W4)* | **`795.10 tok/s`** *(+67.2% vs W4)* | `25.82 tok/s` | **`528 / 908 ms`** *(1.96× faster p99)* | `24.09 GiB` |
+| **`C=48`** | **48 / 48** | **`1,034.78 tok/s`** *(+59.4% vs W4)* | **`943.23 tok/s`** *(+87.2% vs W4)* | **`20.64 tok/s`** | **`748 / 1,324 ms`** *(2.05× faster p99)* | **`25.08 GiB`** *(6.78 GiB free)* |
+
+- **Additional Multi-Quant & Multi-Architecture Batching Checks (`--bench-concurrency`, `pp=64, tg=128`, `1× R9700`)**:
+  - **`Qwen4-35B-A3B-Q3_T_ROCMFPX-ldlq-had256`** (`--parallel 48`, `Q8_0` KV): `C=48` steady decode **`844.97 tok/s`** (`WallAgg 661.23 tok/s`, `21.10 GiB` VRAM, **`Parity(0=EXACT, last=EXACT)`**).
+  - **`MiniCPM5-15B-A2.5B-Q4_T_ROCMFPX`** (standard GQA + 160E/16A MoE, `--parallel 16`, F16 KV): `C=16` steady decode **`772.91 tok/s`** (`WallAgg 687.53 tok/s`, `11.32 GiB` VRAM, **`Parity(0=EXACT, last=EXACT)`**).
+  - **`GLM-4.7-Flash` (MLA) & `Gemma-4-26B-A4B-it` (Ring-SWA / `D=512`)**: explicit safety guard in `src/engine.cpp` cleanly warns and falls back to `--parallel 1` when `--parallel > 1` is passed.
+
+
 
 
 
