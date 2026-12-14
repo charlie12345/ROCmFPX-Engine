@@ -25,8 +25,12 @@ double now_ms() {
 } // namespace
 
 InferenceEngine::~InferenceEngine() {
+    unload();
+}
+
+void InferenceEngine::unload() {
     stop_batch_scheduler();
-    if (comm_.is_usb4_distributed() && comm_.global_rank(0) == 0 && comm_.ctrl().is_connected()) {
+    if (comm_.is_usb4_distributed() && !ranks_.empty() && comm_.global_rank(0) == 0 && comm_.ctrl().is_connected()) {
         DistCmdHeader hdr{};
         hdr.cmd = (uint32_t) DistCmdType::SHUTDOWN;
         (void) comm_.ctrl().send_cmd(hdr);
@@ -89,6 +93,56 @@ InferenceEngine::~InferenceEngine() {
         rs.kctx.destroy();
     }
     ranks_.clear();
+    slots_.clear();
+    free_pages_.clear();
+    pending_reqs_.clear();
+    ple_ssd_cache_.clear(false);
+    has_ple_cache_   = false;
+    ple_host_pinned_ = nullptr;
+    ple_host_elems_  = 0;
+    ple_tok_history_.clear();
+    cached_tokens_.clear();
+    live_kv_tokens_.clear();
+    for (int s = 0; s < RankState::MAX_PREFIX_CKPTS; ++s) {
+        ckpt_tokens_[s].clear();
+        ckpt_has_kv_[s] = false;
+        ckpt_last_used_[s] = 0;
+    }
+    cur_pos_            = 0;
+    gdn_bytes_per_slot_ = 0;
+    has_draft_gguf_     = false;
+    draft_gguf_.close();
+    gguf_.close();
+    comm_.destroy();
+    mem_.release_all();
+    {
+        std::lock_guard<std::mutex> lk(live_metrics_mtx_);
+        live_metrics_ = LiveBatchMetrics{};
+    }
+}
+
+LiveBatchMetrics InferenceEngine::batch_metrics() const {
+    LiveBatchMetrics m;
+    {
+        std::lock_guard<std::mutex> lk(live_metrics_mtx_);
+        m = live_metrics_;
+    }
+    m.parallel_slots = opts_.parallel_slots;
+    m.spec_mode      = spec_mode_name(opts_.spec.mode);
+    m.kv_type        = (opts_.kv_type == KvCacheType::Q8_0) ? "q8_0" : "f16";
+    m.device_ids     = opts_.mem.device_ids;
+    if (!ranks_.empty()) {
+        const RankState & rs0 = ranks_[0];
+        m.kv_pages_total  = rs0.num_kv_pages;
+        m.kv_tokens_total = rs0.num_kv_pages * KV_PAGE_SIZE;
+        int alloc_cnt = 0;
+        for (bool a : rs0.slot_state_alloc) {
+            if (a) ++alloc_cnt;
+        }
+        m.lazy_state_slots_alloc = alloc_cnt;
+        m.lazy_state_mib = (double) ((size_t) alloc_cnt * gdn_bytes_per_slot_) / (1024.0 * 1024.0);
+    }
+    return m;
 }
 
 void InferenceEngine::start_rank_pool(int n_ranks) {
@@ -158,6 +212,7 @@ void InferenceEngine::parallel_ranks(const std::function<void(int)> & fn) {
 }
 
 bool InferenceEngine::load(const EngineOptions & opts) {
+    unload();
     const double t0 = now_ms();
     opts_ = opts;
     dist_has_draft_ = false;
@@ -215,22 +270,20 @@ bool InferenceEngine::load(const EngineOptions & opts) {
     }
 
     opts_.parallel_slots = std::max(1, std::min(64, opts_.parallel_slots));
-    const bool paged_batch_unsupported =
-        cfg.use_mla || cfg.sliding_window > 0 || cfg.global_head_dim > 0 ||
-        cfg.use_v_norm || cfg.attn_logit_softcap > 0.0f || cfg.learnable_sink ||
-        (cfg.head_dim_k != cfg.head_dim_v);
-    if (opts_.parallel_slots > 1 && paged_batch_unsupported) {
-        std::fprintf(stderr, "rocmfpx: WARNING: --parallel %d is not yet supported for %s (MLA/SWA/heterogeneous head_dim); falling back to --parallel 1\n",
-                     opts_.parallel_slots, cfg.architecture.c_str());
-        opts_.parallel_slots = 1;
-    }
     if (opts_.parallel_slots > 1) {
-        opts_.spec.mode = SpecMode::NONE;
+        // Wave 6E: Keep lightweight zero-VRAM solo N-gram speculative decoding alive inside --parallel > 1
+        // for pure-attention models (GLM-4.7-Flash, Gemma-4, MiniCPM5, Llama, Qwen2/3) while skipping extra
+        // neural draft-model VRAM allocation so maximum KV pages stay free for concurrent streams!
+        if (cfg.ssm_inner_size > 0) {
+            opts_.spec.mode = SpecMode::NONE;
+        } else if (opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+            opts_.spec.mode = SpecMode::NGRAM;
+        }
     }
     if (opts_.max_seq_len <= 0) {
         opts_.max_seq_len = (cfg.n_ctx_train > 0) ? (int) cfg.n_ctx_train : 65536;
     }
-    const bool q8_kv_supported = (cfg.head_dim_k == 256 && (cfg.head_dim_k % 32 == 0) &&
+    const bool q8_kv_supported = (!cfg.use_mla && cfg.head_dim_k == 256 && (cfg.head_dim_k % 32 == 0) &&
                                   cfg.global_head_dim == 0 && cfg.sliding_window == 0 && !cfg.use_v_norm);
     if (opts_.kv_type_auto) {
         opts_.kv_type = (q8_kv_supported && (opts_.max_seq_len >= 262144 || opts_.parallel_slots >= 16))
@@ -861,10 +914,12 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 (void) load_opt(p + "attn_sink.weight",    lw.attn_sink, sd_bias, false);
 
                 // Compressed latent KV cache: [max_seq, kv_lora_rank + qk_rope_head_dim] in FP16 (57x smaller!)
-                const size_t mla_kv_bytes = (size_t) opts_.max_seq_len *
-                                            (size_t) (cfg.kv_lora_rank + cfg.qk_rope_head_dim) * sizeof(uint16_t);
-                rs.kv_mla[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, mla_kv_bytes);
-                if (!rs.kv_mla[il]) return false;
+                if (opts_.parallel_slots <= 1) {
+                    const size_t mla_kv_bytes = (size_t) opts_.max_seq_len *
+                                                (size_t) (cfg.kv_lora_rank + cfg.qk_rope_head_dim) * sizeof(uint16_t);
+                    rs.kv_mla[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, mla_kv_bytes);
+                    if (!rs.kv_mla[il]) return false;
+                }
             } else if (!lw.is_recurrent) {
                 const int sd_col  = tp_attn_ok ? 1 : -1;
                 const int sd_row  = tp_attn_ok ? 0 : -1;
@@ -894,7 +949,8 @@ bool InferenceEngine::load(const EngineOptions & opts) {
 
                 // Ring-buffered SWA KV cache: allocate sliding_window + max_batch_tokens slots so chunked prefill
                 // never overwrites live window entries while cutting 262K SWA VRAM by >80x!
-                if (lw.is_swa && (int64_t) cfg.sliding_window + (int64_t) opts_.max_batch_tokens < (int64_t) opts_.max_seq_len) {
+                if (opts_.parallel_slots <= 1 && lw.is_swa &&
+                    (int64_t) cfg.sliding_window + (int64_t) opts_.max_batch_tokens < (int64_t) opts_.max_seq_len) {
                     lw.kv_cap     = (int64_t) cfg.sliding_window + (int64_t) opts_.max_batch_tokens;
                     lw.kv_is_ring = true;
                 } else {
@@ -1259,8 +1315,9 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             const size_t n_sig_slots = std::max<size_t>(512, (size_t) cfg.n_layer * 4 + 32);
             const size_t sp_max_elems = ((size_t) opts_.max_batch_tokens / 2) * cfg.n_embd;
             const size_t sp_max_q8    = sp_max_elems + (sp_max_elems / 32) * sizeof(float) + 256;
-            rs.d_p2p_buf[0] = (float *) mem_.alloc_vram(rs.device_id, 16ull * cfg.n_embd * sizeof(float));
-            rs.d_p2p_buf[1] = (float *) mem_.alloc_vram(rs.device_id, 16ull * cfg.n_embd * sizeof(float));
+            const size_t p2p_tok_cap = (opts_.parallel_slots > 1) ? 64ull : 16ull;
+            rs.d_p2p_buf[0] = (float *) mem_.alloc_vram(rs.device_id, p2p_tok_cap * cfg.n_embd * sizeof(float));
+            rs.d_p2p_buf[1] = (float *) mem_.alloc_vram(rs.device_id, p2p_tok_cap * cfg.n_embd * sizeof(float));
             rs.d_p2p_sp_ag  = (uint8_t *) mem_.alloc_vram(rs.device_id, sp_max_q8);
             rs.d_p2p_sp_rs  = (uint8_t *) mem_.alloc_vram(rs.device_id, sp_max_q8);
             if (hipExtMallocWithFlags((void **) &rs.d_p2p_sig, n_sig_slots * sizeof(uint32_t),
@@ -2085,15 +2142,32 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         }
     }
 
+    const bool no_p2p_ar_env = (std::getenv("ROCMFPX_NO_P2P_AR") != nullptr);
+    const int  p2p_max_t     = (opts_.parallel_slots > 1) ? 64 : 16;
+    const bool use_p2p_ar =
+        (!no_p2p_ar_env && !do_prof && !opts_.verbose && !has_post_norms_or_bias && L == 2 && W == 2 && use_tp && comm_.p2p_enabled() &&
+         (!ranks_[0].kctx.batch_invariant || is_paged_decode) &&
+         n_tokens >= 1 && n_tokens <= p2p_max_t && !cfg.rms_weight_plus1 && (cfg.n_embd % 32 == 0) &&
+         moe_zero_sync_ok && ranks_[0].d_p2p_sig && ranks_[1].d_p2p_sig &&
+         ranks_[0].d_p2p_buf[0] && ranks_[1].d_p2p_buf[0] &&
+         ranks_[0].d_p2p_buf[1] && ranks_[1].d_p2p_buf[1] &&
+         ranks_[0].d_p2p_epoch && ranks_[1].d_p2p_epoch);
+
     // Compute exact PLE n-gram rows from Tier-2 NVMe SSD LRU Row Cache (tracks real SSD hits/misses & uploads F32 emb!).
     // For Prefill (T >= 64) or Batched Decode (B >= 8) when ple_layer > 0, overlap CPU lookup + dequant + SDMA H2D behind Layer 0!
-    // Wave 4 Paged HIP Graph: active for low-batch B=1..7 where launch latency dominates; for B>=8 eager async ring avoids 256-node graph flushes!
+    // Wave 6A/6E Paged HIP Graph: active for B=1..64 on 1-GPU AND 2x R9700 P2P TP!
     const bool do_ple_cache     = (has_ple_cache_ && cfg.ple_layer >= 0 && cfg.ple_n_heads > 0 && cfg.ple_ngram_size >= 2);
-    const bool want_overlap_ple = (do_ple_cache && cfg.ple_layer > 0 && (n_tokens >= 64 || (is_paged_decode && n_tokens >= 8)));
+    static const int paged_graph_max = []() {
+        if (const char * e = std::getenv("ROCMFPX_PAGED_GRAPH_MAX")) return std::max(0, std::min(64, std::atoi(e)));
+        return 64;
+    }();
     const bool no_graphs_env    = (std::getenv("ROCMFPX_NO_GRAPHS") != nullptr);
-    const bool use_paged_graph  = (is_paged_decode && !want_overlap_ple && !do_prof && !no_graphs_env &&
-                                   opts_.use_hip_graphs && !opts_.verbose && moe_zero_sync_ok && W == 1 &&
-                                   n_tokens >= 1 && n_tokens <= 7);
+    const bool use_paged_graph  = (is_paged_decode && !do_prof && !no_graphs_env &&
+                                   opts_.use_hip_graphs && !opts_.verbose && moe_zero_sync_ok &&
+                                   (W == 1 || use_p2p_ar) &&
+                                   n_tokens >= 1 && n_tokens <= paged_graph_max);
+    const bool want_overlap_ple = (do_ple_cache && cfg.ple_layer > 0 && !use_paged_graph &&
+                                   (n_tokens >= 64 || (is_paged_decode && n_tokens >= 8)));
     const bool overlap_ple      = want_overlap_ple;
     const int64_t ple_dim_all = (int64_t) cfg.ple_n_heads * (int64_t) cfg.ple_head_dim;
     std::thread ple_bg;
@@ -2218,7 +2292,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             }
         };
 
-        if (n_tokens >= 256) {
+        if (n_tokens >= 32) {
             constexpr int NT = 8;
             std::thread workers[NT - 1];
             const int chunk = (n_tokens + NT - 1) / NT;
@@ -2295,15 +2369,6 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         p_ple_io = t1 - t_mark;
         t_mark = t1;
     }
-
-    const bool no_p2p_ar_env = (std::getenv("ROCMFPX_NO_P2P_AR") != nullptr);
-    const bool use_p2p_ar =
-        (!no_p2p_ar_env && !do_prof && !opts_.verbose && !has_post_norms_or_bias && L == 2 && W == 2 && use_tp && comm_.p2p_enabled() &&
-         n_tokens >= 1 && n_tokens <= 16 && !cfg.rms_weight_plus1 && (cfg.n_embd % 32 == 0) &&
-         moe_zero_sync_ok && ranks_[0].d_p2p_sig && ranks_[1].d_p2p_sig &&
-         ranks_[0].d_p2p_buf[0] && ranks_[1].d_p2p_buf[0] &&
-         ranks_[0].d_p2p_buf[1] && ranks_[1].d_p2p_buf[1] &&
-         ranks_[0].d_p2p_epoch && ranks_[1].d_p2p_epoch);
 
     if (use_p2p_ar) {
         ++p2p_epoch_;
@@ -2611,7 +2676,8 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         bf16_half_bufs[r]  = ranks_[r].kctx.bf16_act_buf + full_elems;
         bf16_half_cbufs[r] = ranks_[r].kctx.bf16_act_buf + full_elems;
     }
-    const bool use_bf16_prefill_ar = (W > 1 && use_tp && !use_p2p_ar && !use_usb4_ar && n_tokens >= 32 && cfg.hc_count > 1 &&
+    const bool use_bf16_prefill_ar = (W > 1 && use_tp && !use_p2p_ar && !use_usb4_ar &&
+                                      !ranks_[0].kctx.batch_invariant && n_tokens >= 32 && cfg.hc_count > 1 &&
                                       full_elems <= ranks_[0].kctx.bf16_act_elems);
     const size_t sp_q8_bytes  = sp_elems + (sp_elems / 32) * sizeof(float);
     const bool use_q8_p2p_bar =
@@ -2876,18 +2942,93 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 const bool is_swa = (il < cfg.is_sliding_window.size() && cfg.is_sliding_window[il] != 0 && cfg.sliding_window > 0);
                 const int64_t swa_win = is_swa ? (int64_t) cfg.sliding_window : 0;
                 const RopeScalingParams rp = make_layer_rope(il, is_swa);
-                const int32_t * pos_dev_ptr = (n_tokens <= 32) ? rs.d_pos : nullptr;
+                const int32_t * pos_dev_ptr = (!bctx && n_tokens <= 32) ? rs.d_pos : nullptr;
 
-                launch_mla_rope_and_kv_store(rs.d_q, rs.d_mla_kva, (const float *) lw.kv_a_norm.ptr, cfg.rms_eps,
-                                             rs.kv_mla[il], n_tokens, pos, rs.n_head_local,
-                                             cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
-                                             rp, opts_.max_seq_len, streams[r], pos_dev_ptr);
-                launch_mla_absorb_attention_f16(rs.kctx, rs.d_q, rs.kv_mla[il], stage_tensor(rs, lw.w_kv_b, streams[r]),
-                                                rs.d_attn_out, n_tokens, pos, rs.n_head_local,
-                                                cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
-                                                cfg.v_head_dim, opts_.max_seq_len, attn_scale, swa_win,
-                                                cfg.attn_logit_softcap, (const float *) lw.attn_sink.ptr,
-                                                lw.w_mla_gate.ptr ? rs.d_gate_attn : nullptr, streams[r], pos_dev_ptr);
+                if (is_paged_decode) {
+                    launch_mla_rope_and_kv_store_paged(rs.d_q, rs.d_mla_kva, (const float *) lw.kv_a_norm.ptr, cfg.rms_eps,
+                                                       (uint16_t *) rs.paged_k[il], rs.d_page_table, rs.max_pages_per_slot,
+                                                       rs.d_batch_slots, rs.d_batch_pos, 0, 0,
+                                                       n_tokens, rs.n_head_local,
+                                                       cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
+                                                       rp, streams[r]);
+                    launch_mla_absorb_attention_f16_paged(rs.kctx, rs.d_q, (const uint16_t *) rs.paged_k[il],
+                                                          rs.d_page_table, rs.max_pages_per_slot,
+                                                          rs.d_batch_slots, rs.d_batch_pos,
+                                                          stage_tensor(rs, lw.w_kv_b, streams[r]),
+                                                          rs.d_attn_out, n_tokens, rs.n_head_local,
+                                                          cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
+                                                          cfg.v_head_dim, attn_scale, swa_win,
+                                                          cfg.attn_logit_softcap, (const float *) lw.attn_sink.ptr,
+                                                          lw.w_mla_gate.ptr ? rs.d_gate_attn : nullptr, streams[r]);
+                } else if (is_packed_prefill) {
+                    const size_t q_row   = (size_t) rs.n_head_local * (size_t) (cfg.qk_nope_head_dim + cfg.qk_rope_head_dim);
+                    const size_t kva_row = (size_t) (cfg.kv_lora_rank + cfg.qk_rope_head_dim);
+                    const size_t o_row   = (size_t) rs.n_head_local * (size_t) cfg.v_head_dim;
+                    const DeviceTensor w_kvb_st = stage_tensor(rs, lw.w_kv_b, streams[r]);
+                    for (int s = 0; s < bctx->n_segs; ++s) {
+                        const auto & seg = bctx->segs[s];
+                        float * q_s   = rs.d_q       + (size_t) seg.tok_off * q_row;
+                        float * kva_s = rs.d_mla_kva + (size_t) seg.tok_off * kva_row;
+                        float * out_s = rs.d_attn_out + (size_t) seg.tok_off * o_row;
+                        const float * gate_s = lw.w_mla_gate.ptr ? (rs.d_gate_attn + (size_t) seg.tok_off * o_row) : nullptr;
+                        launch_mla_rope_and_kv_store_paged(q_s, kva_s, (const float *) lw.kv_a_norm.ptr, cfg.rms_eps,
+                                                           (uint16_t *) rs.paged_k[il], rs.d_page_table, rs.max_pages_per_slot,
+                                                           nullptr, nullptr, seg.slot_id, seg.pos_start,
+                                                           seg.len, rs.n_head_local,
+                                                           cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
+                                                           rp, streams[r]);
+                        launch_paged_mla_kv_gather_layer((const uint16_t *) rs.paged_k[il], (uint16_t *) rs.kv_scratch_k,
+                                                         rs.d_page_table, rs.max_pages_per_slot,
+                                                         seg.slot_id, seg.pos_start + seg.len, (int64_t) kva_row, streams[r]);
+                        launch_mla_absorb_attention_f16(rs.kctx, q_s, (const uint16_t *) rs.kv_scratch_k, w_kvb_st,
+                                                        out_s, seg.len, seg.pos_start, rs.n_head_local,
+                                                        cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
+                                                        cfg.v_head_dim, opts_.max_seq_len, attn_scale, swa_win,
+                                                        cfg.attn_logit_softcap, (const float *) lw.attn_sink.ptr,
+                                                        gate_s, streams[r], nullptr);
+                    }
+                } else if (is_paged_prefill) {
+                    const int64_t mla_kv_dim = (int64_t) cfg.kv_lora_rank + (int64_t) cfg.qk_rope_head_dim;
+                    launch_mla_rope_and_kv_store_paged(rs.d_q, rs.d_mla_kva, (const float *) lw.kv_a_norm.ptr, cfg.rms_eps,
+                                                       (uint16_t *) rs.paged_k[il], rs.d_page_table, rs.max_pages_per_slot,
+                                                       nullptr, nullptr, bctx->single_slot_id, pos,
+                                                       n_tokens, rs.n_head_local,
+                                                       cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
+                                                       rp, streams[r]);
+                    if (n_tokens == 1) {
+                        launch_mla_absorb_attention_f16_paged(rs.kctx, rs.d_q, (const uint16_t *) rs.paged_k[il],
+                                                              rs.d_page_table, rs.max_pages_per_slot,
+                                                              rs.d_batch_slots, rs.d_batch_pos,
+                                                              stage_tensor(rs, lw.w_kv_b, streams[r]),
+                                                              rs.d_attn_out, 1, rs.n_head_local,
+                                                              cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
+                                                              cfg.v_head_dim, attn_scale, swa_win,
+                                                              cfg.attn_logit_softcap, (const float *) lw.attn_sink.ptr,
+                                                              lw.w_mla_gate.ptr ? rs.d_gate_attn : nullptr, streams[r]);
+                    } else {
+                        launch_paged_mla_kv_gather_layer((const uint16_t *) rs.paged_k[il], (uint16_t *) rs.kv_scratch_k,
+                                                         rs.d_page_table, rs.max_pages_per_slot,
+                                                         bctx->single_slot_id, pos + n_tokens, mla_kv_dim, streams[r]);
+                        launch_mla_absorb_attention_f16(rs.kctx, rs.d_q, (const uint16_t *) rs.kv_scratch_k,
+                                                        stage_tensor(rs, lw.w_kv_b, streams[r]),
+                                                        rs.d_attn_out, n_tokens, pos, rs.n_head_local,
+                                                        cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
+                                                        cfg.v_head_dim, opts_.max_seq_len, attn_scale, swa_win,
+                                                        cfg.attn_logit_softcap, (const float *) lw.attn_sink.ptr,
+                                                        lw.w_mla_gate.ptr ? rs.d_gate_attn : nullptr, streams[r], nullptr);
+                    }
+                } else {
+                    launch_mla_rope_and_kv_store(rs.d_q, rs.d_mla_kva, (const float *) lw.kv_a_norm.ptr, cfg.rms_eps,
+                                                 rs.kv_mla[il], n_tokens, pos, rs.n_head_local,
+                                                 cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
+                                                 rp, opts_.max_seq_len, streams[r], pos_dev_ptr);
+                    launch_mla_absorb_attention_f16(rs.kctx, rs.d_q, rs.kv_mla[il], stage_tensor(rs, lw.w_kv_b, streams[r]),
+                                                    rs.d_attn_out, n_tokens, pos, rs.n_head_local,
+                                                    cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
+                                                    cfg.v_head_dim, opts_.max_seq_len, attn_scale, swa_win,
+                                                    cfg.attn_logit_softcap, (const float *) lw.attn_sink.ptr,
+                                                    lw.w_mla_gate.ptr ? rs.d_gate_attn : nullptr, streams[r], pos_dev_ptr);
+                }
                 if (r == 0) ptick(p_att_fa, t_mark);
                 launch_linear(rs.kctx, stage_tensor(rs, lw.w_o, streams[r]), rs.d_attn_out, proj_a, n_tokens,
                               signs_for(rs, lw.w_o.ne[0]), streams[r]);
@@ -2978,25 +3119,44 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 bool attn_out_q8_ready = false;
                 bool attn_gate_applied = false;
                 if (is_paged_decode) {
-                    const bool is_q8_kv = (opts_.kv_type == KvCacheType::Q8_0);
-                    launch_rope_kv_store_paged(rs.d_q, rs.d_k, v_src_ptr,
-                                               rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
-                                               is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
-                                               rs.d_batch_slots, rs.d_batch_pos, 0, 0,
-                                               n_tokens, rs.n_head_local, l_nkv,
-                                               l_hdk, l_rope_dim, cfg.rope_freq_base, streams[r],
-                                               (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr,
-                                               cfg.rms_eps, qg_fused_ptr);
-                    launch_flash_attention_paged(rs.d_q,
-                                                 rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
-                                                 is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
-                                                 rs.d_batch_slots, rs.d_batch_pos,
-                                                 rs.d_attn_out, n_tokens, rs.n_head_local, l_nkv, l_hdk,
-                                                 l_attn_scale, streams[r], &rs.kctx,
-                                                 fa_gate_ptr, fa_gate_stride, want_attn_q8,
-                                                 &attn_out_q8_ready, &attn_gate_applied);
+                    if (need_general_attn) {
+                        const RopeScalingParams rp = make_layer_rope(il, is_swa);
+                        launch_rope_scaled_kv_store_paged(rs.d_q, rs.d_k, v_src_ptr,
+                                                          (uint16_t *) rs.paged_k[il], (uint16_t *) rs.paged_v[il],
+                                                          rs.d_page_table, rs.max_pages_per_slot,
+                                                          rs.d_batch_slots, rs.d_batch_pos, 0, 0,
+                                                          n_tokens, rs.n_head_local, l_nkv,
+                                                          l_hdk, l_hdv, l_rope_dim, rp, streams[r],
+                                                          (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr,
+                                                          cfg.rms_eps, cfg.rms_weight_plus1, cfg.use_v_norm);
+                        launch_attention_general_f16_paged(rs.d_q, (const uint16_t *) rs.paged_k[il], (const uint16_t *) rs.paged_v[il],
+                                                           rs.d_page_table, rs.max_pages_per_slot,
+                                                           rs.d_batch_slots, rs.d_batch_pos,
+                                                           rs.d_attn_out, n_tokens, rs.n_head_local, l_nkv,
+                                                           l_hdk, l_hdv, l_attn_scale, swa_win, cfg.attn_logit_softcap,
+                                                           (const float *) lw.attn_sink.ptr, streams[r], &rs.kctx);
+                    } else {
+                        const bool is_q8_kv = (opts_.kv_type == KvCacheType::Q8_0);
+                        launch_rope_kv_store_paged(rs.d_q, rs.d_k, v_src_ptr,
+                                                   rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
+                                                   is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
+                                                   rs.d_batch_slots, rs.d_batch_pos, 0, 0,
+                                                   n_tokens, rs.n_head_local, l_nkv,
+                                                   l_hdk, l_rope_dim, cfg.rope_freq_base, streams[r],
+                                                   (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr,
+                                                   cfg.rms_eps, qg_fused_ptr);
+                        launch_flash_attention_paged(rs.d_q,
+                                                     rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
+                                                     is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
+                                                     rs.d_batch_slots, rs.d_batch_pos,
+                                                     rs.d_attn_out, n_tokens, rs.n_head_local, l_nkv, l_hdk,
+                                                     l_attn_scale, streams[r], &rs.kctx,
+                                                     fa_gate_ptr, fa_gate_stride, want_attn_q8,
+                                                     &attn_out_q8_ready, &attn_gate_applied);
+                    }
                 } else if (is_packed_prefill) {
                     const bool is_q8_kv = (opts_.kv_type == KvCacheType::Q8_0);
+                    const RopeScalingParams rp = need_general_attn ? make_layer_rope(il, is_swa) : RopeScalingParams{};
                     const size_t q_row   = (size_t) rs.n_head_local * (size_t) l_hdk;
                     const size_t k_row   = (size_t) l_nkv * (size_t) l_hdk;
                     const size_t v_row   = (size_t) l_nkv * (size_t) l_hdv;
@@ -3012,36 +3172,55 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                         const float * qg_s = qg_fused_ptr ? (qg_fused_ptr + (size_t) seg.tok_off * qg_row) : nullptr;
                         const float * fg_s = fa_gate_ptr  ? (fa_gate_ptr  + (size_t) seg.tok_off * g_row)  : nullptr;
                         float * out_s     = rs.d_attn_out + (size_t) seg.tok_off * o_row;
-                        launch_rope_kv_store_paged(q_s, k_s, v_s,
-                                                   rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
-                                                   is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
-                                                   nullptr, nullptr, seg.slot_id, seg.pos_start,
-                                                   seg.len, rs.n_head_local, l_nkv,
-                                                   l_hdk, l_rope_dim, cfg.rope_freq_base, streams[r],
-                                                   (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr,
-                                                   cfg.rms_eps, qg_s);
-                        launch_paged_kv_gather_layer(rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
-                                                     rs.kv_scratch_k, rs.kv_scratch_k_s, rs.kv_scratch_v, rs.kv_scratch_v_s,
-                                                     is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
-                                                     seg.slot_id, seg.pos_start + seg.len, l_kv_cap, l_nkv, l_hdk, streams[r]);
                         bool seg_gate_applied = false;
-                        if (is_q8_kv) {
-                            launch_flash_attention_q8(q_s,
-                                                      (const int8_t *) rs.kv_scratch_k, rs.kv_scratch_k_s,
-                                                      (const int8_t *) rs.kv_scratch_v, rs.kv_scratch_v_s,
-                                                      out_s, seg.len, seg.pos_start, rs.n_head_local, l_nkv,
-                                                      l_hdk, l_kv_cap, l_attn_scale, streams[r],
-                                                      nullptr, &rs.kctx,
-                                                      fg_s, fa_gate_stride, false,
-                                                      nullptr, &seg_gate_applied);
+                        if (need_general_attn) {
+                            launch_rope_scaled_kv_store_paged(q_s, k_s, v_s,
+                                                              (uint16_t *) rs.paged_k[il], (uint16_t *) rs.paged_v[il],
+                                                              rs.d_page_table, rs.max_pages_per_slot,
+                                                              nullptr, nullptr, seg.slot_id, seg.pos_start,
+                                                              seg.len, rs.n_head_local, l_nkv,
+                                                              l_hdk, l_hdv, l_rope_dim, rp, streams[r],
+                                                              (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr,
+                                                              cfg.rms_eps, cfg.rms_weight_plus1, cfg.use_v_norm);
+                            launch_paged_kv_gather_layer(rs.paged_k[il], nullptr, rs.paged_v[il], nullptr,
+                                                         rs.kv_scratch_k, nullptr, rs.kv_scratch_v, nullptr,
+                                                         false, rs.d_page_table, rs.max_pages_per_slot,
+                                                         seg.slot_id, seg.pos_start + seg.len, l_kv_cap, l_nkv, l_hdk, streams[r], l_hdv);
+                            launch_attention_general_f16(q_s, (const uint16_t *) rs.kv_scratch_k, (const uint16_t *) rs.kv_scratch_v,
+                                                         out_s, seg.len, seg.pos_start, rs.n_head_local, l_nkv,
+                                                         l_hdk, l_hdv, l_kv_cap, l_attn_scale, swa_win, cfg.attn_logit_softcap,
+                                                         (const float *) lw.attn_sink.ptr, streams[r], nullptr, false, &rs.kctx);
                         } else {
-                            launch_flash_attention(q_s,
-                                                   (const uint16_t *) rs.kv_scratch_k, (const uint16_t *) rs.kv_scratch_v,
-                                                   out_s, seg.len, seg.pos_start, rs.n_head_local, l_nkv,
-                                                   l_hdk, l_kv_cap, l_attn_scale, streams[r],
-                                                   nullptr, &rs.kctx,
-                                                   fg_s, fa_gate_stride, false,
-                                                   nullptr, &seg_gate_applied);
+                            launch_rope_kv_store_paged(q_s, k_s, v_s,
+                                                       rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
+                                                       is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
+                                                       nullptr, nullptr, seg.slot_id, seg.pos_start,
+                                                       seg.len, rs.n_head_local, l_nkv,
+                                                       l_hdk, l_rope_dim, cfg.rope_freq_base, streams[r],
+                                                       (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr,
+                                                       cfg.rms_eps, qg_s);
+                            launch_paged_kv_gather_layer(rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
+                                                         rs.kv_scratch_k, rs.kv_scratch_k_s, rs.kv_scratch_v, rs.kv_scratch_v_s,
+                                                         is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
+                                                         seg.slot_id, seg.pos_start + seg.len, l_kv_cap, l_nkv, l_hdk, streams[r], l_hdv);
+                            if (is_q8_kv) {
+                                launch_flash_attention_q8(q_s,
+                                                          (const int8_t *) rs.kv_scratch_k, rs.kv_scratch_k_s,
+                                                          (const int8_t *) rs.kv_scratch_v, rs.kv_scratch_v_s,
+                                                          out_s, seg.len, seg.pos_start, rs.n_head_local, l_nkv,
+                                                          l_hdk, l_kv_cap, l_attn_scale, streams[r],
+                                                          nullptr, &rs.kctx,
+                                                          fg_s, fa_gate_stride, false,
+                                                          nullptr, &seg_gate_applied);
+                            } else {
+                                launch_flash_attention(q_s,
+                                                       (const uint16_t *) rs.kv_scratch_k, (const uint16_t *) rs.kv_scratch_v,
+                                                       out_s, seg.len, seg.pos_start, rs.n_head_local, l_nkv,
+                                                       l_hdk, l_kv_cap, l_attn_scale, streams[r],
+                                                       nullptr, &rs.kctx,
+                                                       fg_s, fa_gate_stride, false,
+                                                       nullptr, &seg_gate_applied);
+                            }
                         }
                         if (fg_s && !seg_gate_applied) {
                             if (fuse_split_qg) {
@@ -3057,45 +3236,74 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     attn_gate_applied = all_gated;
                 } else if (is_paged_prefill) {
                     const bool is_q8_kv = (opts_.kv_type == KvCacheType::Q8_0);
-                    launch_rope_kv_store_paged(rs.d_q, rs.d_k, v_src_ptr,
-                                               rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
-                                               is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
-                                               nullptr, nullptr, bctx->single_slot_id, pos,
-                                               n_tokens, rs.n_head_local, l_nkv,
-                                               l_hdk, l_rope_dim, cfg.rope_freq_base, streams[r],
-                                               (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr,
-                                               cfg.rms_eps, qg_fused_ptr);
-                    if (n_tokens == 1) {
-                        launch_flash_attention_paged(rs.d_q,
-                                                     rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
-                                                     is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
-                                                     rs.d_batch_slots, rs.d_batch_pos,
-                                                     rs.d_attn_out, 1, rs.n_head_local, l_nkv, l_hdk,
-                                                     l_attn_scale, streams[r], &rs.kctx,
-                                                     fa_gate_ptr, fa_gate_stride, want_attn_q8,
-                                                     &attn_out_q8_ready, &attn_gate_applied);
-                    } else {
-                        launch_paged_kv_gather_layer(rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
-                                                     rs.kv_scratch_k, rs.kv_scratch_k_s, rs.kv_scratch_v, rs.kv_scratch_v_s,
-                                                     is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
-                                                     bctx->single_slot_id, pos + n_tokens, l_kv_cap, l_nkv, l_hdk, streams[r]);
-                        if (is_q8_kv) {
-                            launch_flash_attention_q8(rs.d_q,
-                                                      (const int8_t *) rs.kv_scratch_k, rs.kv_scratch_k_s,
-                                                      (const int8_t *) rs.kv_scratch_v, rs.kv_scratch_v_s,
-                                                      rs.d_attn_out, n_tokens, pos, rs.n_head_local, l_nkv,
-                                                      l_hdk, l_kv_cap, l_attn_scale, streams[r],
-                                                      nullptr, &rs.kctx,
-                                                      fa_gate_ptr, fa_gate_stride, want_attn_q8,
-                                                      &attn_out_q8_ready, &attn_gate_applied);
+                    if (need_general_attn) {
+                        const RopeScalingParams rp = make_layer_rope(il, is_swa);
+                        launch_rope_scaled_kv_store_paged(rs.d_q, rs.d_k, v_src_ptr,
+                                                          (uint16_t *) rs.paged_k[il], (uint16_t *) rs.paged_v[il],
+                                                          rs.d_page_table, rs.max_pages_per_slot,
+                                                          nullptr, nullptr, bctx->single_slot_id, pos,
+                                                          n_tokens, rs.n_head_local, l_nkv,
+                                                          l_hdk, l_hdv, l_rope_dim, rp, streams[r],
+                                                          (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr,
+                                                          cfg.rms_eps, cfg.rms_weight_plus1, cfg.use_v_norm);
+                        if (n_tokens == 1) {
+                            launch_attention_general_f16_paged(rs.d_q, (const uint16_t *) rs.paged_k[il], (const uint16_t *) rs.paged_v[il],
+                                                               rs.d_page_table, rs.max_pages_per_slot,
+                                                               rs.d_batch_slots, rs.d_batch_pos,
+                                                               rs.d_attn_out, 1, rs.n_head_local, l_nkv,
+                                                               l_hdk, l_hdv, l_attn_scale, swa_win, cfg.attn_logit_softcap,
+                                                               (const float *) lw.attn_sink.ptr, streams[r], &rs.kctx);
                         } else {
-                            launch_flash_attention(rs.d_q,
-                                                   (const uint16_t *) rs.kv_scratch_k, (const uint16_t *) rs.kv_scratch_v,
-                                                   rs.d_attn_out, n_tokens, pos, rs.n_head_local, l_nkv,
-                                                   l_hdk, l_kv_cap, l_attn_scale, streams[r],
-                                                   nullptr, &rs.kctx,
-                                                   fa_gate_ptr, fa_gate_stride, want_attn_q8,
-                                                   &attn_out_q8_ready, &attn_gate_applied);
+                            launch_paged_kv_gather_layer(rs.paged_k[il], nullptr, rs.paged_v[il], nullptr,
+                                                         rs.kv_scratch_k, nullptr, rs.kv_scratch_v, nullptr,
+                                                         false, rs.d_page_table, rs.max_pages_per_slot,
+                                                         bctx->single_slot_id, pos + n_tokens, l_kv_cap, l_nkv, l_hdk, streams[r], l_hdv);
+                            launch_attention_general_f16(rs.d_q, (const uint16_t *) rs.kv_scratch_k, (const uint16_t *) rs.kv_scratch_v,
+                                                         rs.d_attn_out, n_tokens, pos, rs.n_head_local, l_nkv,
+                                                         l_hdk, l_hdv, l_kv_cap, l_attn_scale, swa_win, cfg.attn_logit_softcap,
+                                                         (const float *) lw.attn_sink.ptr, streams[r], nullptr, false, &rs.kctx);
+                        }
+                    } else {
+                        launch_rope_kv_store_paged(rs.d_q, rs.d_k, v_src_ptr,
+                                                   rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
+                                                   is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
+                                                   nullptr, nullptr, bctx->single_slot_id, pos,
+                                                   n_tokens, rs.n_head_local, l_nkv,
+                                                   l_hdk, l_rope_dim, cfg.rope_freq_base, streams[r],
+                                                   (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr,
+                                                   cfg.rms_eps, qg_fused_ptr);
+                        if (n_tokens == 1) {
+                            launch_flash_attention_paged(rs.d_q,
+                                                         rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
+                                                         is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
+                                                         rs.d_batch_slots, rs.d_batch_pos,
+                                                         rs.d_attn_out, 1, rs.n_head_local, l_nkv, l_hdk,
+                                                         l_attn_scale, streams[r], &rs.kctx,
+                                                         fa_gate_ptr, fa_gate_stride, want_attn_q8,
+                                                         &attn_out_q8_ready, &attn_gate_applied);
+                        } else {
+                            launch_paged_kv_gather_layer(rs.paged_k[il], rs.paged_k_s[il], rs.paged_v[il], rs.paged_v_s[il],
+                                                         rs.kv_scratch_k, rs.kv_scratch_k_s, rs.kv_scratch_v, rs.kv_scratch_v_s,
+                                                         is_q8_kv, rs.d_page_table, rs.max_pages_per_slot,
+                                                         bctx->single_slot_id, pos + n_tokens, l_kv_cap, l_nkv, l_hdk, streams[r], l_hdv);
+                            if (is_q8_kv) {
+                                launch_flash_attention_q8(rs.d_q,
+                                                          (const int8_t *) rs.kv_scratch_k, rs.kv_scratch_k_s,
+                                                          (const int8_t *) rs.kv_scratch_v, rs.kv_scratch_v_s,
+                                                          rs.d_attn_out, n_tokens, pos, rs.n_head_local, l_nkv,
+                                                          l_hdk, l_kv_cap, l_attn_scale, streams[r],
+                                                          nullptr, &rs.kctx,
+                                                          fa_gate_ptr, fa_gate_stride, want_attn_q8,
+                                                          &attn_out_q8_ready, &attn_gate_applied);
+                            } else {
+                                launch_flash_attention(rs.d_q,
+                                                       (const uint16_t *) rs.kv_scratch_k, (const uint16_t *) rs.kv_scratch_v,
+                                                       rs.d_attn_out, n_tokens, pos, rs.n_head_local, l_nkv,
+                                                       l_hdk, l_kv_cap, l_attn_scale, streams[r],
+                                                       nullptr, &rs.kctx,
+                                                       fa_gate_ptr, fa_gate_stride, want_attn_q8,
+                                                       &attn_out_q8_ready, &attn_gate_applied);
+                            }
                         }
                     }
                 } else if (need_general_attn) {
@@ -6747,7 +6955,10 @@ bool InferenceEngine::init_paged_slot_pool() {
         for (uint32_t il = 0; il < cfg.n_layer; ++il) {
             const LayerWeights & lw = rs.layers[il];
             if (!lw.is_recurrent) {
-                if (is_q8) {
+                if (cfg.use_mla) {
+                    const size_t mla_dim = (size_t) cfg.kv_lora_rank + (size_t) cfg.qk_rope_head_dim;
+                    bytes_per_page += (size_t) KV_PAGE_SIZE * mla_dim * sizeof(uint16_t);
+                } else if (is_q8) {
                     bytes_per_page += 2ull * (size_t) lw.n_head_kv_loc * (size_t) KV_PAGE_SIZE *
                                       ((size_t) lw.head_dim_k + (size_t) (lw.head_dim_k / 32) * sizeof(uint16_t));
                 } else {
@@ -6795,9 +7006,15 @@ bool InferenceEngine::init_paged_slot_pool() {
         rs.paged_v_s.assign(cfg.n_layer, nullptr);
 
         uint32_t max_nkv = 1, max_hdk = cfg.head_dim_k, max_hdv = cfg.head_dim_v;
+        const size_t mla_dim = (size_t) cfg.kv_lora_rank + (size_t) cfg.qk_rope_head_dim;
         for (uint32_t il = 0; il < cfg.n_layer; ++il) {
             const LayerWeights & lw = rs.layers[il];
             if (lw.is_recurrent) continue;
+            if (cfg.use_mla) {
+                rs.paged_k[il] = mem_.alloc_vram(rs.device_id, (size_t) num_pages * (size_t) KV_PAGE_SIZE * mla_dim * sizeof(uint16_t));
+                if (!rs.paged_k[il]) return false;
+                continue;
+            }
             max_nkv = std::max(max_nkv, lw.n_head_kv_loc);
             max_hdk = std::max(max_hdk, lw.head_dim_k);
             max_hdv = std::max(max_hdv, lw.head_dim_v);
@@ -6814,18 +7031,23 @@ bool InferenceEngine::init_paged_slot_pool() {
                 if (!rs.paged_k[il] || !rs.paged_v[il]) return false;
             }
         }
-        // Single-layer contiguous KV scratch for 12K+ tok/s FP16-WMMA FA2 Prefill (~4-8 MiB)!
-        const size_t scr_slots = (size_t) max_nkv * (size_t) opts_.max_seq_len;
-        if (is_q8) {
-            rs.kv_scratch_k   = mem_.alloc_vram(rs.device_id, scr_slots * (size_t) max_hdk);
-            rs.kv_scratch_v   = mem_.alloc_vram(rs.device_id, scr_slots * (size_t) max_hdk);
-            rs.kv_scratch_k_s = (uint16_t *) mem_.alloc_vram(rs.device_id, scr_slots * (size_t) (max_hdk / 32) * sizeof(uint16_t));
-            rs.kv_scratch_v_s = (uint16_t *) mem_.alloc_vram(rs.device_id, scr_slots * (size_t) (max_hdk / 32) * sizeof(uint16_t));
-            if (!rs.kv_scratch_k || !rs.kv_scratch_v || !rs.kv_scratch_k_s || !rs.kv_scratch_v_s) return false;
+        // Single-layer contiguous KV scratch for 12K+ tok/s FP16-WMMA FA2 / FlashMLA Prefill (~4-8 MiB)!
+        if (cfg.use_mla) {
+            rs.kv_scratch_k = mem_.alloc_vram(rs.device_id, (size_t) opts_.max_seq_len * mla_dim * sizeof(uint16_t));
+            if (!rs.kv_scratch_k) return false;
         } else {
-            rs.kv_scratch_k = mem_.alloc_vram(rs.device_id, scr_slots * (size_t) max_hdk * sizeof(uint16_t));
-            rs.kv_scratch_v = mem_.alloc_vram(rs.device_id, scr_slots * (size_t) max_hdv * sizeof(uint16_t));
-            if (!rs.kv_scratch_k || !rs.kv_scratch_v) return false;
+            const size_t scr_slots = (size_t) max_nkv * (size_t) opts_.max_seq_len;
+            if (is_q8) {
+                rs.kv_scratch_k   = mem_.alloc_vram(rs.device_id, scr_slots * (size_t) max_hdk);
+                rs.kv_scratch_v   = mem_.alloc_vram(rs.device_id, scr_slots * (size_t) max_hdk);
+                rs.kv_scratch_k_s = (uint16_t *) mem_.alloc_vram(rs.device_id, scr_slots * (size_t) (max_hdk / 32) * sizeof(uint16_t));
+                rs.kv_scratch_v_s = (uint16_t *) mem_.alloc_vram(rs.device_id, scr_slots * (size_t) (max_hdk / 32) * sizeof(uint16_t));
+                if (!rs.kv_scratch_k || !rs.kv_scratch_v || !rs.kv_scratch_k_s || !rs.kv_scratch_v_s) return false;
+            } else {
+                rs.kv_scratch_k = mem_.alloc_vram(rs.device_id, scr_slots * (size_t) max_hdk * sizeof(uint16_t));
+                rs.kv_scratch_v = mem_.alloc_vram(rs.device_id, scr_slots * (size_t) max_hdv * sizeof(uint16_t));
+                if (!rs.kv_scratch_k || !rs.kv_scratch_v) return false;
+            }
         }
 
         const size_t pt_elems = (size_t) S * (size_t) max_pgs_per_slot;
@@ -6859,6 +7081,7 @@ bool InferenceEngine::init_paged_slot_pool() {
     slots_.assign((size_t) S, SlotMeta{});
     free_pages_.resize((size_t) num_pages);
     for (int i = 0; i < num_pages; ++i) free_pages_[(size_t) i] = num_pages - 1 - i;
+    gdn_bytes_per_slot_ = r0_gdn_per_slot;
 
     std::fprintf(stderr,
                  "rocmfpx: Wave 4 Continuous Batching Pool ready: slots=%d | Paged %s KV=%d pages (%d tokens, %.1f MiB) | Lazy Exact-FP32 GDN+PLE=%.1f MiB/slot (0 MiB idle)\n",
@@ -7163,7 +7386,12 @@ void InferenceEngine::batch_scheduler_loop() {
                         req->cur_tok   = first_tok;
                         req->generated = 1;
                         req->gen_counts[first_tok]++;
+                        req->history.push_back(first_tok);
                         req->out_queue.push_back(first_tok);
+                        {
+                            std::lock_guard<std::mutex> mlk(live_metrics_mtx_);
+                            live_metrics_.last_ttft_ms = std::max(0.0, t_now - req->submit_ms);
+                        }
                         if (req->generated >= req->max_new_tokens ||
                             slots_[(size_t) req->slot_id].seq_len >= opts_.max_seq_len - 2) {
                             req->finish_reason = "length";
@@ -7205,44 +7433,211 @@ void InferenceEngine::batch_scheduler_loop() {
         }
 
         if (!dec_idx.empty()) {
+            const double t_dec0 = now_ms();
+            int step_emitted = 0;
             const int B = (int) dec_idx.size();
-            BatchContext db{};
-            db.is_paged_decode = true;
-            db.B               = B;
-            db.slot_ids        = dec_slots.data();
-            db.positions       = dec_pos.data();
-            std::vector<int32_t> dec_argmax;
-            const bool dok = forward_chunk(dec_toks.data(), B, 0, dec_argmax,
-                                           /*compute_all_logits=*/true, 0, false, &db);
-            for (int b = 0; b < B; ++b) {
-                auto & req = active[dec_idx[(size_t) b]];
-                const int sid = dec_slots[(size_t) b];
-                if (!dok || (int) dec_argmax.size() <= b) {
-                    std::lock_guard<std::mutex> rlk(req->mtx);
-                    req->failed   = true;
-                    req->finished = true;
-                    req->cv.notify_all();
-                    continue;
-                }
-                slots_[(size_t) sid].seq_len = dec_pos[(size_t) b] + 1;
-                const int32_t next_tok = pick_batch_token(b, dec_argmax[(size_t) b], *req);
-                std::lock_guard<std::mutex> rlk(req->mtx);
-                if (req->cancelled || req->finished) continue;
-                if (is_req_stop_id(*req, next_tok)) {
-                    req->finish_reason = "stop";
-                    req->finished = true;
-                } else {
-                    req->cur_tok = next_tok;
-                    req->generated++;
-                    req->gen_counts[next_tok]++;
-                    req->out_queue.push_back(next_tok);
-                    if (req->generated >= req->max_new_tokens ||
-                        slots_[(size_t) sid].seq_len >= opts_.max_seq_len - 2) {
-                        req->finish_reason = "length";
-                        req->finished = true;
+
+            // Wave 6E: Hybrid Solo-Speculative Decoding inside --parallel > 1!
+            // When exactly 1 greedy request is active and the queue is empty on a pure-attention model,
+            // run exact prompt/history N-gram drafting (K=2..12) verified in ONE 0-ULP batch-invariant pass.
+            // Seamlessly returns to shared-round continuous batching the instant a 2nd request arrives!
+            bool pending_empty = true;
+            {
+                std::lock_guard<std::mutex> qlk(sched_mtx_);
+                pending_empty = pending_reqs_.empty();
+            }
+            bool did_solo_spec = false;
+            if (B == 1 && active.size() == 1 && pending_empty &&
+                opts_.spec.mode != SpecMode::NONE && cfg.ssm_inner_size == 0 && !has_ple_cache_) {
+                auto & req = active[dec_idx[0]];
+                const int sid = dec_slots[0];
+                const int pos_now = dec_pos[0];
+                const int rem_budget = std::min(req->max_new_tokens - req->generated,
+                                                opts_.max_seq_len - 2 - pos_now);
+                if (req->is_greedy && rem_budget >= 3 && req->history.size() >= 6) {
+                    const int max_k = std::min(12, rem_budget - 1);
+                    std::vector<int32_t> draft;
+                    const auto & hist = req->history;
+                    const size_t hlen = hist.size();
+                    for (int n = 4; n >= 2 && draft.empty(); --n) {
+                        if (hlen < (size_t) (n + 2)) continue;
+                        const size_t lim = hlen - (size_t) n;
+                        for (size_t p = lim; p-- > 0; ) {
+                            bool ok_m = true;
+                            for (int j = 0; j < n; ++j) {
+                                if (hist[p + (size_t) j] != hist[lim + (size_t) j]) { ok_m = false; break; }
+                            }
+                            if (ok_m) {
+                                const size_t avail = std::min<size_t>((size_t) max_k, lim - p);
+                                if (avail >= 2) {
+                                    draft.assign(hist.begin() + (ptrdiff_t) (p + (size_t) n),
+                                                 hist.begin() + (ptrdiff_t) (p + (size_t) n + avail));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (draft.size() >= 2 && ensure_slot_pages(sid, pos_now + 1 + (int) draft.size())) {
+                        sync_slot_page_table(sid);
+                        const int K = (int) draft.size();
+                        std::vector<int32_t> v_toks;
+                        std::vector<int>     v_slots((size_t) K + 1, sid);
+                        std::vector<int>     v_pos((size_t) K + 1);
+                        v_toks.reserve((size_t) K + 1);
+                        v_toks.push_back(req->cur_tok);
+                        v_toks.insert(v_toks.end(), draft.begin(), draft.end());
+                        for (int k = 0; k <= K; ++k) v_pos[(size_t) k] = pos_now + k;
+                        // Run solo-spec verify through the EXACT paged-decode path (B = K+1, distinct causal
+                        // positions on slot `sid`): 0-ULP bit-identical to C=1..64, zero KV gather copy,
+                        // and 100% Paged HIP Graph accelerated across MLA, Gemma-4, GQA, and 2x TP!
+                        BatchContext sb{};
+                        sb.is_paged_decode = true;
+                        sb.B               = K + 1;
+                        sb.slot_ids        = v_slots.data();
+                        sb.positions       = v_pos.data();
+                        std::vector<int32_t> v_argmax;
+                        const bool sok = forward_chunk(v_toks.data(), K + 1, 0, v_argmax,
+                                                       /*compute_all_logits=*/true, 0, false, &sb);
+                        did_solo_spec = true;
+                        if (!sok || (int) v_argmax.size() < K + 1) {
+                            std::lock_guard<std::mutex> rlk(req->mtx);
+                            req->failed   = true;
+                            req->finished = true;
+                            req->cv.notify_all();
+                        } else {
+                            int accepted = 0;
+                            bool stopped = false;
+                            {
+                                std::lock_guard<std::mutex> rlk(req->mtx);
+                                if (!req->cancelled && !req->finished) {
+                                    for (int k = 0; k < K; ++k) {
+                                        if (v_argmax[(size_t) k] != draft[(size_t) k]) break;
+                                        const int32_t tok = draft[(size_t) k];
+                                        if (is_req_stop_id(*req, tok)) {
+                                            req->finish_reason = "stop";
+                                            req->finished = true;
+                                            stopped = true;
+                                            break;
+                                        }
+                                        ++accepted;
+                                        ++step_emitted;
+                                        req->cur_tok = tok;
+                                        req->generated++;
+                                        req->gen_counts[tok]++;
+                                        req->history.push_back(tok);
+                                        req->out_queue.push_back(tok);
+                                        if (req->generated >= req->max_new_tokens ||
+                                            pos_now + 1 + accepted >= opts_.max_seq_len - 2) {
+                                            req->finish_reason = "length";
+                                            req->finished = true;
+                                            stopped = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!stopped) {
+                                        const int32_t bonus = v_argmax[(size_t) accepted];
+                                        if (is_req_stop_id(*req, bonus)) {
+                                            req->finish_reason = "stop";
+                                            req->finished = true;
+                                        } else {
+                                            ++step_emitted;
+                                            req->cur_tok = bonus;
+                                            req->generated++;
+                                            req->gen_counts[bonus]++;
+                                            req->history.push_back(bonus);
+                                            req->out_queue.push_back(bonus);
+                                            if (req->generated >= req->max_new_tokens ||
+                                                pos_now + 1 + accepted >= opts_.max_seq_len - 2) {
+                                                req->finish_reason = "length";
+                                                req->finished = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                req->cv.notify_all();
+                            }
+                            slots_[(size_t) sid].seq_len = pos_now + 1 + accepted;
+                            {
+                                std::lock_guard<std::mutex> mlk(live_metrics_mtx_);
+                                live_metrics_.solo_spec_drafted  += (uint64_t) K;
+                                live_metrics_.solo_spec_accepted += (uint64_t) accepted;
+                            }
+                        }
                     }
                 }
-                req->cv.notify_all();
+            }
+
+            if (!did_solo_spec) {
+                BatchContext db{};
+                db.is_paged_decode = true;
+                db.B               = B;
+                db.slot_ids        = dec_slots.data();
+                db.positions       = dec_pos.data();
+                std::vector<int32_t> dec_argmax;
+                const bool dok = forward_chunk(dec_toks.data(), B, 0, dec_argmax,
+                                               /*compute_all_logits=*/true, 0, false, &db);
+                for (int b = 0; b < B; ++b) {
+                    auto & req = active[dec_idx[(size_t) b]];
+                    const int sid = dec_slots[(size_t) b];
+                    if (!dok || (int) dec_argmax.size() <= b) {
+                        std::lock_guard<std::mutex> rlk(req->mtx);
+                        req->failed   = true;
+                        req->finished = true;
+                        req->cv.notify_all();
+                        continue;
+                    }
+                    slots_[(size_t) sid].seq_len = dec_pos[(size_t) b] + 1;
+                    const int32_t next_tok = pick_batch_token(b, dec_argmax[(size_t) b], *req);
+                    std::lock_guard<std::mutex> rlk(req->mtx);
+                    if (req->cancelled || req->finished) continue;
+                    if (is_req_stop_id(*req, next_tok)) {
+                        req->finish_reason = "stop";
+                        req->finished = true;
+                    } else {
+                        ++step_emitted;
+                        req->cur_tok = next_tok;
+                        req->generated++;
+                        req->gen_counts[next_tok]++;
+                        req->history.push_back(next_tok);
+                        req->out_queue.push_back(next_tok);
+                        if (req->generated >= req->max_new_tokens ||
+                            slots_[(size_t) sid].seq_len >= opts_.max_seq_len - 2) {
+                            req->finish_reason = "length";
+                            req->finished = true;
+                        }
+                    }
+                    req->cv.notify_all();
+                }
+            }
+
+            const double step_ms = std::max(0.05, now_ms() - t_dec0);
+            int cur_queued = 0;
+            {
+                std::lock_guard<std::mutex> qlk(sched_mtx_);
+                cur_queued = (int) pending_reqs_.size();
+            }
+            int used_pgs = 0, used_toks = 0;
+            for (const auto & sm : slots_) {
+                if (sm.in_use) {
+                    used_pgs  += (int) sm.pages.size();
+                    used_toks += sm.seq_len;
+                }
+            }
+            const double inst_agg = (step_emitted > 0) ? (1000.0 * (double) step_emitted / step_ms) : 0.0;
+            const double inst_per = (B > 0) ? (inst_agg / (double) B) : 0.0;
+            {
+                std::lock_guard<std::mutex> mlk(live_metrics_mtx_);
+                live_metrics_.active_slots          = (int) active.size();
+                live_metrics_.queued_requests       = cur_queued;
+                live_metrics_.kv_pages_used         = used_pgs;
+                live_metrics_.kv_tokens_used        = used_toks;
+                live_metrics_.live_agg_tok_s        = (live_metrics_.live_agg_tok_s > 0.0)
+                                                          ? (0.7 * live_metrics_.live_agg_tok_s + 0.3 * inst_agg)
+                                                          : inst_agg;
+                live_metrics_.live_per_stream_tok_s = (live_metrics_.live_per_stream_tok_s > 0.0)
+                                                          ? (0.7 * live_metrics_.live_per_stream_tok_s + 0.3 * inst_per)
+                                                          : inst_per;
+                live_metrics_.batch_steps_total++;
             }
         }
 
@@ -7259,6 +7654,15 @@ void InferenceEngine::batch_scheduler_loop() {
             } else {
                 ++i;
             }
+        }
+        if (active.empty()) {
+            std::lock_guard<std::mutex> mlk(live_metrics_mtx_);
+            live_metrics_.active_slots    = 0;
+            live_metrics_.queued_requests = 0;
+            live_metrics_.kv_pages_used   = 0;
+            live_metrics_.kv_tokens_used  = 0;
+            live_metrics_.live_agg_tok_s  = 0.0;
+            live_metrics_.live_per_stream_tok_s = 0.0;
         }
     }
 }
@@ -7282,6 +7686,7 @@ bool InferenceEngine::generate_tokens_batched(const std::vector<int32_t> & promp
 
     auto req = std::make_shared<BatchedRequest>();
     req->prompt_ids     = std::move(prompt_ids);
+    req->history        = req->prompt_ids;
     req->max_new_tokens = std::max(0, std::min(max_new_tokens, opts_.max_seq_len - out.prompt_tokens - 2));
     req->sp             = sp;
     req->submit_ms      = now_ms();

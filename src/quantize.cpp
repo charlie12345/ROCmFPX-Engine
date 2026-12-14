@@ -488,6 +488,7 @@ void print_usage() {
         "  --hadamard <0|256>      Enable Prism Hadamard-256 weight rotation when quantizing (default 0)\n"
         "  --trellis-beam <N>      Viterbi beam width for Q2_T/Q3_T/Q4_T (default 8, higher = better PPL)\n"
         "  --no-preswizzle         Store weights row-major instead of AMD_TILE16_SWIZ\n"
+        "  --lm-head-q4            Quantize output.weight (LM head) to Q4_0_ROCMI4 instead of Q8_0 (~2x faster LM head)\n"
         "  --threads <N>           CPU worker threads (default hardware_concurrency)\n"
         "  --json-progress         Emit newline-delimited JSON progress events for Web UI\n"
     );
@@ -502,6 +503,7 @@ int main(int argc, char ** argv) {
     int hadamard_blk = 0;
     int trellis_beam = 8;
     bool do_preswizzle = true;
+    bool lm_head_q4    = false;
     int n_threads = (int) std::max<unsigned>(1u, std::thread::hardware_concurrency());
     bool json_progress = false;
 
@@ -515,6 +517,7 @@ int main(int argc, char ** argv) {
         else if (a == "--hadamard" && need(1))               hadamard_blk = std::atoi(argv[++i]);
         else if (a == "--trellis-beam" && need(1))           trellis_beam = std::max(1, std::atoi(argv[++i]));
         else if (a == "--no-preswizzle")                     do_preswizzle = false;
+        else if (a == "--lm-head-q4")                        lm_head_q4 = true;
         else if (a == "--threads" && need(1))                n_threads = std::max(1, std::atoi(argv[++i]));
         else if (a == "--json-progress")                     json_progress = true;
     }
@@ -574,12 +577,16 @@ int main(int argc, char ** argv) {
         for (int d = 0; d < 4; ++d) item.ne[d] = ti.ne[d];
 
         const bool is_float_src = (ti.type == TensorType::F32 || ti.type == TensorType::F16 || ti.type == TensorType::BF16);
-        const bool can_quant_2d3d = (!copy_mode && is_float_src && !is_sensitive_tensor(ti.name) &&
+        const bool lm_q4_repack = (lm_head_q4 && ti.name == "output.weight" &&
+                                   ti.type == TensorType::Q8_0 && !ti.is_preswizzled && ti.n_dims == 2 && ti.ne[1] >= 16);
+        const bool can_quant_2d3d = (((!copy_mode && is_float_src) || lm_q4_repack) && !is_sensitive_tensor(ti.name) &&
                                      (ti.n_dims == 2 || ti.n_dims == 3) && ti.ne[1] >= 16);
 
         if (can_quant_2d3d) {
             TensorType tgt = req_type;
-            if (ti.name == "token_embd.weight" || ti.name == "output.weight" ||
+            if (ti.name == "output.weight" && lm_head_q4) {
+                tgt = (ti.ne[0] % 32 == 0) ? TensorType::Q4_0_ROCMI4 : ti.type;
+            } else if (ti.name == "token_embd.weight" || ti.name == "output.weight" ||
                 ti.name.find("attn_kv_b.weight") != std::string::npos ||
                 ti.name.find("attn_q_a.weight") != std::string::npos ||
                 ti.name.find("attn_q_b.weight") != std::string::npos ||

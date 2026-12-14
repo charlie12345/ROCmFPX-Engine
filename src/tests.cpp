@@ -3718,7 +3718,7 @@ bool test_gemma4_kernels_and_templates(int dev) {
 }
 
 bool test_wave3_wave4_batch_invariance(int dev) {
-    std::printf("[TEST 18] Wave 3/4 0-ULP Batch-Invariance (B=1,5,16,24,32,63: Linear, HC, GDN-BA, CompactMoE, FA-F16/Q8, GDN-FP32)...\n");
+    std::printf("[TEST 18] Wave 3/4/6 0-ULP Batch-Invariance (B=1..63: Linear, HC, GDN-BA, CompactMoE[I4/Q4T/E8/GeGLU], FA, PagedMLA, PagedGemma4, GDN-FP32)...\n");
     if (hipSetDevice(dev) != hipSuccess) return false;
     hipStream_t st = nullptr;
     if (hipStreamCreate(&st) != hipSuccess) return false;
@@ -3860,6 +3860,8 @@ bool test_wave3_wave4_batch_invariance(int dev) {
     W_bf16.tier = MemoryTier::VRAM; W_bf16.ne[0] = K_lin; W_bf16.ne[1] = 2048; W_bf16.tensor_scale = 1.0f;
     (void) hipMalloc(&W_bf16.ptr, h_wbf16.size() * 2);
     (void) hipMemcpy(W_bf16.ptr, h_wbf16.data(), h_wbf16.size() * 2, hipMemcpyHostToDevice);
+    DeviceTensor W_bf16_r = W_bf16;
+    W_bf16_r.ne[1] = 128; // Small-M router (k_gemm_dense16_tn_4w)
 
     const bool ok_q4_2k  = test_linear_inv(W_q4_2k,   K_lin, "Q4_I4_M2048");
     const bool ok_q4_12k = test_linear_inv(W_q4_12k,  K_lin, "Q4_I4_M12288");
@@ -3867,7 +3869,7 @@ bool test_wave3_wave4_batch_invariance(int dev) {
     const bool ok_q6k2k  = test_linear_inv(W_q6k_2k,  512,   "Q6K_M2048");
     const bool ok_q6k    = test_linear_inv(W_q6k,     K_lin, "Q6K_M65536") && ok_q6k512 && ok_q6k2k;
     const bool ok_f32    = test_linear_inv(W_f32,     K_lin, "F32_M256");
-    const bool ok_bf16   = test_linear_inv(W_bf16,    K_lin, "BF16_M2048");
+    const bool ok_bf16   = test_linear_inv(W_bf16,    K_lin, "BF16_M2048") && test_linear_inv(W_bf16_r, K_lin, "BF16_M128");
     (void) hipFree(W_q4_2k.ptr); (void) hipFree(W_q4_12k.ptr);
     (void) hipFree(W_q6k_512.ptr); (void) hipFree(W_q6k_2k.ptr); (void) hipFree(W_q6k.ptr);
     (void) hipFree(W_f32.ptr); (void) hipFree(W_bf16.ptr);
@@ -4029,6 +4031,65 @@ bool test_wave3_wave4_batch_invariance(int dev) {
         }
         (void) hipFree(Wgt_e.ptr); (void) hipFree(Wut_e.ptr); (void) hipFree(Wdt_e.ptr);
         (void) hipFree(Wgt_s.ptr); (void) hipFree(Wut_s.ptr); (void) hipFree(Wdt_s.ptr);
+    }
+
+    // 4c. Wave 6D: CompactMoE Q2_0_ROCME8 (Hybrid Q4_0_ROCMI4 shexp) & GeGLU Non-Shexp MoE (0-ULP B=1..63!)
+    {
+        auto make_q2e8_swiz = [&](int64_t M, int64_t K, int64_t planes) -> DeviceTensor {
+            const size_t rb = row_nbytes(TensorType::Q2_0_ROCME8, K);
+            std::vector<uint8_t> raw((size_t) (planes * M) * rb);
+            for (auto & b : raw) b = (uint8_t) bd(rng);
+            for (int64_t r = 0; r < planes * M; ++r)
+                for (int64_t bk = 0; bk < K / 32; ++bk)
+                    raw[(size_t) r * rb + (size_t) bk * 9 + 8] = (uint8_t) (0x34 + (bd(rng) & 0x1F));
+            const int64_t M_pad = ((M + 15) / 16) * 16;
+            std::vector<uint8_t> sw((size_t) (planes * M_pad) * rb, 0);
+            const size_t pb = (size_t) M * rb, sw_pb = (size_t) M_pad * rb;
+            for (int64_t p = 0; p < planes; ++p)
+                MemoryManager::preswizzle_tile16(raw.data() + (size_t) p * pb, sw.data() + (size_t) p * sw_pb, TensorType::Q2_0_ROCME8, M, K);
+            DeviceTensor dt{};
+            (void) hipMalloc(&dt.ptr, sw.size());
+            (void) hipMemcpy(dt.ptr, sw.data(), sw.size(), hipMemcpyHostToDevice);
+            dt.type = TensorType::Q2_0_ROCME8; dt.layout = WeightLayout::AMD_TILE16_SWIZ; dt.tier = MemoryTier::VRAM;
+            dt.device_id = dev; dt.ne[0] = K; dt.ne[1] = M; dt.ne[2] = planes; dt.ne[3] = 1;
+            dt.nbytes = sw.size(); dt.tensor_scale = 0.25f;
+            return dt;
+        };
+        DeviceTensor Wge_e = make_q2e8_swiz(Dff_m, Dm_m, E_m);
+        DeviceTensor Wue_e = make_q2e8_swiz(Dff_m, Dm_m, E_m);
+        DeviceTensor Wde_e = make_q2e8_swiz(Dm_m, Dff_m, E_m);
+        DeviceTensor Wge_s = make_q4_swiz(Dff_m, Dm_m, 1);
+        DeviceTensor Wue_s = make_q4_swiz(Dff_m, Dm_m, 1);
+        DeviceTensor Wde_s = make_q4_swiz(Dm_m, Dff_m, 1);
+        std::vector<float> ref_e8((size_t) (B_max * Dm_m)), ref_geglu((size_t) (B_max * Dm_m));
+        for (int b = 0; b < B_max; ++b) {
+            (void) launch_moe_ffn(kctx, W_rt, Wge_e, Wue_e, Wde_e, dx + (size_t) b * Dm_m, dy, 1, E_m, Ku_m,
+                                  nullptr, nullptr, true, st, false, &Wge_s, &Wue_s, &Wde_s, d_rs);
+            (void) hipMemcpyAsync(ref_e8.data() + (size_t) b * Dm_m, dy, (size_t) Dm_m * 4, hipMemcpyDeviceToHost, st);
+            (void) launch_moe_ffn(kctx, W_rt, Wge_e, Wue_e, Wde_e, dx + (size_t) b * Dm_m, dy, 1, E_m, Ku_m,
+                                  nullptr, nullptr, true, st, false, nullptr, nullptr, nullptr, nullptr,
+                                  nullptr, false, 1.0f, 0.0f, 1, 1, nullptr, nullptr, /*use_geglu=*/true);
+            (void) hipMemcpyAsync(ref_geglu.data() + (size_t) b * Dm_m, dy, (size_t) Dm_m * 4, hipMemcpyDeviceToHost, st);
+        }
+        (void) hipStreamSynchronize(st);
+        for (int B : Bs) {
+            (void) launch_moe_ffn(kctx, W_rt, Wge_e, Wue_e, Wde_e, dx, dy, B, E_m, Ku_m,
+                                  nullptr, nullptr, true, st, false, &Wge_s, &Wue_s, &Wde_s, d_rs);
+            std::vector<float> ge((size_t) (B * Dm_m));
+            (void) hipMemcpyAsync(ge.data(), dy, ge.size() * 4, hipMemcpyDeviceToHost, st);
+            (void) launch_moe_ffn(kctx, W_rt, Wge_e, Wue_e, Wde_e, dx, dy, B, E_m, Ku_m,
+                                  nullptr, nullptr, true, st, false, nullptr, nullptr, nullptr, nullptr,
+                                  nullptr, false, 1.0f, 0.0f, 1, 1, nullptr, nullptr, /*use_geglu=*/true);
+            std::vector<float> gg((size_t) (B * Dm_m));
+            (void) hipMemcpyAsync(gg.data(), dy, gg.size() * 4, hipMemcpyDeviceToHost, st);
+            (void) hipStreamSynchronize(st);
+            if (!check_eq(ge, ref_e8, B * (int) Dm_m) || !check_eq(gg, ref_geglu, B * (int) Dm_m)) {
+                std::fprintf(stderr, "    [FAIL] CompactMoE-Q2E8/GeGLU diverged at B=%d!\n", B);
+                ok_moe = false;
+            }
+        }
+        (void) hipFree(Wge_e.ptr); (void) hipFree(Wue_e.ptr); (void) hipFree(Wde_e.ptr);
+        (void) hipFree(Wge_s.ptr); (void) hipFree(Wue_s.ptr); (void) hipFree(Wde_s.ptr);
     }
     (void) hipFree(W_rt.ptr); (void) hipFree(d_rs);
 
@@ -4246,6 +4307,158 @@ bool test_wave3_wave4_batch_invariance(int dev) {
         }
         (void) hipFree(d_gk); (void) hipFree(d_gv); (void) hipFree(d_gks); (void) hipFree(d_gvs);
     }
+    // 7b. Wave 6D: Paged MLA (GLM-4.7-Flash / DeepSeek / HY4: 0-ULP B=1..63 + Gather vs Contiguous Verify!)
+    bool ok_pmla = true;
+    {
+        const int64_t M_NH = 20, M_NOPE = 192, M_ROPE = 64, M_LORA = 512, M_VH = 256;
+        const int64_t M_QKD = M_NOPE + M_ROPE, M_KVD = M_LORA + M_ROPE;
+        const size_t mla_pool_elems = (size_t) W4_TOT_PGS * 16ull * (size_t) M_KVD;
+        std::vector<uint16_t> h_mp(mla_pool_elems);
+        for (size_t i = 0; i < h_mp.size(); ++i) h_mp[i] = f32_to_fp16_host(ud(rng) * 0.35f);
+        uint16_t * d_mp = nullptr, * d_mscr = nullptr;
+        (void) hipMalloc(&d_mp,   h_mp.size() * 2); (void) hipMemcpy(d_mp, h_mp.data(), h_mp.size() * 2, hipMemcpyHostToDevice);
+        (void) hipMalloc(&d_mscr, (size_t) (256 * M_KVD) * 2);
+
+        // Preswizzled Q8_0 W_kv_b [M_NH*(M_NOPE+M_VH), M_LORA] — exercises dequant_to_bf16 parity path too!
+        const int64_t kvb_rows = M_NH * (M_NOPE + M_VH);
+        const size_t q8_rb = row_nbytes(TensorType::Q8_0, M_LORA);
+        std::vector<uint8_t> h_kvb_raw((size_t) kvb_rows * q8_rb), h_kvb_sw((size_t) kvb_rows * q8_rb);
+        for (auto & b : h_kvb_raw) b = (uint8_t) bd(rng);
+        for (int64_t r = 0; r < kvb_rows; ++r) {
+            for (int64_t bk = 0; bk < M_LORA / 32; ++bk) {
+                uint16_t h = f32_to_fp16_host(0.02f);
+                h_kvb_raw[(size_t) r * q8_rb + (size_t) bk * 34 + 0] = (uint8_t) (h & 0xFFu);
+                h_kvb_raw[(size_t) r * q8_rb + (size_t) bk * 34 + 1] = (uint8_t) (h >> 8);
+            }
+        }
+        MemoryManager::preswizzle_tile16(h_kvb_raw.data(), h_kvb_sw.data(), TensorType::Q8_0, kvb_rows, M_LORA);
+        DeviceTensor W_kvb{};
+        (void) hipMalloc(&W_kvb.ptr, h_kvb_sw.size());
+        (void) hipMemcpy(W_kvb.ptr, h_kvb_sw.data(), h_kvb_sw.size(), hipMemcpyHostToDevice);
+        W_kvb.type = TensorType::Q8_0; W_kvb.layout = WeightLayout::AMD_TILE16_SWIZ; W_kvb.tier = MemoryTier::VRAM;
+        W_kvb.ne[0] = M_LORA; W_kvb.ne[1] = kvb_rows; W_kvb.tensor_scale = 1.0f;
+
+        std::vector<float> h_mq((size_t) (W4_SLOTS * M_NH * M_QKD)), h_mkva((size_t) (W4_SLOTS * M_KVD)), h_mnw(M_LORA);
+        for (float & v : h_mq)   v = ud(rng) * 0.4f;
+        for (float & v : h_mkva) v = ud(rng) * 0.4f;
+        for (float & v : h_mnw)  v = 0.8f + 0.3f * std::abs(ud(rng));
+        float * d_mq = nullptr, * d_mkva = nullptr, * d_mnw = nullptr, * d_mo = nullptr;
+        (void) hipMalloc(&d_mq,   h_mq.size() * 4);
+        (void) hipMalloc(&d_mkva, h_mkva.size() * 4);
+        (void) hipMalloc(&d_mnw,  h_mnw.size() * 4); (void) hipMemcpy(d_mnw, h_mnw.data(), h_mnw.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMalloc(&d_mo,   (size_t) (W4_SLOTS * M_NH * M_VH) * 4);
+
+        RopeScalingParams mrp{}; mrp.freq_base = 1000000.0f;
+        const float sc_mla = 1.0f / std::sqrt((float) M_QKD);
+        std::vector<float> ref_pmla((size_t) (W4_SLOTS * M_NH * M_VH));
+        for (int b = 0; b < W4_SLOTS; ++b) {
+            (void) hipMemcpyAsync(d_mq,   h_mq.data()   + (size_t) b * M_NH * M_QKD, (size_t) (M_NH * M_QKD) * 4, hipMemcpyHostToDevice, st);
+            (void) hipMemcpyAsync(d_mkva, h_mkva.data() + (size_t) b * M_KVD,        (size_t) M_KVD * 4,          hipMemcpyHostToDevice, st);
+            launch_mla_rope_and_kv_store_paged(d_mq, d_mkva, d_mnw, 1e-6f, d_mp, d_pt, W4_MAX_PGS,
+                                               d_bsl + b, d_bpos + b, 0, 0, 1, M_NH, M_NOPE, M_LORA, M_ROPE, mrp, st);
+            launch_mla_absorb_attention_f16_paged(kctx, d_mq, d_mp, d_pt, W4_MAX_PGS, d_bsl + b, d_bpos + b,
+                                                  W_kvb, d_mo, 1, M_NH, M_NOPE, M_LORA, M_ROPE, M_VH, sc_mla, 0, 0.0f, nullptr, nullptr, st);
+            (void) hipMemcpyAsync(ref_pmla.data() + (size_t) b * M_NH * M_VH, d_mo, (size_t) (M_NH * M_VH) * 4, hipMemcpyDeviceToHost, st);
+        }
+        (void) hipStreamSynchronize(st);
+        for (int B : { 1, 16, 32, 63 }) {
+            (void) hipMemcpyAsync(d_mq,   h_mq.data(),   (size_t) (B * M_NH * M_QKD) * 4, hipMemcpyHostToDevice, st);
+            (void) hipMemcpyAsync(d_mkva, h_mkva.data(), (size_t) (B * M_KVD) * 4,        hipMemcpyHostToDevice, st);
+            launch_mla_rope_and_kv_store_paged(d_mq, d_mkva, d_mnw, 1e-6f, d_mp, d_pt, W4_MAX_PGS,
+                                               d_bsl, d_bpos, 0, 0, B, M_NH, M_NOPE, M_LORA, M_ROPE, mrp, st);
+            launch_mla_absorb_attention_f16_paged(kctx, d_mq, d_mp, d_pt, W4_MAX_PGS, d_bsl, d_bpos,
+                                                  W_kvb, d_mo, B, M_NH, M_NOPE, M_LORA, M_ROPE, M_VH, sc_mla, 0, 0.0f, nullptr, nullptr, st);
+            std::vector<float> gm((size_t) (B * M_NH * M_VH));
+            (void) hipMemcpyAsync(gm.data(), d_mo, gm.size() * 4, hipMemcpyDeviceToHost, st);
+            (void) hipStreamSynchronize(st);
+            if (!check_eq(gm, ref_pmla, (int) gm.size())) {
+                std::fprintf(stderr, "    [FAIL] PagedMLA diverged at B=%d!\n", B);
+                ok_pmla = false;
+            }
+        }
+        // Verify Paged MLA Gather + contiguous launch_mla_absorb_attention_f16 (solo-spec verify path!) == Paged MLA 0-ULP!
+        {
+            const int sid = 7;
+            const int64_t kv_len7 = h_bpos[(size_t) sid] + 1;
+            launch_paged_mla_kv_gather_layer(d_mp, d_mscr, d_pt, W4_MAX_PGS, sid, kv_len7, M_KVD, st);
+            launch_mla_absorb_attention_f16(kctx, d_mq + (size_t) sid * M_NH * M_QKD, d_mscr, W_kvb, d_mo,
+                                            1, kv_len7 - 1, M_NH, M_NOPE, M_LORA, M_ROPE, M_VH, 256,
+                                            sc_mla, 0, 0.0f, nullptr, nullptr, st, nullptr);
+            std::vector<float> gc((size_t) (M_NH * M_VH)), rp(ref_pmla.begin() + (ptrdiff_t) (sid * M_NH * M_VH),
+                                                              ref_pmla.begin() + (ptrdiff_t) ((sid + 1) * M_NH * M_VH));
+            (void) hipMemcpyAsync(gc.data(), d_mo, gc.size() * 4, hipMemcpyDeviceToHost, st);
+            (void) hipStreamSynchronize(st);
+            if (!check_eq(gc, rp, (int) gc.size())) {
+                std::fprintf(stderr, "    [FAIL] PagedMLA Gather vs Contiguous Verify diverged!\n");
+                ok_pmla = false;
+            }
+        }
+        (void) hipFree(d_mp); (void) hipFree(d_mscr); (void) hipFree(W_kvb.ptr);
+        (void) hipFree(d_mq); (void) hipFree(d_mkva); (void) hipFree(d_mnw); (void) hipFree(d_mo);
+    }
+
+    // 7c. Wave 6D: Paged Gemma-4 General Attention (D=512, K=V, v_norm_no_weight=true, SWA=64, softcap=50.0, 0-ULP B=1..63!)
+    bool ok_pg4 = true;
+    {
+        const int64_t G4_NH = 8, G4_NKV = 2, G4_HD = 512;
+        const size_t g4_pool_elems = (size_t) W4_TOT_PGS * (size_t) G4_NKV * 16ull * (size_t) G4_HD;
+        std::vector<uint16_t> h_g4k(g4_pool_elems), h_g4v(g4_pool_elems);
+        for (size_t i = 0; i < h_g4k.size(); ++i) {
+            h_g4k[i] = f32_to_fp16_host(ud(rng) * 0.35f);
+            h_g4v[i] = f32_to_fp16_host(ud(rng) * 0.35f);
+        }
+        uint16_t * d_g4k = nullptr, * d_g4v = nullptr;
+        (void) hipMalloc(&d_g4k, h_g4k.size() * 2); (void) hipMemcpy(d_g4k, h_g4k.data(), h_g4k.size() * 2, hipMemcpyHostToDevice);
+        (void) hipMalloc(&d_g4v, h_g4v.size() * 2); (void) hipMemcpy(d_g4v, h_g4v.data(), h_g4v.size() * 2, hipMemcpyHostToDevice);
+
+        std::vector<float> h_g4q((size_t) (W4_SLOTS * G4_NH * G4_HD)), h_g4ki((size_t) (W4_SLOTS * G4_NKV * G4_HD));
+        std::vector<float> h_g4qn(G4_HD), h_g4kn(G4_HD);
+        for (float & v : h_g4q)  v = ud(rng) * 0.4f;
+        for (float & v : h_g4ki) v = ud(rng) * 0.4f;
+        for (float & v : h_g4qn) v = 0.8f + 0.3f * std::abs(ud(rng));
+        for (float & v : h_g4kn) v = 0.8f + 0.3f * std::abs(ud(rng));
+        float * d_g4q = nullptr, * d_g4ki = nullptr, * d_g4o = nullptr, * d_g4qn = nullptr, * d_g4kn = nullptr;
+        (void) hipMalloc(&d_g4q,  h_g4q.size() * 4);
+        (void) hipMalloc(&d_g4ki, h_g4ki.size() * 4);
+        (void) hipMalloc(&d_g4o,  h_g4q.size() * 4);
+        (void) hipMalloc(&d_g4qn, G4_HD * 4); (void) hipMemcpy(d_g4qn, h_g4qn.data(), G4_HD * 4, hipMemcpyHostToDevice);
+        (void) hipMalloc(&d_g4kn, G4_HD * 4); (void) hipMemcpy(d_g4kn, h_g4kn.data(), G4_HD * 4, hipMemcpyHostToDevice);
+
+        RopeScalingParams g4rp{}; g4rp.scaling_type = 4; g4rp.freq_base = 1000000.0f; g4rp.partial_rotary_factor = 0.25f;
+        const float sc_g4 = 1.0f; // Gemma-4 uses scale=1.0 with QK-norm
+        std::vector<float> ref_pg4((size_t) (W4_SLOTS * G4_NH * G4_HD));
+        for (int b = 0; b < W4_SLOTS; ++b) {
+            (void) hipMemcpyAsync(d_g4q,  h_g4q.data()  + (size_t) b * G4_NH * G4_HD,  (size_t) (G4_NH * G4_HD) * 4,  hipMemcpyHostToDevice, st);
+            (void) hipMemcpyAsync(d_g4ki, h_g4ki.data() + (size_t) b * G4_NKV * G4_HD, (size_t) (G4_NKV * G4_HD) * 4, hipMemcpyHostToDevice, st);
+            launch_rope_scaled_kv_store_paged(d_g4q, d_g4ki, d_g4ki, d_g4k, d_g4v, d_pt, W4_MAX_PGS,
+                                              d_bsl + b, d_bpos + b, 0, 0, 1, G4_NH, G4_NKV, G4_HD, G4_HD, 128,
+                                              g4rp, st, d_g4qn, d_g4kn, 1e-6f, false, /*v_norm_no_weight=*/true);
+            launch_attention_general_f16_paged(d_g4q, d_g4k, d_g4v, d_pt, W4_MAX_PGS, d_bsl + b, d_bpos + b,
+                                               d_g4o, 1, G4_NH, G4_NKV, G4_HD, G4_HD, sc_g4, /*SWA=*/64, /*softcap=*/50.0f, nullptr, st, &kctx);
+            (void) hipMemcpyAsync(ref_pg4.data() + (size_t) b * G4_NH * G4_HD, d_g4o, (size_t) (G4_NH * G4_HD) * 4, hipMemcpyDeviceToHost, st);
+        }
+        (void) hipStreamSynchronize(st);
+        for (int B : { 1, 16, 32, 63 }) {
+            (void) hipMemcpyAsync(d_g4q,  h_g4q.data(),  (size_t) (B * G4_NH * G4_HD) * 4,  hipMemcpyHostToDevice, st);
+            (void) hipMemcpyAsync(d_g4ki, h_g4ki.data(), (size_t) (B * G4_NKV * G4_HD) * 4, hipMemcpyHostToDevice, st);
+            launch_rope_scaled_kv_store_paged(d_g4q, d_g4ki, d_g4ki, d_g4k, d_g4v, d_pt, W4_MAX_PGS,
+                                              d_bsl, d_bpos, 0, 0, B, G4_NH, G4_NKV, G4_HD, G4_HD, 128,
+                                              g4rp, st, d_g4qn, d_g4kn, 1e-6f, false, /*v_norm_no_weight=*/true);
+            launch_attention_general_f16_paged(d_g4q, d_g4k, d_g4v, d_pt, W4_MAX_PGS, d_bsl, d_bpos,
+                                               d_g4o, B, G4_NH, G4_NKV, G4_HD, G4_HD, sc_g4, /*SWA=*/64, /*softcap=*/50.0f, nullptr, st, &kctx);
+            std::vector<float> gg((size_t) (B * G4_NH * G4_HD));
+            (void) hipMemcpyAsync(gg.data(), d_g4o, gg.size() * 4, hipMemcpyDeviceToHost, st);
+            (void) hipStreamSynchronize(st);
+            if (!check_eq(gg, ref_pg4, (int) gg.size())) {
+                std::fprintf(stderr, "    [FAIL] PagedGemma4 diverged at B=%d!\n", B);
+                ok_pg4 = false;
+            }
+        }
+        (void) hipFree(d_g4k); (void) hipFree(d_g4v);
+        (void) hipFree(d_g4q); (void) hipFree(d_g4ki); (void) hipFree(d_g4o);
+        (void) hipFree(d_g4qn); (void) hipFree(d_g4kn);
+    }
+
     (void) hipFree(d_pt); (void) hipFree(d_bsl); (void) hipFree(d_bpos);
     (void) hipFree(d_pkf); (void) hipFree(d_pvf); (void) hipFree(d_pkq); (void) hipFree(d_pvq);
     (void) hipFree(d_pks); (void) hipFree(d_pvs);
@@ -4355,11 +4568,11 @@ bool test_wave3_wave4_batch_invariance(int dev) {
 
     const bool ok = ok_q4_2k && ok_q4_12k && ok_q6k && ok_f32 && ok_bf16 &&
                     ok_hc && ok_ba && ok_moe && ok_fa16 && ok_faq8 && ok_gdn &&
-                    ok_pfa && ok_bgdn && ok_bple;
-    std::printf("  Lin(I4:%d/%d Q6K:%d F32:%d BF16:%d) HC=%d BA=%d MoE=%d FA(16:%d Q8:%d) GDN=%d | W4(PagedFA=%d BGDN=%d BPLE=%d) | %s\n",
+                    ok_pfa && ok_pmla && ok_pg4 && ok_bgdn && ok_bple;
+    std::printf("  Lin(I4:%d/%d Q6K:%d F32:%d BF16:%d) HC=%d BA=%d MoE=%d FA(16:%d Q8:%d) GDN=%d | W4/6(PagedFA=%d MLA=%d G4=%d BGDN=%d BPLE=%d) | %s\n",
                 (int) ok_q4_2k, (int) ok_q4_12k, (int) ok_q6k, (int) ok_f32, (int) ok_bf16,
                 (int) ok_hc, (int) ok_ba, (int) ok_moe, (int) ok_fa16, (int) ok_faq8, (int) ok_gdn,
-                (int) ok_pfa, (int) ok_bgdn, (int) ok_bple,
+                (int) ok_pfa, (int) ok_pmla, (int) ok_pg4, (int) ok_bgdn, (int) ok_bple,
                 ok ? "PASS" : "FAIL");
     return ok;
 }

@@ -497,12 +497,36 @@ struct RunMetrics {
     std::vector<int32_t> generated_ids;
 };
 
+struct LiveBatchMetrics {
+    int      parallel_slots         = 1;
+    int      active_slots           = 0;
+    int      queued_requests        = 0;
+    int      kv_pages_used          = 0;
+    int      kv_pages_total         = 0;
+    int      kv_tokens_used         = 0;
+    int      kv_tokens_total        = 0;
+    int      lazy_state_slots_alloc = 0;
+    double   lazy_state_mib         = 0.0;
+    double   live_agg_tok_s         = 0.0;
+    double   live_per_stream_tok_s  = 0.0;
+    double   last_ttft_ms           = 0.0;
+    uint64_t batch_steps_total      = 0;
+    uint64_t solo_spec_drafted      = 0;
+    uint64_t solo_spec_accepted     = 0;
+    std::string spec_mode           = "none";
+    std::string kv_type             = "f16";
+    std::vector<int> device_ids;
+};
+
 class InferenceEngine : public NeuralDraftHook {
 public:
     InferenceEngine() = default;
     ~InferenceEngine() override;
 
     bool load(const EngineOptions & opts);
+    void unload();
+    bool is_loaded() const { return !ranks_.empty(); }
+    LiveBatchMetrics batch_metrics() const;
     bool run_worker_loop();
     bool is_distributed_worker() const { return comm_.is_usb4_distributed() && comm_.global_rank(0) != 0; }
     void reset_kv_cache();
@@ -624,6 +648,7 @@ private:
 
     struct BatchedRequest {
         std::vector<int32_t>     prompt_ids;
+        std::vector<int32_t>     history;
         int                      max_new_tokens = 128;
         SamplingParams           sp;
         double                   submit_ms      = 0.0;
@@ -722,10 +747,13 @@ private:
     std::vector<SlotMeta>                           slots_;
     std::vector<int32_t>                            free_pages_;
     std::thread                                     sched_thread_;
-    std::mutex                                      sched_mtx_;
+    mutable std::mutex                              sched_mtx_;
     std::condition_variable                         sched_cv_;
     std::deque<std::shared_ptr<BatchedRequest>>     pending_reqs_;
     bool                                            sched_stop_ = false;
+    size_t                                          gdn_bytes_per_slot_ = 0;
+    mutable std::mutex                              live_metrics_mtx_;
+    LiveBatchMetrics                                live_metrics_;
 };
 
 } // namespace rocmfpx

@@ -308,7 +308,41 @@ With automatic **Asymmetric TP MoE Sharding** (`--tp-split auto`, 64-aligned per
 - **Additional Multi-Quant & Multi-Architecture Batching Checks (`--bench-concurrency`, `pp=64, tg=128`, `1× R9700`)**:
   - **`Qwen4-35B-A3B-Q3_T_ROCMFPX-ldlq-had256`** (`--parallel 48`, `Q8_0` KV): `C=48` steady decode **`844.97 tok/s`** (`WallAgg 661.23 tok/s`, `21.10 GiB` VRAM, **`Parity(0=EXACT, last=EXACT)`**).
   - **`MiniCPM5-15B-A2.5B-Q4_T_ROCMFPX`** (standard GQA + 160E/16A MoE, `--parallel 16`, F16 KV): `C=16` steady decode **`772.91 tok/s`** (`WallAgg 687.53 tok/s`, `11.32 GiB` VRAM, **`Parity(0=EXACT, last=EXACT)`**).
-  - **`GLM-4.7-Flash` (MLA) & `Gemma-4-26B-A4B-it` (Ring-SWA / `D=512`)**: explicit safety guard in `src/engine.cpp` cleanly warns and falls back to `--parallel 1` when `--parallel > 1` is passed.
+
+---
+
+### 9E. Wave 6 — Full-Batch Paged HIP Graphs, Zero-Spill FP8-E4M3 FA2 Prefill, Universal Paged MLA/Gemma-4, Hybrid Solo-Spec, `2× TP` Continuous Batching & `ROCmFPX Studio v2`
+
+100% original MIT ROCmFPX kernels & runtime verified with:
+- **Register Spill Audit (`llvm-readelf --notes` on unbundled `gfx1201` fatbin)**: **`TOTAL_KERNELS=659 SPILLED=0`** (`MAX_VGPR=237`, `MAX_SGPR=107`, `0 B` private scratch across 100% of compiled `gfx1201` kernels).
+- **Cross-Arch Compilation**: Clean `hipcc` compilation across `gfx1030` (RDNA2), `gfx1100` (RDNA3), `gfx1151` (Strix Halo / RDNA3.5), and `gfx1201` (RDNA4).
+- **Self-Test Suite (`test-rocmfpx-engine`)**: **`18 / 18 ALL PASS`**, with `[TEST 18]` extended to cover 0-ULP batch-invariance across `PagedMLA` (+ preswizzled `Q8_0` `W_kv_b`), `PagedGemma4` (`D=512`, `K=V`, `v_norm`, `SWA=64`, `softcap=50`), `Q2_0_ROCME8` / `GeGLU` CompactMoE, and `BF16` MoE routers (`M=128`, explicit `fmaf` preventing FP-contraction drift).
+- **GPU Faults (`journalctl -k`)**: **`0`** amdgpu page faults / ring timeouts / GPU resets.
+
+#### Wave 6A — Full-Batch Paged HIP Graphs (`B=1..64`) Live HTTP/SSE Audit (`Qwen4-35B-A3B-Q4_0_ROCMI4`, `1× R9700`, `ctx=16384`, `Q8_0` KV, 63 Distinct Prompts, `max_tokens=64`, `concurrency_audit.py`)
+- **`CONCURRENCY: VALID`** (`knee: C=63`, `160 / 160` exact 64-hex SHA-256 match vs solo `C=1`):
+  - `C=1`: **`120.32 tok/s`** | TTFT `p50=22 ms / p99=22 ms`
+  - `C=16`: **`734.92 tok/s`** (`51.43 tok/s`/stream) | TTFT `p50=169 ms / p99=174 ms`
+  - `C=32`: **`925.89 tok/s`** (`32.34 tok/s`/stream) | TTFT `p50=211 ms / p99=317 ms`
+  - `C=48`: **`1,058.26 tok/s`** (`24.68 tok/s`/stream) | TTFT `p50=383 ms / p99=463 ms`
+  - `C=63`: **`1,142.84 tok/s`** (`20.46 tok/s`/stream) | TTFT `p50=384 ms / p99=603 ms`
+- Built-in `--bench-concurrency 16,32,48,63`: `C=16: 752.95`, `C=32: 975.82`, `C=48: 1,150.61`, `C=63: 1,255.95 tok/s` (`Parity(0=EXACT, last=EXACT)`).
+
+#### Wave 6B — Zero-Spill L3-Hot RDNA4 FP8-E4M3 WMMA FA2 Prefill (`k_fa2_wmma_fp8_d256`, `Qwen4-35B-A3B-Q4_0_ROCMI4`, `1× R9700`, `--batch 4096`)
+- **Quality Gate (8,192 tokens)**: FP16 FA2 `PPL = 5.1498` (`9,441.5 ms`) vs FP8-E4M3 FA2 **`PPL = 5.1330`** (`7,967.7 ms`, **`1.185×` faster** & lower perplexity, `0 B` spills).
+- **Long-Context Prefill**: `PP8192 = 11,562.83 tok/s` · `PP16384 = 10,808.65 tok/s` · **`PP32768 (F16 KV) = 9,433.64 tok/s`** (`+419 tok/s`) · **`PP32768 (Q8_0 KV) = 9,450.28 tok/s`** (`+1,161 tok/s`).
+
+#### Wave 6D + 6E — Universal Paged MLA / Gemma-4 + Hybrid Solo-Spec (`--parallel > 1 --spec ngram`) + `2× R9700 TP` Continuous Batching
+| Model & Config | `C=1` Solo-Spec *(vs Plain)* | Concurrent DecodeAgg *(WallAgg)* | Bit-Exact Parity |
+|---|---:|---:|---|
+| **`GLM-4.7-Flash-Q4_0_ROCMI4`** (`1× R9700`, Paged MLA, `--parallel 16/32 --spec ngram`) | **`207.35 tok/s`** *(**2.83×** vs 73.25)* | `C=16`: **`418.21`** (`389.22`) · `C=32`: **`531.42 tok/s`** | **Parity(0=EXACT, last=EXACT)** |
+| **`Gemma-4-26B-A4B-it-Q4_0_ROCMI4`** (`1× R9700`, Paged SWA+Global `D=512`, `--parallel 16 --spec ngram`) | **`192.47 tok/s`** *(**2.78×** vs 69.23)* | `C=16`: **`564.43 tok/s`** (`509.33`) | **Parity(0=EXACT, last=EXACT)** |
+| **`MiniCPM5-15B-A2.5B-Q4_0_ROCMI4`** (`1× R9700`, `--parallel 16 --spec ngram`) | **`276.67 tok/s`** *(**2.61×** vs 106.09)* | `C=16`: **`831.24 tok/s`** | **Parity(0=EXACT, last=EXACT)** |
+| **`MiniCPM5-15B-A2.5B-Q4_0_ROCMI4`** (`2× R9700 TP`, `--devices 0,1 --parallel 16 --spec ngram`) | — | `C=16`: **`946.12 tok/s`** (`864.06`) | **Parity(0=EXACT, last=EXACT)** |
+
+#### `ROCmFPX Studio v2` End-to-End Verification (`1× R9700`, Live HTTP)
+- Verified `GET /` (zero-dependency HTML + `node --check` validated JS), `GET /api/status` (batch slots, Paged KV pages/tokens, lazy FP32 state, dual throughput sparkline fields), `GET /api/gpus`, `GET /api/jobs`, `POST /api/bench/quick` (in-process `PP64 = 2,858.9 tok/s | TG32 = 228.13 tok/s`), and **`POST /api/model/load` live VRAM hot-swap** (`MiniCPM5-15B` -> `GLM-4.7-Flash` in **`1.0 s`** with clean request drain, refreshed Jinja2 template profile, and verified post-swap `/v1/chat/completions`).
+
 
 
 

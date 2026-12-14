@@ -12,6 +12,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1981,8 +1982,9 @@ struct RecentRun {
 
 struct BgJob {
     std::string id;
-    std::string kind;        // "quantize" | "hf_download"
+    std::string kind;        // "quantize" | "hf_download" | "bench"
     std::string status = "running"; // "running" | "done" | "failed" | "cancelled"
+    int64_t     created_at = 0;
     double      pct    = 0.0;
     int64_t     done   = 0;
     int64_t     total  = 0;
@@ -1995,12 +1997,13 @@ struct BgJob {
     fpx::process_id child_pid = 0;
     std::mutex  mtx;
 
-    std::string snapshot_json() {
+    Json snapshot_obj() {
         std::lock_guard<std::mutex> lk(mtx);
         Json j = Json::make_obj();
         j.set("id", Json::make_str(id));
         j.set("kind", Json::make_str(kind));
         j.set("status", Json::make_str(status));
+        j.set("created_at", Json::make_int(created_at));
         j.set("pct", Json::make_num(pct));
         j.set("done", Json::make_int(done));
         j.set("total", Json::make_int(total));
@@ -2010,7 +2013,11 @@ struct BgJob {
         j.set("detail", Json::make_str(detail));
         j.set("output_path", Json::make_str(output_path));
         j.set("error", Json::make_str(error));
-        return json_dump(j);
+        return j;
+    }
+
+    std::string snapshot_json() {
+        return json_dump(snapshot_obj());
     }
 };
 
@@ -2018,14 +2025,17 @@ struct JobManager {
     std::mutex mtx;
     std::atomic<uint64_t> seq{ 0 };
     std::unordered_map<std::string, std::shared_ptr<BgJob>> jobs;
+    std::vector<std::string> order;
 
     std::shared_ptr<BgJob> create(const std::string & kind, const std::string & out_path) {
         auto j = std::make_shared<BgJob>();
-        j->id = "job_" + std::to_string(unix_now_s()) + "_" + std::to_string(++seq);
+        j->created_at = unix_now_s();
+        j->id = "job_" + std::to_string(j->created_at) + "_" + std::to_string(++seq);
         j->kind = kind;
         j->output_path = out_path;
         std::lock_guard<std::mutex> lk(mtx);
         jobs[j->id] = j;
+        order.push_back(j->id);
         return j;
     }
 
@@ -2033,6 +2043,26 @@ struct JobManager {
         std::lock_guard<std::mutex> lk(mtx);
         auto it = jobs.find(id);
         return (it != jobs.end()) ? it->second : nullptr;
+    }
+
+    std::string list_snapshots_json(size_t max_items = 50) {
+        std::vector<std::shared_ptr<BgJob>> list;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            const size_t n = order.size();
+            const size_t take = std::min(n, max_items);
+            list.reserve(take);
+            for (size_t i = 0; i < take; ++i) {
+                auto it = jobs.find(order[n - 1 - i]);
+                if (it != jobs.end()) list.push_back(it->second);
+            }
+        }
+        Json arr = Json::make_arr();
+        arr.arr.reserve(list.size());
+        for (const auto & j : list) arr.arr.push_back(j->snapshot_obj());
+        Json root = Json::make_obj();
+        root.set("jobs", std::move(arr));
+        return json_dump(root);
     }
 };
 
@@ -2452,19 +2482,56 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                          opts.chat_template_path.c_str());
         }
     }
-    const ChatTemplateProfile tmpl_profile = build_chat_template_profile(engine.config(), engine.tokenizer(), custom_tmpl);
+    std::mutex meta_mtx;
+    std::string cur_model_alias = opts.model_alias;
+    ChatTemplateProfile cur_tmpl_profile = build_chat_template_profile(engine.config(), engine.tokenizer(), custom_tmpl);
+    auto get_model_alias = [&]() -> std::string {
+        std::lock_guard<std::mutex> lk(meta_mtx);
+        return cur_model_alias;
+    };
+    auto get_tmpl_profile = [&]() -> ChatTemplateProfile {
+        std::lock_guard<std::mutex> lk(meta_mtx);
+        return cur_tmpl_profile;
+    };
 
-    std::printf("ROCmFPX %s listening on http://%s:%d (API: /v1, model='%s', template=%s, ctx=%d, spec=%d, webui=%s, access=%s)\n",
-                opts.enable_webui ? "OpenAI Server & Alpha Web Dashboard" : "OpenAI API Server (headless)",
-                opts.host.c_str(), opts.port, opts.model_alias.c_str(),
-                tmpl_profile.family.c_str(),
-                engine.max_seq_len(), (int) engine.options().spec.mode,
+    std::printf("ROCmFPX %s listening on http://%s:%d (API: /v1, model='%s', template=%s, ctx=%d, parallel=%d, spec=%s, webui=%s, access=%s)\n",
+                opts.enable_webui ? "OpenAI Server & Studio v2 Dashboard" : "OpenAI API Server (headless)",
+                opts.host.c_str(), opts.port, cur_model_alias.c_str(),
+                cur_tmpl_profile.family.c_str(),
+                engine.max_seq_len(), engine.parallel_slots(), spec_mode_name(engine.options().spec.mode),
                 opts.enable_webui ? "ON" : "OFF",
                 opts.allow_public ? "PUBLIC" : "LAN+Tailscale-only");
     std::fflush(stdout);
 
     std::mutex gpu_mtx;
     std::mutex stats_mtx;
+    std::mutex reload_mtx;
+    std::condition_variable reload_cv;
+    int  active_infer = 0;
+    bool reloading    = false;
+
+    struct InferGuard {
+        std::mutex & mtx;
+        std::condition_variable & cv;
+        int & active;
+        bool acquired = false;
+        InferGuard(std::mutex & m, std::condition_variable & c, int & a, bool & rel)
+            : mtx(m), cv(c), active(a) {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (!rel) {
+                ++active;
+                acquired = true;
+            }
+        }
+        ~InferGuard() {
+            if (acquired) {
+                std::lock_guard<std::mutex> lk(mtx);
+                --active;
+                if (active == 0) cv.notify_all();
+            }
+        }
+    };
+
     std::deque<RecentRun> recent_runs;
     JobManager job_mgr;
     std::atomic<uint64_t> req_seq{ 0 };
@@ -2473,6 +2540,95 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
         std::lock_guard<std::mutex> lk(stats_mtx);
         recent_runs.push_back({ m.prompt_tokens, m.cached_prefix_tokens, m.generated_tokens, m.prefill_tok_s, m.decode_tok_s, fr });
         if (recent_runs.size() > 32) recent_runs.pop_front();
+    };
+
+    auto build_status_json = [&]() -> std::string {
+        bool is_reloading = false;
+        {
+            std::lock_guard<std::mutex> rlk(reload_mtx);
+            is_reloading = reloading;
+        }
+        Json st = Json::make_obj();
+        st.set("reloading", Json::make_bool(is_reloading));
+        st.set("model_alias", Json::make_str(get_model_alias()));
+        st.set("model_dir", Json::make_str(opts.model_dir));
+        st.set("access_policy", Json::make_str(opts.allow_public ? "public" : "lan_tailscale_only"));
+        st.set("bind_host", Json::make_str(opts.host));
+        st.set("port", Json::make_int(opts.port));
+        if (!is_reloading) {
+            const auto & cfg = engine.config();
+            const LiveBatchMetrics bm = engine.batch_metrics();
+            const ChatTemplateProfile tp = get_tmpl_profile();
+            st.set("model_name", Json::make_str(cfg.name));
+            st.set("architecture", Json::make_str(cfg.architecture));
+            st.set("template_family", Json::make_str(tp.family));
+            st.set("container_format", Json::make_str(engine.container_format()));
+            st.set("model_path", Json::make_str(engine.options().model_path));
+            st.set("draft_model_path", Json::make_str(engine.options().draft_model_path));
+            st.set("n_layer", Json::make_int(cfg.n_layer));
+            st.set("n_embd", Json::make_int(cfg.n_embd));
+            st.set("n_head", Json::make_int(cfg.n_head));
+            st.set("n_head_kv", Json::make_int(cfg.n_head_kv));
+            st.set("n_expert", Json::make_int(cfg.n_expert));
+            st.set("n_expert_used", Json::make_int(cfg.n_expert_used));
+            st.set("max_seq_len", Json::make_int(engine.max_seq_len()));
+            st.set("context_native", Json::make_int(cfg.n_ctx_train));
+            st.set("kv_type", Json::make_str(engine.options().kv_type == KvCacheType::Q8_0 ? "Q8_0" : "F16"));
+            st.set("spec_mode", Json::make_str(spec_mode_name(engine.options().spec.mode)));
+            st.set("draft_mode", Json::make_str(engine.has_dflash2() ? "DFlash2" : (engine.has_mtp() ? "MTP" : "OFF")));
+            st.set("parallel_slots", Json::make_int(bm.parallel_slots));
+            st.set("active_slots", Json::make_int(bm.active_slots));
+            st.set("queued_requests", Json::make_int(bm.queued_requests));
+            st.set("kv_pages_used", Json::make_int(bm.kv_pages_used));
+            st.set("kv_pages_total", Json::make_int(bm.kv_pages_total));
+            st.set("kv_tokens_used", Json::make_int(bm.kv_tokens_used));
+            st.set("kv_tokens_total", Json::make_int(bm.kv_tokens_total));
+            st.set("lazy_state_slots_alloc", Json::make_int(bm.lazy_state_slots_alloc));
+            st.set("lazy_state_mib", Json::make_num(bm.lazy_state_mib));
+            st.set("live_agg_tok_s", Json::make_num(bm.live_agg_tok_s));
+            st.set("live_per_stream_tok_s", Json::make_num(bm.live_per_stream_tok_s));
+            st.set("last_ttft_ms", Json::make_num(bm.last_ttft_ms));
+            st.set("batch_steps_total", Json::make_int((int64_t) bm.batch_steps_total));
+            st.set("solo_spec_drafted", Json::make_int((int64_t) bm.solo_spec_drafted));
+            st.set("solo_spec_accepted", Json::make_int((int64_t) bm.solo_spec_accepted));
+            Json devs = Json::make_arr();
+            for (int d : bm.device_ids) devs.arr.push_back(Json::make_int(d));
+            st.set("devices", std::move(devs));
+
+            Json batch = Json::make_obj();
+            batch.set("parallel_slots", Json::make_int(bm.parallel_slots));
+            batch.set("active_slots", Json::make_int(bm.active_slots));
+            batch.set("queued_requests", Json::make_int(bm.queued_requests));
+            batch.set("kv_pages_used", Json::make_int(bm.kv_pages_used));
+            batch.set("kv_pages_total", Json::make_int(bm.kv_pages_total));
+            batch.set("kv_tokens_used", Json::make_int(bm.kv_tokens_used));
+            batch.set("kv_tokens_total", Json::make_int(bm.kv_tokens_total));
+            batch.set("lazy_state_slots_alloc", Json::make_int(bm.lazy_state_slots_alloc));
+            batch.set("lazy_state_mib", Json::make_num(bm.lazy_state_mib));
+            batch.set("live_agg_tok_s", Json::make_num(bm.live_agg_tok_s));
+            batch.set("live_per_stream_tok_s", Json::make_num(bm.live_per_stream_tok_s));
+            batch.set("last_ttft_ms", Json::make_num(bm.last_ttft_ms));
+            batch.set("batch_steps_total", Json::make_int((int64_t) bm.batch_steps_total));
+            batch.set("solo_spec_drafted", Json::make_int((int64_t) bm.solo_spec_drafted));
+            batch.set("solo_spec_accepted", Json::make_int((int64_t) bm.solo_spec_accepted));
+            st.set("batch", std::move(batch));
+        }
+        Json runs = Json::make_arr();
+        {
+            std::lock_guard<std::mutex> lk(stats_mtx);
+            for (const auto & r : recent_runs) {
+                Json ro = Json::make_obj();
+                ro.set("prompt", Json::make_int(r.prompt));
+                ro.set("cached", Json::make_int(r.cached));
+                ro.set("gen", Json::make_int(r.gen));
+                ro.set("prefill_tok_s", Json::make_num(r.prefill_tok_s));
+                ro.set("decode_tok_s", Json::make_num(r.decode_tok_s));
+                ro.set("finish", Json::make_str(r.finish));
+                runs.arr.push_back(std::move(ro));
+            }
+        }
+        st.set("recent_runs", std::move(runs));
+        return json_dump(st);
     };
 
     auto handle_one = [&](fpx::sock_t cfd, std::string & carry, bool is_reused, bool allow_ka) -> bool {
@@ -2631,44 +2787,274 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
         }
 
         if (req.method == "GET" && req.path == "/api/status") {
-            const auto & cfg = engine.config();
-            Json st = Json::make_obj();
-            st.set("model_alias", Json::make_str(opts.model_alias));
-            st.set("model_name", Json::make_str(cfg.name));
-            st.set("architecture", Json::make_str(cfg.architecture));
-            st.set("container_format", Json::make_str(engine.container_format()));
-            st.set("model_path", Json::make_str(engine.options().model_path));
-            st.set("model_dir", Json::make_str(opts.model_dir));
-            st.set("n_layer", Json::make_int(cfg.n_layer));
-            st.set("n_embd", Json::make_int(cfg.n_embd));
-            st.set("n_head", Json::make_int(cfg.n_head));
-            st.set("n_head_kv", Json::make_int(cfg.n_head_kv));
-            st.set("n_expert", Json::make_int(cfg.n_expert));
-            st.set("n_expert_used", Json::make_int(cfg.n_expert_used));
-            st.set("max_seq_len", Json::make_int(engine.max_seq_len()));
-            st.set("context_native", Json::make_int(cfg.n_ctx_train));
-            st.set("kv_type", Json::make_str(engine.options().kv_type == KvCacheType::Q8_0 ? "Q8_0" : "F16"));
-            st.set("spec_mode", Json::make_str(spec_mode_name(engine.options().spec.mode)));
-            st.set("draft_mode", Json::make_str(engine.has_dflash2() ? "DFlash2" : (engine.has_mtp() ? "MTP" : "OFF")));
-            st.set("access_policy", Json::make_str(opts.allow_public ? "public" : "lan_tailscale_only"));
-            st.set("bind_host", Json::make_str(opts.host));
-            st.set("port", Json::make_int(opts.port));
-            Json runs = Json::make_arr();
-            {
-                std::lock_guard<std::mutex> lk(stats_mtx);
-                for (const auto & r : recent_runs) {
-                    Json ro = Json::make_obj();
-                    ro.set("prompt", Json::make_int(r.prompt));
-                    ro.set("cached", Json::make_int(r.cached));
-                    ro.set("gen", Json::make_int(r.gen));
-                    ro.set("prefill_tok_s", Json::make_num(r.prefill_tok_s));
-                    ro.set("decode_tok_s", Json::make_num(r.decode_tok_s));
-                    ro.set("finish", Json::make_str(r.finish));
-                    runs.arr.push_back(std::move(ro));
-                }
+            return send_json_response(cfd, 200, "OK", build_status_json(), cors_origin, "", wants_ka) && wants_ka;
+        }
+
+        if (req.method == "GET" && req.path == "/api/jobs") {
+            return send_json_response(cfd, 200, "OK", job_mgr.list_snapshots_json(50), cors_origin, "", wants_ka) && wants_ka;
+        }
+
+        // One-click live Model Hot-Swap: drains active inference, unloads VRAM cleanly, loads new model!
+        if (req.method == "POST" && req.path == "/api/model/load") {
+            Json body;
+            JsonParser jp(req.body);
+            if (!jp.parse(body) || !body.is_obj()) {
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Invalid JSON\"}", cors_origin);
+                return false;
             }
-            st.set("recent_runs", std::move(runs));
-            return send_json_response(cfd, 200, "OK", json_dump(st), cors_origin, "", wants_ka) && wants_ka;
+            const std::string mpath = trim_ws(body.str_or("model_path"));
+            if (mpath.empty()) {
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":\"model_path is required\"}", cors_origin);
+                return false;
+            }
+            std::error_code ec;
+            if (!std::filesystem::exists(std::filesystem::path(mpath), ec)) {
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Model path does not exist on disk\"}", cors_origin);
+                return false;
+            }
+            {
+                std::unique_lock<std::mutex> rlk(reload_mtx);
+                if (reloading) {
+                    (void) send_json_response(cfd, 409, "Conflict", "{\"error\":\"Another model reload is already in progress\"}", cors_origin);
+                    return false;
+                }
+                reloading = true;
+                reload_cv.wait(rlk, [&]() { return active_infer == 0; });
+            }
+            struct ReloadExitGuard {
+                std::mutex & mtx;
+                std::condition_variable & cv;
+                bool & flag;
+                ~ReloadExitGuard() {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    flag = false;
+                    cv.notify_all();
+                }
+            } reload_guard{ reload_mtx, reload_cv, reloading };
+
+            std::lock_guard<std::mutex> glk(gpu_mtx);
+            EngineOptions new_opts = engine.options();
+            new_opts.model_path = mpath;
+            if (body.get("draft_model_path") && body.get("draft_model_path")->is_str()) {
+                new_opts.draft_model_path = trim_ws(body.str_or("draft_model_path"));
+            } else {
+                new_opts.draft_model_path.clear();
+            }
+            if (const Json * jdevs = body.get("devices"); jdevs && jdevs->is_arr() && !jdevs->arr.empty()) {
+                std::vector<int> devs;
+                for (const auto & d : jdevs->arr) {
+                    if (d.is_num()) devs.push_back((int) d.nval);
+                }
+                if (!devs.empty()) new_opts.mem.device_ids = std::move(devs);
+            }
+            if (new_opts.mem.device_ids.size() <= 1) {
+                new_opts.mem.parallel_mode = ParallelMode::SINGLE_GPU;
+            } else {
+                new_opts.mem.parallel_mode = ParallelMode::TENSOR_PARALLEL;
+            }
+            if (body.get("ctx") && body.get("ctx")->is_num()) {
+                new_opts.max_seq_len = std::max(512, (int) body.int_or("ctx", new_opts.max_seq_len));
+            }
+            if (body.get("parallel_slots") && body.get("parallel_slots")->is_num()) {
+                new_opts.parallel_slots = std::max(1, std::min(64, (int) body.int_or("parallel_slots", new_opts.parallel_slots)));
+            }
+            if (body.get("batch") && body.get("batch")->is_num()) {
+                new_opts.max_batch_tokens = std::max(256, std::min(8192, (int) body.int_or("batch", new_opts.max_batch_tokens)));
+            }
+            if (body.get("kv_type") && body.get("kv_type")->is_str()) {
+                const std::string kv = to_lower_ascii(trim_ws(body.str_or("kv_type")));
+                new_opts.kv_type = (kv == "q8_0" || kv == "q8") ? KvCacheType::Q8_0 : KvCacheType::F16;
+                new_opts.kv_type_auto = false;
+            }
+            if (body.get("spec_mode") && body.get("spec_mode")->is_str()) {
+                new_opts.spec.mode = parse_spec_mode(trim_ws(body.str_or("spec_mode")));
+            }
+            if (body.get("kv_pool_mb") && body.get("kv_pool_mb")->is_num()) {
+                new_opts.kv_pool_mb = (size_t) std::max<int64_t>(0, body.int_or("kv_pool_mb", 0));
+            }
+
+            std::fprintf(stderr, "[STUDIO] Hot-swapping model -> %s (ctx=%d, parallel=%d, kv=%s, spec=%s, gpus=%zu)\n",
+                         new_opts.model_path.c_str(), new_opts.max_seq_len, new_opts.parallel_slots,
+                         new_opts.kv_type == KvCacheType::Q8_0 ? "Q8_0" : "F16",
+                         spec_mode_name(new_opts.spec.mode), new_opts.mem.device_ids.size());
+            if (!engine.load(new_opts)) {
+                (void) send_json_response(cfd, 500, "Internal Server Error",
+                                          "{\"error\":\"Failed to load model checkpoint (verify path, format, and available VRAM)\"}",
+                                          cors_origin);
+                return false;
+            }
+            std::string new_alias = trim_ws(body.str_or("model_alias"));
+            if (new_alias.empty()) {
+                new_alias = std::filesystem::path(mpath).stem().string();
+                if (new_alias.empty()) new_alias = "rocmfpx-model";
+            }
+            {
+                std::lock_guard<std::mutex> mlk(meta_mtx);
+                cur_model_alias = new_alias;
+                cur_tmpl_profile = build_chat_template_profile(engine.config(), engine.tokenizer(), custom_tmpl);
+            }
+            {
+                std::lock_guard<std::mutex> slk(stats_mtx);
+                recent_runs.clear();
+            }
+            // Clear reloading flag before building status response so reloading=false in returned snapshot!
+            {
+                std::lock_guard<std::mutex> rlk(reload_mtx);
+                reloading = false;
+                reload_cv.notify_all();
+            }
+            return send_json_response(cfd, 200, "OK", build_status_json(), cors_origin, "", wants_ka) && wants_ka;
+        }
+
+        // Quick Benchmark Job: in-process (zero extra VRAM) for currently loaded model, subprocess for other checkpoints!
+        if (req.method == "POST" && req.path == "/api/bench/quick") {
+            Json body;
+            JsonParser jp(req.body);
+            if (!jp.parse(body) || !body.is_obj()) {
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Invalid JSON\"}", cors_origin);
+                return false;
+            }
+            std::string mpath = trim_ws(body.str_or("model_path"));
+            if (mpath.empty()) mpath = engine.options().model_path;
+            const int pp   = std::max(16, std::min(4096, (int) body.int_or("prompt_len", 128)));
+            const int tg   = std::max(16, std::min(512,  (int) body.int_or("gen_len", 64)));
+            const int reps = std::max(1,  std::min(5,    (int) body.int_or("reps", 2)));
+            int dev_id     = (int) body.int_or("device_id", -1);
+            if (dev_id < 0) {
+                const auto & cur_devs = engine.options().mem.device_ids;
+                dev_id = cur_devs.empty() ? 0 : cur_devs[0];
+            }
+            std::error_code ec;
+            if (mpath.empty() || !std::filesystem::exists(std::filesystem::path(mpath), ec)) {
+                (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":\"Model file not found\"}", cors_origin);
+                return false;
+            }
+            const bool is_loaded_model = (mpath == engine.options().model_path);
+            auto job = job_mgr.create("bench", mpath);
+            {
+                std::lock_guard<std::mutex> lk(job->mtx);
+                job->total  = reps;
+                job->detail = is_loaded_model ? "Running in-process benchmark on loaded model..."
+                                              : ("Launching subprocess benchmark on GPU[" + std::to_string(dev_id) + "]...");
+            }
+            if (is_loaded_model) {
+                std::thread([job, pp, tg, reps, &engine, &gpu_mtx, &reload_mtx, &reload_cv, &active_infer, &reloading]() {
+                    InferGuard ig(reload_mtx, reload_cv, active_infer, reloading);
+                    if (!ig.acquired) {
+                        std::lock_guard<std::mutex> lk(job->mtx);
+                        job->status = "failed";
+                        job->error  = "Model reload in progress";
+                        return;
+                    }
+                    const int vocab = std::max(1024, (int) engine.config().n_vocab);
+                    std::vector<int32_t> prompt((size_t) pp);
+                    for (int i = 0; i < pp; ++i) prompt[(size_t) i] = 100 + ((i * 131 + 17) % std::min(vocab - 200, 30000));
+                    SamplingParams sp;
+                    sp.temperature  = 0.0f;
+                    sp.cache_prompt = false;
+                    double sum_pp = 0.0, sum_tg = 0.0;
+                    int ok_reps = 0;
+                    for (int rep = 0; rep < reps; ++rep) {
+                        {
+                            std::lock_guard<std::mutex> lk(job->mtx);
+                            if (job->status == "cancelled") return;
+                        }
+                        RunMetrics m;
+                        bool ok = false;
+                        {
+                            std::unique_lock<std::mutex> glk(gpu_mtx, std::defer_lock);
+                            if (engine.parallel_slots() <= 1) glk.lock();
+                            ok = engine.generate_tokens(prompt, tg, sp, m);
+                        }
+                        if (!ok) {
+                            std::lock_guard<std::mutex> lk(job->mtx);
+                            job->status = "failed";
+                            job->error  = "In-process benchmark failed";
+                            return;
+                        }
+                        sum_pp += m.prefill_tok_s;
+                        sum_tg += m.decode_tok_s;
+                        ++ok_reps;
+                        char buf[256];
+                        std::snprintf(buf, sizeof(buf), "Rep %d/%d | PP%d=%.1f tok/s | TG%d=%.2f tok/s (avg TG=%.2f tok/s)",
+                                      rep + 1, reps, pp, m.prefill_tok_s, tg, m.decode_tok_s, sum_tg / ok_reps);
+                        std::lock_guard<std::mutex> lk(job->mtx);
+                        job->done   = rep + 1;
+                        job->pct    = 100.0 * (double) (rep + 1) / (double) reps;
+                        job->detail = buf;
+                    }
+                    char fin[256];
+                    std::snprintf(fin, sizeof(fin), "PP%d = %.1f tok/s  |  TG%d = %.2f tok/s  (%d reps, live engine)",
+                                  pp, sum_pp / std::max(1, ok_reps), tg, sum_tg / std::max(1, ok_reps), ok_reps);
+                    std::lock_guard<std::mutex> lk(job->mtx);
+                    if (job->status != "cancelled") {
+                        job->pct    = 100.0;
+                        job->status = "done";
+                        job->detail = fin;
+                    }
+                }).detach();
+            } else {
+                const std::string ebin = fpx::executable_path().empty() ? "rocmfpx-engine" : fpx::executable_path();
+                std::thread([job, ebin, mpath, dev_id, pp, tg, reps]() {
+                    const int ctx_sz = std::max(1024, pp + tg + 128);
+                    std::vector<std::string> cmd = {
+                        ebin, "-m", mpath, "--devices", std::to_string(dev_id),
+                        "--ctx", std::to_string(ctx_sz), "--bench", std::to_string(pp), std::to_string(tg),
+                        "--reps", std::to_string(reps), "--no-webui"
+                    };
+                    fpx::child_process cp;
+                    if (!fpx::spawn_child(cmd, fpx::stdio_mode::capture, /*merge_stderr=*/true, cp)) {
+                        std::lock_guard<std::mutex> lk(job->mtx);
+                        job->status = "failed";
+                        job->error  = "Failed to start benchmark process";
+                        return;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(job->mtx);
+                        job->child_pid = fpx::child_id(cp);
+                    }
+                    FILE * f = (cp.read_fd >= 0) ? ::fdopen(cp.read_fd, "r") : nullptr;
+                    if (f) cp.read_fd = -1;
+                    char line_buf[2048];
+                    std::string summary, last_line;
+                    int seen_reps = 0;
+                    while (f && std::fgets(line_buf, sizeof(line_buf), f)) {
+                        std::string line = trim_ws(line_buf);
+                        if (line.empty()) continue;
+                        last_line = line;
+                        if (line.find("ROCmFPX Engine Loaded") != std::string::npos) {
+                            std::lock_guard<std::mutex> lk(job->mtx);
+                            job->pct    = 20.0;
+                            job->detail = "Loaded checkpoint on GPU[" + std::to_string(dev_id) + "] — warming up...";
+                        } else if (line.find("BENCH") != std::string::npos || line.find("Prefill") != std::string::npos ||
+                                   line.find("tok/s") != std::string::npos) {
+                            ++seen_reps;
+                            summary = line;
+                            std::lock_guard<std::mutex> lk(job->mtx);
+                            job->done   = std::min<int64_t>(reps, seen_reps);
+                            job->pct    = std::min(95.0, 25.0 + 70.0 * (double) job->done / (double) reps);
+                            job->detail = line;
+                        }
+                    }
+                    if (f) std::fclose(f);
+                    const int rc = fpx::child_wait(cp);
+                    std::lock_guard<std::mutex> lk(job->mtx);
+                    job->child_pid = 0;
+                    if (job->status == "cancelled") return;
+                    if (rc == 0) {
+                        job->pct    = 100.0;
+                        job->done   = reps;
+                        job->status = "done";
+                        if (!summary.empty()) job->detail = summary;
+                    } else {
+                        job->status = "failed";
+                        job->error  = last_line.empty() ? "Benchmark exited with error (check VRAM availability)" : last_line;
+                    }
+                }).detach();
+            }
+            Json resp = Json::make_obj();
+            resp.set("job_id", Json::make_str(job->id));
+            return send_json_response(cfd, 200, "OK", json_dump(resp), cors_origin, "", wants_ka) && wants_ka;
         }
 
         if (req.method == "GET" && req.path == "/api/models/local") {
@@ -2850,6 +3236,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             const std::string qtype  = trim_ws(body.str_or("quant_type", "Q4_T_ROCMFPX"));
             const bool preswizzle    = body.bool_or("preswizzle", true);
             const int  hadamard      = (int) body.int_or("hadamard", 0);
+            const bool lm_head_q4    = body.bool_or("lm_head_q4", false);
             if (in_p.empty() || out_p.empty()) {
                 (void) send_json_response(cfd, 400, "Bad Request", "{\"error\":\"input_path and output_path required\"}");
                 return false;
@@ -2857,10 +3244,11 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             auto job = job_mgr.create("quantize", out_p);
             const std::string qbin = opts.quantizer_bin.empty() ? "rocmfpx-quantize" : opts.quantizer_bin;
 
-            std::thread([job, qbin, in_p, out_p, qtype, preswizzle, hadamard]() {
+            std::thread([job, qbin, in_p, out_p, qtype, preswizzle, hadamard, lm_head_q4]() {
                 std::vector<std::string> cmd = { qbin, "-i", in_p, "-o", out_p, "-t", qtype, "--json-progress" };
                 if (!preswizzle) cmd.push_back("--no-preswizzle");
                 if (hadamard == 256) { cmd.push_back("--hadamard"); cmd.push_back("256"); }
+                if (lm_head_q4) cmd.push_back("--lm-head-q4");
                 fpx::child_process cp;
                 if (!fpx::spawn_child(cmd, fpx::stdio_mode::capture, /*merge_stderr=*/true, cp)) {
                     std::lock_guard<std::mutex> lk(job->mtx);
@@ -2965,16 +3353,22 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
         }
 
         if (req.method == "GET" && (req.path == "/health" || req.path == "/v1/health")) {
+            bool is_rel = false;
+            {
+                std::lock_guard<std::mutex> rlk(reload_mtx);
+                is_rel = reloading;
+            }
             Json h = Json::make_obj();
-            h.set("status", Json::make_str("ok"));
-            h.set("model", Json::make_str(opts.model_alias));
-            h.set("max_seq_len", Json::make_num((double) engine.max_seq_len()));
-            return send_json_response(cfd, 200, "OK", json_dump(h), cors_origin, "", wants_ka) && wants_ka;
+            h.set("status", Json::make_str(is_rel ? "reloading" : "ok"));
+            h.set("model", Json::make_str(get_model_alias()));
+            h.set("max_seq_len", Json::make_num((double) (is_rel ? 0 : engine.max_seq_len())));
+            return send_json_response(cfd, is_rel ? 503 : 200, is_rel ? "Service Unavailable" : "OK",
+                                      json_dump(h), cors_origin, "", wants_ka && !is_rel) && (wants_ka && !is_rel);
         }
 
         if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/models")) {
             Json m = Json::make_obj();
-            m.set("id", Json::make_str(opts.model_alias));
+            m.set("id", Json::make_str(get_model_alias()));
             m.set("object", Json::make_str("model"));
             m.set("created", Json::make_num((double) unix_now_s()));
             m.set("owned_by", Json::make_str("rocmfpx-engine"));
@@ -2987,6 +3381,12 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
         }
 
         if (req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/chat/completions")) {
+            InferGuard ig(reload_mtx, reload_cv, active_infer, reloading);
+            if (!ig.acquired) {
+                (void) send_json_response(cfd, 503, "Service Unavailable",
+                                          "{\"error\":{\"message\":\"Model reload in progress, please retry shortly\"}}", cors_origin);
+                return false;
+            }
             Json body;
             JsonParser jp(req.body);
             if (!jp.parse(body) || !body.is_obj()) {
@@ -2994,7 +3394,9 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 return false;
             }
 
-            const std::string req_model = body.str_or("model", opts.model_alias);
+            const std::string cur_alias = get_model_alias();
+            const ChatTemplateProfile tmpl_profile = get_tmpl_profile();
+            const std::string req_model = body.str_or("model", cur_alias);
             const bool stream = body.bool_or("stream", false);
             bool include_usage = true;
             if (const Json * so = body.get("stream_options"); so && so->is_obj() && so->get("include_usage")) {
@@ -3257,6 +3659,14 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
 
         // OpenAI Responses API endpoint (/v1/responses, used by Open WebUI "API Type: Responses" and newer SDKs!)
         if (req.method == "POST" && (req.path == "/v1/responses" || req.path == "/responses")) {
+            InferGuard ig(reload_mtx, reload_cv, active_infer, reloading);
+            if (!ig.acquired) {
+                (void) send_json_response(cfd, 503, "Service Unavailable",
+                                          "{\"error\":{\"message\":\"Model reload in progress, please retry shortly\"}}", cors_origin);
+                return false;
+            }
+            const std::string cur_alias = get_model_alias();
+            const ChatTemplateProfile tmpl_profile = get_tmpl_profile();
             Json body;
             JsonParser jp(req.body);
             if (!jp.parse(body) || !body.is_obj()) {
@@ -3349,7 +3759,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 if (!ctools.arr.empty()) chat_req.set("tools", std::move(ctools));
             }
 
-            const std::string req_model = body.str_or("model", opts.model_alias);
+            const std::string req_model = body.str_or("model", cur_alias);
             const bool stream = body.bool_or("stream", false);
             int max_tokens = 16384;
             int req_mt = 0;
@@ -3685,6 +4095,12 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
 
         // Exact model BPE tokenizer helper (for scientific log-likelihood evaluation & token boundary alignment)
         if (req.method == "POST" && (req.path == "/v1/tokenize" || req.path == "/tokenize")) {
+            InferGuard ig(reload_mtx, reload_cv, active_infer, reloading);
+            if (!ig.acquired) {
+                (void) send_json_response(cfd, 503, "Service Unavailable",
+                                          "{\"error\":{\"message\":\"Model reload in progress, please retry shortly\"}}", cors_origin);
+                return false;
+            }
             Json body;
             JsonParser jp(req.body);
             if (!jp.parse(body) || !body.is_obj()) {
@@ -3705,6 +4121,13 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
 
         // Standard OpenAI /v1/completions endpoint (supports echo=true, logprobs, max_tokens=0 for lm-evaluation-harness!)
         if (req.method == "POST" && (req.path == "/v1/completions" || req.path == "/completions")) {
+            InferGuard ig(reload_mtx, reload_cv, active_infer, reloading);
+            if (!ig.acquired) {
+                (void) send_json_response(cfd, 503, "Service Unavailable",
+                                          "{\"error\":{\"message\":\"Model reload in progress, please retry shortly\"}}", cors_origin);
+                return false;
+            }
+            const std::string cur_alias = get_model_alias();
             Json body;
             JsonParser jp(req.body);
             if (!jp.parse(body) || !body.is_obj()) {
@@ -3712,7 +4135,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 return false;
             }
 
-            const std::string req_model = body.str_or("model", opts.model_alias);
+            const std::string req_model = body.str_or("model", cur_alias);
             const bool echo             = body.bool_or("echo", false);
             const bool add_bos          = body.bool_or("add_special_tokens", false);
             int max_tokens = 16;

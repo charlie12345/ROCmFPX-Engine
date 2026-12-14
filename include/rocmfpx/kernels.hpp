@@ -40,6 +40,8 @@ struct KernelContext {
     float *         fa_split_m        = nullptr;
     float *         fa_split_l        = nullptr;
     float *         fa_split_o        = nullptr;
+    uint8_t *       fa_fp8_buf        = nullptr; // Lazily-sized FP8-E4M3 prefill KV scratch (100% L3-hot!)
+    size_t          fa_fp8_bytes      = 0;
     int32_t *       moe_batch_eids    = nullptr; // [512] active expert IDs for batched BF16 dequant
     int32_t *       moe_batch_eids_h  = nullptr;
     void **         moe_ptr_A_d       = nullptr; // [64] device pointer arrays for rocblas_gemm_batched_ex
@@ -554,7 +556,61 @@ void launch_paged_kv_gather_layer(const void * k_pool, const uint16_t * k_s_pool
                                   const int32_t * page_table, int64_t max_pages_per_slot,
                                   int64_t slot_id, int64_t kv_len, int64_t dst_max_seq,
                                   int64_t n_head_kv, int64_t head_dim,
-                                  hipStream_t stream);
+                                  hipStream_t stream,
+                                  int64_t head_dim_v = 0);
+
+void launch_rope_scaled_kv_store_paged(float * q, float * k, const float * v,
+                                       uint16_t * k_pool, uint16_t * v_pool,
+                                       const int32_t * page_table, int64_t max_pages_per_slot,
+                                       const int32_t * d_batch_slots, const int32_t * d_batch_pos,
+                                       int64_t single_slot, int64_t pos_start,
+                                       int64_t n_tokens, int64_t n_head, int64_t n_head_kv,
+                                       int64_t head_dim_k, int64_t head_dim_v, int64_t rope_dim,
+                                       const RopeScalingParams & rp, hipStream_t stream,
+                                       const float * q_norm_w = nullptr,
+                                       const float * k_norm_w = nullptr,
+                                       float norm_eps = 1e-6f,
+                                       bool norm_add_one = false,
+                                       bool v_norm_no_weight = false);
+
+void launch_attention_general_f16_paged(const float * q, const uint16_t * k_pool, const uint16_t * v_pool,
+                                        const int32_t * page_table, int64_t max_pages_per_slot,
+                                        const int32_t * d_batch_slots, const int32_t * d_batch_pos,
+                                        float * out, int64_t B,
+                                        int64_t n_head, int64_t n_head_kv,
+                                        int64_t head_dim_k, int64_t head_dim_v,
+                                        float scale, int64_t sliding_window, float attn_softcap,
+                                        const float * attn_sink, hipStream_t stream,
+                                        KernelContext * kctx);
+
+void launch_mla_rope_and_kv_store_paged(float * q_full, float * kv_a,
+                                        const float * kv_a_norm_w, float norm_eps,
+                                        uint16_t * kv_mla_pool,
+                                        const int32_t * page_table, int64_t max_pages_per_slot,
+                                        const int32_t * d_batch_slots, const int32_t * d_batch_pos,
+                                        int64_t single_slot, int64_t pos_start,
+                                        int64_t n_tokens, int64_t n_head, int64_t qk_nope_dim,
+                                        int64_t kv_lora_rank, int64_t qk_rope_dim,
+                                        const RopeScalingParams & rp, hipStream_t stream);
+
+void launch_paged_mla_kv_gather_layer(const uint16_t * kv_mla_pool, uint16_t * kv_scratch,
+                                      const int32_t * page_table, int64_t max_pages_per_slot,
+                                      int64_t slot_id, int64_t kv_len, int64_t kv_dim,
+                                      hipStream_t stream);
+
+void launch_mla_absorb_attention_f16_paged(KernelContext & kctx,
+                                           const float * q_full,
+                                           const uint16_t * kv_mla_pool,
+                                           const int32_t * page_table, int64_t max_pages_per_slot,
+                                           const int32_t * d_batch_slots, const int32_t * d_batch_pos,
+                                           const DeviceTensor & W_kv_b,
+                                           float * out_f32, int64_t B,
+                                           int64_t n_head, int64_t qk_nope_dim,
+                                           int64_t kv_lora_rank, int64_t qk_rope_dim,
+                                           int64_t v_head_dim, float scale,
+                                           int64_t sliding_window, float attn_softcap,
+                                           const float * attn_sink, const float * mla_gate_f32,
+                                           hipStream_t stream);
 
 void launch_flash_attention_paged(const float * q,
                                   const void * k_pool, const uint16_t * k_s_pool,
