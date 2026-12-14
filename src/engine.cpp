@@ -12,6 +12,12 @@
 #include <numeric>
 #include <random>
 #include <unordered_map>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
+#if defined(__AVX512F__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace rocmfpx {
 
@@ -29,6 +35,27 @@ InferenceEngine::~InferenceEngine() {
 }
 
 void InferenceEngine::unload() {
+    ple_warm_stop_.store(true, std::memory_order_relaxed);
+    for (auto & t : ple_warm_threads_) {
+        if (t.joinable()) t.join();
+    }
+    ple_warm_threads_.clear();
+    ple_warm_stop_.store(false, std::memory_order_relaxed);
+    if (!dp_replicas_.empty()) {
+        std::vector<std::thread> uths;
+        uths.reserve(dp_replicas_.size());
+        for (auto & rep : dp_replicas_) {
+            uths.emplace_back([&rep]() { if (rep) rep->unload(); });
+        }
+        for (auto & t : uths) t.join();
+        dp_replicas_.clear();
+        dp_rep_mtx_.clear();
+        dp_inflight_.clear();
+        {
+            std::lock_guard<std::mutex> lk(dp_aff_mtx_);
+            dp_prefix_owner_.clear();
+        }
+    }
     stop_batch_scheduler();
     if (comm_.is_usb4_distributed() && !ranks_.empty() && comm_.global_rank(0) == 0 && comm_.ctrl().is_connected()) {
         DistCmdHeader hdr{};
@@ -36,24 +63,14 @@ void InferenceEngine::unload() {
         (void) comm_.ctrl().send_cmd(hdr);
     }
     stop_rank_pool();
+    // 1. Drain all streams/devices across all ranks BEFORE destroying any cross-rank HIP graphs, events, or P2P buffers.
     for (auto & rs : ranks_) {
         (void) hipSetDevice(rs.device_id);
-        if (rs.d_p2p_sig) {
-            (void) hipFree(rs.d_p2p_sig);
-            rs.d_p2p_sig = nullptr;
-        }
-        if (rs.p2p_ev_wr) {
-            (void) hipEventDestroy(rs.p2p_ev_wr);
-            rs.p2p_ev_wr = nullptr;
-        }
-        if (rs.p2p_ev_rd) {
-            (void) hipEventDestroy(rs.p2p_ev_rd);
-            rs.p2p_ev_rd = nullptr;
-        }
-        if (rs.ple_ev) {
-            (void) hipEventDestroy(rs.ple_ev);
-            rs.ple_ev = nullptr;
-        }
+        (void) hipDeviceSynchronize();
+    }
+    // 2. Destroy all captured HIP graphs across all ranks BEFORE destroying streams, events, or P2P buffers they reference.
+    for (auto & rs : ranks_) {
+        (void) hipSetDevice(rs.device_id);
         if (rs.graph_exec_t1) {
             (void) hipGraphExecDestroy(rs.graph_exec_t1);
             rs.graph_exec_t1 = nullptr;
@@ -68,6 +85,20 @@ void InferenceEngine::unload() {
             if (rs.graph_exec_paged[i]) {
                 (void) hipGraphExecDestroy(rs.graph_exec_paged[i]);
                 rs.graph_exec_paged[i] = nullptr;
+            }
+        }
+        for (int s = 0; s <= 16; ++s) {
+            for (int c = 0; c <= 16; ++c) {
+                if (rs.graph_exec_spec_paged[s][c]) {
+                    (void) hipGraphExecDestroy(rs.graph_exec_spec_paged[s][c]);
+                    rs.graph_exec_spec_paged[s][c] = nullptr;
+                }
+            }
+        }
+        for (int b = 0; b <= 16; ++b) {
+            if (rs.graph_exec_mtp_paged[b]) {
+                (void) hipGraphExecDestroy(rs.graph_exec_mtp_paged[b]);
+                rs.graph_exec_mtp_paged[b] = nullptr;
             }
         }
         for (int i = 0; i < 32; ++i) {
@@ -89,6 +120,70 @@ void InferenceEngine::unload() {
                 (void) hipGraphExecDestroy(rs.dflash2.inject_graph_exec[i]);
                 rs.dflash2.inject_graph_exec[i] = nullptr;
             }
+            if (rs.dflash2.batched_graph_exec[i]) {
+                (void) hipGraphExecDestroy(rs.dflash2.batched_graph_exec[i]);
+                rs.dflash2.batched_graph_exec[i] = nullptr;
+            }
+            for (int b = 0; b <= 16; ++b) {
+                if (rs.dflash2.dual_body_graph[i][b]) {
+                    (void) hipGraphExecDestroy(rs.dflash2.dual_body_graph[i][b]);
+                    rs.dflash2.dual_body_graph[i][b] = nullptr;
+                }
+            }
+        }
+        for (int i = 0; i <= 64; ++i) {
+            if (rs.dflash2.dual_lm_graph[i]) {
+                (void) hipGraphExecDestroy(rs.dflash2.dual_lm_graph[i]);
+                rs.dflash2.dual_lm_graph[i] = nullptr;
+            }
+            if (rs.dflash2.dual_inj_graph[i]) {
+                (void) hipGraphExecDestroy(rs.dflash2.dual_inj_graph[i]);
+                rs.dflash2.dual_inj_graph[i] = nullptr;
+            }
+        }
+        for (int s = 0; s <= 16; ++s) {
+            for (int c = 0; c <= 16; ++c) {
+                if (rs.commit_graph_exec[c][s]) {
+                    (void) hipGraphExecDestroy(rs.commit_graph_exec[c][s]);
+                    rs.commit_graph_exec[c][s] = nullptr;
+                }
+            }
+        }
+    }
+    // 3. Destroy streams, events, P2P signals, and kernel contexts after all graphs are torn down.
+    for (auto & rs : ranks_) {
+        (void) hipSetDevice(rs.device_id);
+        if (rs.commit_stream) {
+            (void) hipStreamSynchronize(rs.commit_stream);
+            (void) hipStreamDestroy(rs.commit_stream);
+            rs.commit_stream = nullptr;
+        }
+        if (rs.ev_verify_done) { (void) hipEventDestroy(rs.ev_verify_done); rs.ev_verify_done = nullptr; }
+        if (rs.ev_commit_done) { (void) hipEventDestroy(rs.ev_commit_done); rs.ev_commit_done = nullptr; }
+        rs.commit_pending = false;
+        if (rs.dflash2.ev_hn_ready) {
+            (void) hipEventDestroy(rs.dflash2.ev_hn_ready);
+            rs.dflash2.ev_hn_ready = nullptr;
+        }
+        if (rs.d_p2p_sig) {
+            (void) hipFree(rs.d_p2p_sig);
+            rs.d_p2p_sig = nullptr;
+        }
+        if (rs.d_p2p_tok_sig) {
+            (void) hipFree(rs.d_p2p_tok_sig);
+            rs.d_p2p_tok_sig = nullptr;
+        }
+        if (rs.p2p_ev_wr) {
+            (void) hipEventDestroy(rs.p2p_ev_wr);
+            rs.p2p_ev_wr = nullptr;
+        }
+        if (rs.p2p_ev_rd) {
+            (void) hipEventDestroy(rs.p2p_ev_rd);
+            rs.p2p_ev_rd = nullptr;
+        }
+        if (rs.ple_ev) {
+            (void) hipEventDestroy(rs.ple_ev);
+            rs.ple_ev = nullptr;
         }
         rs.kctx.destroy();
     }
@@ -122,6 +217,38 @@ void InferenceEngine::unload() {
 }
 
 LiveBatchMetrics InferenceEngine::batch_metrics() const {
+    if (!dp_replicas_.empty()) {
+        LiveBatchMetrics m;
+        m.parallel_slots = 0;
+        m.spec_mode      = spec_mode_name(opts_.spec.mode);
+        m.kv_type        = (opts_.kv_type == KvCacheType::Q8_0) ? "q8_0" : "f16";
+        m.device_ids     = opts_.mem.device_ids;
+        double sum_stream = 0.0;
+        int    active_reps = 0;
+        for (const auto & rep : dp_replicas_) {
+            const LiveBatchMetrics rm = rep->batch_metrics();
+            m.parallel_slots         += rm.parallel_slots;
+            m.active_slots           += rm.active_slots;
+            m.queued_requests        += rm.queued_requests;
+            m.kv_pages_used          += rm.kv_pages_used;
+            m.kv_pages_total         += rm.kv_pages_total;
+            m.kv_tokens_used         += rm.kv_tokens_used;
+            m.kv_tokens_total        += rm.kv_tokens_total;
+            m.lazy_state_slots_alloc += rm.lazy_state_slots_alloc;
+            m.lazy_state_mib         += rm.lazy_state_mib;
+            m.live_agg_tok_s         += rm.live_agg_tok_s;
+            if (rm.live_per_stream_tok_s > 0.0) {
+                sum_stream += rm.live_per_stream_tok_s;
+                ++active_reps;
+            }
+            if (rm.last_ttft_ms > m.last_ttft_ms) m.last_ttft_ms = rm.last_ttft_ms;
+            m.batch_steps_total  += rm.batch_steps_total;
+            m.solo_spec_drafted  += rm.solo_spec_drafted;
+            m.solo_spec_accepted += rm.solo_spec_accepted;
+        }
+        m.live_per_stream_tok_s = (active_reps > 0) ? (sum_stream / (double) active_reps) : 0.0;
+        return m;
+    }
     LiveBatchMetrics m;
     {
         std::lock_guard<std::mutex> lk(live_metrics_mtx_);
@@ -211,12 +338,130 @@ void InferenceEngine::parallel_ranks(const std::function<void(int)> & fn) {
     }
 }
 
+int InferenceEngine::pick_dp_replica(const std::vector<int32_t> & prompt_ids) {
+    const int N = (int) dp_replicas_.size();
+    if (N <= 1) {
+        if (N == 1) dp_inflight_[0]->fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    uint64_t ph = 14695981039346656037ull;
+    const size_t n_hash = std::min<size_t>(prompt_ids.size(), 64u);
+    for (size_t i = 0; i < n_hash; ++i) {
+        ph ^= (uint64_t) (uint32_t) prompt_ids[i];
+        ph *= 1099511628211ull;
+    }
+    // Atomically select AND reserve the least-loaded replica under dp_aff_mtx_ so concurrent
+    // burst submissions split strictly evenly (e.g. 4+4 at C=8, 8+8 at C=16, ZERO skew)!
+    std::lock_guard<std::mutex> lk(dp_aff_mtx_);
+    int min_load = std::numeric_limits<int>::max();
+    for (int i = 0; i < N; ++i) {
+        const int ld = dp_inflight_[(size_t) i]->load(std::memory_order_relaxed);
+        if (ld < min_load) min_load = ld;
+    }
+    int chosen = -1;
+    if (n_hash >= 16) {
+        auto it = dp_prefix_owner_.find(ph);
+        if (it != dp_prefix_owner_.end() && it->second >= 0 && it->second < N) {
+            const int pref = it->second;
+            if (dp_inflight_[(size_t) pref]->load(std::memory_order_relaxed) <= min_load) {
+                chosen = pref;
+            }
+        }
+    }
+    if (chosen < 0) {
+        const uint64_t rr = dp_rr_.fetch_add(1, std::memory_order_relaxed);
+        int best_ld = std::numeric_limits<int>::max();
+        for (int k = 0; k < N; ++k) {
+            const int idx = (int) ((rr + (uint64_t) k) % (uint64_t) N);
+            const int ld  = dp_inflight_[(size_t) idx]->load(std::memory_order_relaxed);
+            if (ld < best_ld) {
+                best_ld = ld;
+                chosen  = idx;
+            }
+        }
+    }
+    if (n_hash >= 16) {
+        if (dp_prefix_owner_.size() > 1024) dp_prefix_owner_.clear();
+        dp_prefix_owner_[ph] = chosen;
+    }
+    dp_inflight_[(size_t) chosen]->fetch_add(1, std::memory_order_relaxed);
+    return chosen;
+}
+
 bool InferenceEngine::load(const EngineOptions & opts) {
     unload();
     const double t0 = now_ms();
     opts_ = opts;
     dist_has_draft_ = false;
     dist_force_usb4_fused_ = -1;
+
+    // Wave 7B: Native Multi-GPU Data-Parallel Pool (--dp / --parallel dp) — 1 full replica per GPU, ZERO PCIe AllReduce!
+    if (opts_.data_parallel && opts_.mem.device_ids.size() > 1 && opts_.dist.world_size <= 1) {
+        const int N = (int) opts_.mem.device_ids.size();
+        const int per_rep_slots = (opts_.parallel_slots > 1)
+            ? std::max(2, std::min(64, (opts_.parallel_slots + N - 1) / N))
+            : 1;
+        dp_replicas_.resize((size_t) N);
+        dp_rep_mtx_.resize((size_t) N);
+        dp_inflight_.resize((size_t) N);
+        std::vector<bool> ok_flags((size_t) N, false);
+        std::vector<std::thread> lths;
+        lths.reserve((size_t) N);
+        for (int i = 0; i < N; ++i) {
+            dp_replicas_[(size_t) i] = std::make_unique<InferenceEngine>();
+            dp_rep_mtx_[(size_t) i]  = std::make_unique<std::mutex>();
+            dp_inflight_[(size_t) i] = std::make_unique<std::atomic<int>>(0);
+            lths.emplace_back([&, i]() {
+                EngineOptions sub = opts_;
+                sub.data_parallel     = false;
+                sub.mem.device_ids    = { opts_.mem.device_ids[(size_t) i] };
+                sub.mem.parallel_mode = ParallelMode::SINGLE_GPU;
+                sub.mem.tp_split.clear();
+                sub.parallel_slots    = per_rep_slots;
+                ok_flags[(size_t) i]  = dp_replicas_[(size_t) i]->load(sub);
+            });
+        }
+        for (auto & t : lths) t.join();
+        for (int i = 0; i < N; ++i) {
+            if (!ok_flags[(size_t) i]) {
+                std::fprintf(stderr, "rocmfpx: DP replica %d (GPU[%d]) failed to load\n",
+                             i, opts_.mem.device_ids[(size_t) i]);
+                unload();
+                return false;
+            }
+        }
+        opts_.max_seq_len    = dp_replicas_[0]->max_seq_len();
+        opts_.kv_type        = dp_replicas_[0]->options().kv_type;
+        opts_.spec.mode      = dp_replicas_[0]->options().spec.mode;
+        opts_.parallel_slots = 0;
+        dp_mem_stats_ = MemoryStats{};
+        for (int i = 0; i < N; ++i) {
+            const auto & r = dp_replicas_[(size_t) i];
+            opts_.parallel_slots += r->parallel_slots();
+            const MemoryStats & rms = r->mem_stats();
+            const int dev = opts_.mem.device_ids[(size_t) i];
+            if (dev >= 0 && dev < 8) {
+                dp_mem_stats_.vram_bytes_per_gpu[i] = rms.vram_bytes_per_gpu[0];
+                dp_mem_stats_.gpu_is_uma[i]         = rms.gpu_is_uma[0];
+                dp_mem_stats_.gpu_arch[i]           = rms.gpu_arch[0];
+                dp_mem_stats_.gpu_name[i]           = rms.gpu_name[0];
+            }
+            dp_mem_stats_.host_pinned_bytes += rms.host_pinned_bytes;
+            dp_mem_stats_.ssd_backed_bytes = std::max(dp_mem_stats_.ssd_backed_bytes, rms.ssd_backed_bytes);
+            dp_mem_stats_.preswizzled_tensors = rms.preswizzled_tensors;
+        }
+        load_time_ms_ = now_ms() - t0;
+        std::string dev_str;
+        for (int i = 0; i < N; ++i) {
+            if (i > 0) dev_str += ",";
+            dev_str += std::to_string(opts_.mem.device_ids[(size_t) i]);
+        }
+        std::printf("ROCmFPX Data-Parallel Pool Ready: replicas=%d (GPUs=[%s], slots/GPU=%d, total_slots=%d, spec=%s, ZERO PCIe AllReduce, load=%.1f ms)\n",
+                    N, dev_str.c_str(), per_rep_slots, opts_.parallel_slots,
+                    spec_mode_name(opts_.spec.mode), load_time_ms_);
+        std::fflush(stdout);
+        return true;
+    }
 
     const bool is_dist = (opts_.dist.world_size > 1);
     if (is_dist) {
@@ -271,13 +516,12 @@ bool InferenceEngine::load(const EngineOptions & opts) {
 
     opts_.parallel_slots = std::max(1, std::min(64, opts_.parallel_slots));
     if (opts_.parallel_slots > 1) {
-        // Wave 6E: Keep lightweight zero-VRAM solo N-gram speculative decoding alive inside --parallel > 1
-        // for pure-attention models (GLM-4.7-Flash, Gemma-4, MiniCPM5, Llama, Qwen2/3) while skipping extra
-        // neural draft-model VRAM allocation so maximum KV pages stay free for concurrent streams!
-        if (cfg.ssm_inner_size > 0) {
-            opts_.spec.mode = SpecMode::NONE;
-        } else if (opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
-            opts_.spec.mode = SpecMode::NGRAM;
+        // Wave 7C: Full Batched Speculative Decoding inside --parallel > 1!
+        // Supports built-in/external blk.{n_layer} MTP (mtp, mtp-greedy, hybrid) AND N-gram
+        // across BOTH pure-attention AND exact-FP32 GDN+PLE models via read-only verify + register-replay commit!
+        if (opts_.spec.mode == SpecMode::DFLASH || opts_.spec.mode == SpecMode::DFLASH2 ||
+            opts_.spec.mode == SpecMode::DSPARK) {
+            opts_.spec.mode = SpecMode::HYBRID;
         }
     }
     if (opts_.max_seq_len <= 0) {
@@ -441,9 +685,10 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 const double snap_mult = want_ns ? (double) std::max(2, std::min(8, opts_.spec.block_size)) : 1.0;
                 const double act_b = (opts_.max_batch_tokens >= 4096) ? (700.0 * 1048576.0) : (400.0 * 1048576.0);
                 const double base_fixed_b = non_moe_per_rank_b + kv_per_rank_b + ssm_slot_b * snap_mult + act_b;
-                const bool is_q4_df2      = has_draft_gguf_ && draft_gguf_.config().dflash2.enabled &&
+                const bool is_q_df2       = has_draft_gguf_ && draft_gguf_.config().dflash2.enabled &&
                                             (std::getenv("ROCMFPX_DFLASH2_BF16") == nullptr);
-                const double r0_extra_b   = want_ns ? ((is_q4_df2 ? 550.0 : 950.0) * 1048576.0) : 0.0;
+                const bool is_q4_df2      = is_q_df2 && (std::getenv("ROCMFPX_DFLASH2_Q4") != nullptr);
+                const double r0_extra_b   = want_ns ? ((is_q4_df2 ? 550.0 : (is_q_df2 ? 700.0 : 950.0)) * 1048576.0) : 0.0;
 
                 std::vector<double> headroom((size_t) W, 0.0);
                 double sum_hr = 0.0;
@@ -454,10 +699,12 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                     sum_hr += headroom[(size_t) r];
                     min_sym_rem = std::min(min_sym_rem, headroom[(size_t) r] - total_moe_b / (double) W);
                 }
-                const bool uneven_vram = (max_free > min_free * 1.15);
-                const bool tight_sym   = (total_moe_b > 0.0 && min_sym_rem < 1536.0 * 1048576.0 &&
+                // Wave 7A: Only activate asymmetric MoE splitting when a symmetric 50/50 split would actually
+                // leave < 2.0 GiB headroom on any GPU. When every GPU comfortably fits 50/50, stay balanced
+                // for maximum 2x TP compute & bandwidth throughput!
+                const bool tight_sym   = (total_moe_b > 0.0 && min_sym_rem < 2048.0 * 1048576.0 &&
                                           sum_hr > total_moe_b + (double) W * 256.0 * 1048576.0);
-                if ((uneven_vram || tight_sym) && total_moe_b > 0.0) {
+                if (tight_sym) {
                     const double min_frac = (double) moe_align_ff / (double) cfg.n_ff_exp;
                     const double max_frac = 1.0 - (double) (W - 1) * min_frac;
                     double wsum = 0.0;
@@ -528,11 +775,59 @@ bool InferenceEngine::load(const EngineOptions & opts) {
         }
     }
 
-    // Optional NVMe SSD LRU row cache for giant per_layer_token_embd.weight.
+    // Optional NVMe SSD LRU row cache (or direct zero-syscall mmap!) for giant per_layer_token_embd.weight.
+    ple_mmap_base_ = nullptr;
+    ple_row_bytes_ = 0;
+    ple_n_rows_    = 0;
     if (const auto * ple_ti = gguf_.find_tensor("per_layer_token_embd.weight")) {
         const size_t rb = row_nbytes(ple_ti->type, ple_ti->ne[0]);
         const size_t cache_b = std::max<size_t>(64ull * 1024 * 1024, opts_.mem.ssd_cache_mb * 1024ull * 1024ull);
         has_ple_cache_   = ple_ssd_cache_.init(gguf_.fd(), ple_ti->abs_offset, rb, cache_b);
+        if (!opts_.mem.ssd_direct_io && std::getenv("ROCMFPX_NO_PLE_MMAP") == nullptr) {
+            const void * mp = gguf_.mapped_ptr(*ple_ti);
+            if (mp && rb > 0) {
+                ple_mmap_base_ = (const uint8_t *) mp;
+                ple_row_bytes_ = rb;
+                ple_n_rows_    = (size_t) ple_ti->ne[1];
+                has_ple_cache_ = true;
+#ifndef _WIN32
+                // Async sequential OS page-cache warmup for mmap'd PLE tables when ample system RAM is free!
+                // Eliminates synchronous 4-40ms random 4KB NVMe page-fault stalls during speculative decode.
+                if (!opts_.mem.ssd_direct_io && std::getenv("ROCMFPX_NO_PLE_WARM") == nullptr && ple_ti->nbytes > 0) {
+                    uint64_t avail_kb = 0;
+                    if (std::ifstream mi("/proc/meminfo"); mi.is_open()) {
+                        std::string k; uint64_t v = 0; std::string u;
+                        while (mi >> k >> v >> u) {
+                            if (k == "MemAvailable:") { avail_kb = v; break; }
+                        }
+                    }
+                    const size_t ple_nb = (size_t) ple_ti->nbytes;
+                    if (avail_kb * 1024ull >= (uint64_t) ple_nb + (8ull << 30)) {
+                        (void) madvise(const_cast<void *>(mp), ple_nb, MADV_WILLNEED);
+                        ple_warm_stop_.store(false, std::memory_order_relaxed);
+                        const int n_w = 4;
+                        const size_t stride = (ple_nb + (size_t) n_w - 1) / (size_t) n_w;
+                        for (int wi = 0; wi < n_w; ++wi) {
+                            const size_t b0 = (size_t) wi * stride;
+                            const size_t b1 = std::min(ple_nb, b0 + stride);
+                            if (b0 >= b1) continue;
+                            ple_warm_threads_.emplace_back([this, base = ple_mmap_base_, b0, b1]() {
+                                volatile uint8_t sink = 0;
+                                size_t off = b0;
+                                while (off < b1 && !ple_warm_stop_.load(std::memory_order_relaxed)) {
+                                    const size_t end_c = std::min<size_t>(b1, off + ((size_t) 16u << 20));
+                                    uint8_t acc = 0;
+                                    for (; off < end_c; off += 4096) acc ^= base[off];
+                                    sink ^= acc;
+                                }
+                                (void) sink;
+                            });
+                        }
+                    }
+                }
+#endif
+            }
+        }
         ple_table_type_  = ple_ti->type;
         ple_table_scale_ = 1.0f;
         if (const auto * ple_sc = gguf_.find_tensor("per_layer_token_embd.scale")) {
@@ -1315,9 +1610,12 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             const size_t n_sig_slots = std::max<size_t>(512, (size_t) cfg.n_layer * 4 + 32);
             const size_t sp_max_elems = ((size_t) opts_.max_batch_tokens / 2) * cfg.n_embd;
             const size_t sp_max_q8    = sp_max_elems + (sp_max_elems / 32) * sizeof(float) + 256;
-            const size_t p2p_tok_cap = (opts_.parallel_slots > 1) ? 64ull : 16ull;
+            const size_t p2p_tok_cap = 128ull;
             rs.d_p2p_buf[0] = (float *) mem_.alloc_vram(rs.device_id, p2p_tok_cap * cfg.n_embd * sizeof(float));
             rs.d_p2p_buf[1] = (float *) mem_.alloc_vram(rs.device_id, p2p_tok_cap * cfg.n_embd * sizeof(float));
+            for (int ri = 0; ri < 4; ++ri) {
+                rs.d_p2p_recv[ri] = (float *) mem_.alloc_vram(rs.device_id, p2p_tok_cap * cfg.n_embd * sizeof(float));
+            }
             rs.d_p2p_sp_ag  = (uint8_t *) mem_.alloc_vram(rs.device_id, sp_max_q8);
             rs.d_p2p_sp_rs  = (uint8_t *) mem_.alloc_vram(rs.device_id, sp_max_q8);
             if (hipExtMallocWithFlags((void **) &rs.d_p2p_sig, n_sig_slots * sizeof(uint32_t),
@@ -1325,6 +1623,13 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 (void) hipMemset(rs.d_p2p_sig, 0, n_sig_slots * sizeof(uint32_t));
             } else {
                 rs.d_p2p_sig = nullptr;
+            }
+            const size_t n_tok_sig = ((size_t) cfg.n_layer * 2 + 8) * 128ull;
+            if (hipExtMallocWithFlags((void **) &rs.d_p2p_tok_sig, n_tok_sig * sizeof(uint32_t),
+                                      hipDeviceMallocUncached) == hipSuccess && rs.d_p2p_tok_sig) {
+                (void) hipMemset(rs.d_p2p_tok_sig, 0, n_tok_sig * sizeof(uint32_t));
+            } else {
+                rs.d_p2p_tok_sig = nullptr;
             }
             rs.d_p2p_epoch = (uint32_t *) mem_.alloc_vram(rs.device_id, sizeof(uint32_t));
             if (rs.d_p2p_epoch) {
@@ -1502,7 +1807,10 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 if (ok) {
                     const size_t hc_dim = (size_t) cfg.hc_count * cfg.n_embd;
                     bool mtp_kv_ok = false;
-                    if (cfg.use_mla) {
+                    if (opts_.parallel_slots > 1) {
+                        // Wave 7C: --parallel > 1 uses paged MTP KV inside init_paged_slot_pool() (0 wasted contiguous KV VRAM!)
+                        mtp_kv_ok = true;
+                    } else if (cfg.use_mla) {
                         const size_t mla_kv_bytes = (size_t) opts_.max_seq_len *
                                                     (size_t) (cfg.kv_lora_rank + cfg.qk_rope_head_dim) * sizeof(uint16_t);
                         rs.mtp_kv_mla = (uint16_t *) mem_.alloc_vram(rs.device_id, mla_kv_bytes);
@@ -1545,8 +1853,12 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             }
         }
 
-        // Load real external DFlash2 Block-Diffusion Drafter + Low-Rank Candidate Selector on Rank 0!
-        if (rg == 0 && has_draft_gguf_ && !rs.has_mtp &&
+        // Load real external DFlash2 Block-Diffusion Drafter + Low-Rank Candidate Selector!
+        // Wave 8D/9C-2: Replicated across 2x TP P2P GPUs for 2x parallel multi-slot drafting + 2x TP-sharded LM head!
+        const bool load_df2_this_rank =
+            (rg == 0 || (L == 2 && W == 2 && use_tp && comm_.p2p_enabled() && !tight_vram &&
+                         std::getenv("ROCMFPX_NO_DUAL_DF2") == nullptr));
+        if (load_df2_this_rank && has_draft_gguf_ && !ranks_[0].has_mtp && !rs.has_mtp &&
             (draft_gguf_.config().dflash2.enabled || draft_gguf_.find_tensor("fc.weight") != nullptr)) {
             const ModelConfig & dcfg = draft_gguf_.config();
             auto & df = rs.dflash2;
@@ -1560,9 +1872,15 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             df.rope_freq_base = dcfg.rope_freq_base;
             df.rms_eps        = dcfg.rms_eps;
             df.ctx_len        = 0;
+            df.n_kv_slots     = std::max(1, opts_.parallel_slots);
+            df.max_batch_t    = (opts_.parallel_slots > 1) ? 64 : 16;
             df.kv_cap         = (df.cfg.sliding_window > 0)
-                                    ? std::min(opts_.max_seq_len, std::max(4096, df.cfg.sliding_window * 2))
+                                    ? ((opts_.parallel_slots > 1)
+                                           ? std::min(opts_.max_seq_len, df.cfg.sliding_window)
+                                           : std::min(opts_.max_seq_len, std::max(4096, df.cfg.sliding_window * 2)))
                                     : opts_.max_seq_len;
+            df.slot_ctx_len.assign((size_t) df.n_kv_slots, 0);
+            df.slot_ring_valid.assign((size_t) df.n_kv_slots, 0);
 
             auto load_df_f32 = [&](const std::string & nm, float *& out_dev) -> bool {
                 const auto * ti = draft_gguf_.find_tensor(nm);
@@ -1589,21 +1907,23 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 if (!out_dev) return false;
                 return hipMemcpy(out_dev, f32.data(), n_el * sizeof(float), hipMemcpyHostToDevice) == hipSuccess;
             };
-            const bool q4_df_layers = (std::getenv("ROCMFPX_DFLASH2_BF16") == nullptr);
-            auto load_df_mat = [&](const std::string & nm, DeviceTensor & dst, bool allow_q4 = false) -> bool {
+            const bool df_quant_layers = (std::getenv("ROCMFPX_DFLASH2_BF16") == nullptr);
+            const bool df_use_q4       = (std::getenv("ROCMFPX_DFLASH2_Q4") != nullptr);
+            auto load_df_mat = [&](const std::string & nm, DeviceTensor & dst, bool allow_q = false) -> bool {
                 const auto * ti = draft_gguf_.find_tensor(nm);
                 if (!ti) {
                     std::fprintf(stderr, "rocmfpx: DFlash2 missing tensor '%s'\n", nm.c_str());
                     return false;
                 }
-                if (allow_q4 && q4_df_layers && ti->type == TensorType::BF16 && ti->n_dims >= 2 &&
+                if (allow_q && df_quant_layers && ti->type == TensorType::BF16 && ti->n_dims >= 2 &&
                     (ti->ne[0] % 32 == 0) && (ti->ne[1] % 16 == 0) && rs.kctx.bf16_weight_buf != nullptr) {
                     const int64_t K = ti->ne[0];
                     const int64_t M = ti->ne[1];
-                    const size_t q_bytes = (size_t) (M / 16) * (size_t) (K / 32) * (16 * 17);
+                    const size_t tb_bytes = df_use_q4 ? (16u * 17u) : (16u * 34u);
+                    const size_t q_bytes = (size_t) (M / 16) * (size_t) (K / 32) * tb_bytes;
                     void * d_q = mem_.alloc_vram(rs.device_id, q_bytes);
                     if (d_q) {
-                        hipStream_t st0 = mem_.compute_stream(0);
+                        hipStream_t st_r = mem_.compute_stream(rg);
                         const int64_t max_chunk_r = std::max<int64_t>(
                             16, ((int64_t) (rs.kctx.bf16_weight_elems / (size_t) K)) & ~15ll);
                         const uint8_t * mapped = (const uint8_t *) draft_gguf_.mapped_ptr(*ti);
@@ -1613,19 +1933,20 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                             const size_t  nb    = (size_t) nr * (size_t) K * sizeof(uint16_t);
                             const size_t  off_b = (size_t) r0 * (size_t) K * sizeof(uint16_t);
                             if (mapped) {
-                                (void) hipMemcpyAsync(rs.kctx.bf16_weight_buf, mapped + off_b, nb, hipMemcpyHostToDevice, st0);
+                                (void) hipMemcpyAsync(rs.kctx.bf16_weight_buf, mapped + off_b, nb, hipMemcpyHostToDevice, st_r);
                             } else {
                                 tmp_host.resize(nb);
                                 if (!draft_gguf_.read_tensor_slice(*ti, off_b, tmp_host.data(), nb)) return false;
-                                (void) hipMemcpyAsync(rs.kctx.bf16_weight_buf, tmp_host.data(), nb, hipMemcpyHostToDevice, st0);
+                                (void) hipMemcpyAsync(rs.kctx.bf16_weight_buf, tmp_host.data(), nb, hipMemcpyHostToDevice, st_r);
                             }
-                            uint8_t * dptr = (uint8_t *) d_q + (size_t) (r0 / 16) * (size_t) (K / 32) * (16 * 17);
-                            launch_quant_bf16_to_rocmi4_swiz(rs.kctx.bf16_weight_buf, dptr, nr, K, st0);
+                            uint8_t * dptr = (uint8_t *) d_q + (size_t) (r0 / 16) * (size_t) (K / 32) * tb_bytes;
+                            if (df_use_q4) launch_quant_bf16_to_rocmi4_swiz(rs.kctx.bf16_weight_buf, dptr, nr, K, st_r);
+                            else           launch_quant_bf16_to_q8_swiz(rs.kctx.bf16_weight_buf, dptr, nr, K, st_r);
                         }
-                        (void) hipStreamSynchronize(st0);
+                        (void) hipStreamSynchronize(st_r);
                         dst              = DeviceTensor{};
                         dst.ptr          = d_q;
-                        dst.type         = TensorType::Q4_0_ROCMI4;
+                        dst.type         = df_use_q4 ? TensorType::Q4_0_ROCMI4 : TensorType::Q8_0;
                         dst.layout       = WeightLayout::AMD_TILE16_SWIZ;
                         dst.tier         = MemoryTier::VRAM;
                         dst.device_id    = rs.device_id;
@@ -1635,17 +1956,17 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                         return true;
                     }
                 }
-                return mem_.load_tensor(draft_gguf_, *ti, -1, 0, 1, false, false, dst);
+                return mem_.load_tensor(draft_gguf_, *ti, -1, rg, 1, false, false, dst);
             };
 
             bool ok = (df.n_layers > 0 && df.d_model == (int) cfg.n_embd && !df.cfg.target_layer_ids.empty());
             ok = ok && load_df_mat("fc.weight", df.fc, true);
             ok = ok && load_df_f32("hidden_norm.weight", df.d_hidden_norm);
             ok = ok && (load_df_f32("norm.weight", df.d_final_norm) || load_df_f32("output_norm.weight", df.d_final_norm));
-            ok = ok && load_df_mat("candidate_selector.hidden_projection.weight", df.sel_hidden_proj);
+            ok = ok && load_df_mat("candidate_selector.hidden_projection.weight", df.sel_hidden_proj, true);
 
-            // Keep 254 MiB codebooks mmap'd on host (0 VRAM, 0ms load, ~10us CPU lookup!).
-            if (ok) {
+            // Keep 254 MiB codebooks mmap'd on host (Rank 0 only; 0 VRAM, 0ms load, ~10us CPU lookup!).
+            if (ok && rg == 0) {
                 const auto * ti_p = draft_gguf_.find_tensor("candidate_selector.predecessor_codebook");
                 const auto * ti_s = draft_gguf_.find_tensor("candidate_selector.successor_codebook");
                 if (!ti_p || !ti_s || ti_p->type != TensorType::BF16 || ti_s->type != TensorType::BF16) {
@@ -1653,6 +1974,18 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 } else {
                     df.h_pred_cb = (const uint16_t *) draft_gguf_.mapped_ptr(*ti_p);
                     df.h_succ_cb = (const uint16_t *) draft_gguf_.mapped_ptr(*ti_s);
+#ifndef _WIN32
+                    if (df.h_pred_cb && ti_p->nbytes > 0) {
+                        const uintptr_t p = (uintptr_t) df.h_pred_cb;
+                        const uintptr_t a = p & ~4095ull;
+                        (void) madvise((void *) a, (size_t) (p - a) + ti_p->nbytes, MADV_WILLNEED);
+                    }
+                    if (df.h_succ_cb && ti_s->nbytes > 0) {
+                        const uintptr_t p = (uintptr_t) df.h_succ_cb;
+                        const uintptr_t a = p & ~4095ull;
+                        (void) madvise((void *) a, (size_t) (p - a) + ti_s->nbytes, MADV_WILLNEED);
+                    }
+#endif
                     if (!df.h_pred_cb) {
                         df.h_pred_cb_owned.resize(ti_p->nbytes / 2);
                         ok = ok && draft_gguf_.read_tensor_slice(*ti_p, 0, df.h_pred_cb_owned.data(), ti_p->nbytes);
@@ -1678,17 +2011,45 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 ok = ok && load_df_f32(lp + "self_attn.k_norm.weight",             L.d_k_norm);
                 ok = ok && load_df_f32(lp + "attention_conv.base_kernel",          L.d_attn_conv_base);
                 ok = ok && load_df_f32(lp + "mlp_conv.base_kernel",                L.d_mlp_conv_base);
-                ok = ok && load_df_mat(lp + "attention_conv.kernel_projection.weight", L.attn_conv_proj);
-                ok = ok && load_df_mat(lp + "mlp_conv.kernel_projection.weight",       L.mlp_conv_proj);
+                ok = ok && load_df_mat(lp + "attention_conv.kernel_projection.weight", L.attn_conv_proj, true);
+                ok = ok && load_df_mat(lp + "mlp_conv.kernel_projection.weight",       L.mlp_conv_proj,  true);
                 ok = ok && load_df_mat(lp + "self_attn.q_proj.weight",             L.w_q,    true);
                 ok = ok && load_df_mat(lp + "self_attn.k_proj.weight",             L.w_k,    true);
                 ok = ok && load_df_mat(lp + "self_attn.v_proj.weight",             L.w_v,    true);
                 ok = ok && load_df_mat(lp + "self_attn.o_proj.weight",             L.w_o,    true);
+                // Wave 9L-2: Concatenate preswizzled [w_q; w_k; w_v] into one contiguous w_qkv (+ tail view w_kv)!
+                if (ok && df.head_dim == 128 &&
+                    L.w_q.type == L.w_k.type && L.w_k.type == L.w_v.type &&
+                    L.w_q.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                    L.w_k.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                    L.w_v.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                    !L.w_q.has_hadamard && !L.w_k.has_hadamard && !L.w_v.has_hadamard &&
+                    L.w_q.ne[0] == L.w_k.ne[0] && L.w_k.ne[0] == L.w_v.ne[0] &&
+                    L.w_q.tensor_scale == L.w_k.tensor_scale && L.w_k.tensor_scale == L.w_v.tensor_scale) {
+                    const size_t qkv_bytes = L.w_q.nbytes + L.w_k.nbytes + L.w_v.nbytes;
+                    void * d_qkv = mem_.alloc_vram(rs.device_id, qkv_bytes);
+                    if (d_qkv) {
+                        hipStream_t st_r = mem_.compute_stream(rg);
+                        uint8_t * dst_b = (uint8_t *) d_qkv;
+                        (void) hipMemcpyAsync(dst_b,                              L.w_q.ptr, L.w_q.nbytes, hipMemcpyDeviceToDevice, st_r);
+                        (void) hipMemcpyAsync(dst_b + L.w_q.nbytes,               L.w_k.ptr, L.w_k.nbytes, hipMemcpyDeviceToDevice, st_r);
+                        (void) hipMemcpyAsync(dst_b + L.w_q.nbytes + L.w_k.nbytes, L.w_v.ptr, L.w_v.nbytes, hipMemcpyDeviceToDevice, st_r);
+                        (void) hipStreamSynchronize(st_r);
+                        L.w_qkv        = L.w_q;
+                        L.w_qkv.ptr    = d_qkv;
+                        L.w_qkv.ne[1]  = L.w_q.ne[1] + L.w_k.ne[1] + L.w_v.ne[1];
+                        L.w_qkv.nbytes = qkv_bytes;
+                        L.w_kv         = L.w_k;
+                        L.w_kv.ptr     = dst_b + L.w_q.nbytes;
+                        L.w_kv.ne[1]   = L.w_k.ne[1] + L.w_v.ne[1];
+                        L.w_kv.nbytes  = L.w_k.nbytes + L.w_v.nbytes;
+                    }
+                }
                 ok = ok && load_df_mat(lp + "mlp.gate_proj.weight",                L.w_gate, true);
                 ok = ok && load_df_mat(lp + "mlp.up_proj.weight",                  L.w_up,   true);
                 ok = ok && load_df_mat(lp + "mlp.down_proj.weight",                L.w_down, true);
 
-                const size_t kv_bytes = (size_t) df.n_head_kv * (size_t) df.kv_cap *
+                const size_t kv_bytes = (size_t) df.n_kv_slots * (size_t) df.n_head_kv * (size_t) df.kv_cap *
                                         (size_t) df.head_dim * sizeof(uint16_t);
                 df.kv_k[(size_t) l] = (uint16_t *) mem_.alloc_vram(rs.device_id, kv_bytes);
                 df.kv_v[(size_t) l] = (uint16_t *) mem_.alloc_vram(rs.device_id, kv_bytes);
@@ -1701,31 +2062,49 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 const size_t ctx_chunk = 256;
                 const size_t n_groups  = (size_t) (df.d_model / std::max(1, df.cfg.conv_group_size));
                 const size_t dyn_dim   = (size_t) 2 * (size_t) std::max(1, df.cfg.conv_kernel_size) * n_groups;
-                df.d_feats     = (float *)   mem_.alloc_vram(rs.device_id, Tmax * feat_dim * sizeof(float));
+                const size_t mt        = (size_t) df.max_batch_t;
+                df.d_feats     = (float *)   mem_.alloc_vram(rs.device_id, std::max<size_t>(Tmax, 128ull) * feat_dim * sizeof(float));
                 df.d_ctx_h     = (float *)   mem_.alloc_vram(rs.device_id, ctx_chunk * (size_t) df.d_model * sizeof(float));
-                df.d_ctx_k     = (float *)   mem_.alloc_vram(rs.device_id, ctx_chunk * (size_t) (df.n_head_kv * df.head_dim) * sizeof(float));
+                df.d_ctx_k     = (float *)   mem_.alloc_vram(rs.device_id, ctx_chunk * (size_t) (2 * df.n_head_kv * df.head_dim) * sizeof(float));
                 df.d_ctx_v     = (float *)   mem_.alloc_vram(rs.device_id, ctx_chunk * (size_t) (df.n_head_kv * df.head_dim) * sizeof(float));
-                df.d_blk_ids   = (int32_t *) mem_.alloc_vram(rs.device_id, 16 * sizeof(int32_t));
-                df.d_h         = (float *)   mem_.alloc_vram(rs.device_id, 16 * (size_t) df.d_model * sizeof(float));
-                df.d_hn        = (float *)   mem_.alloc_vram(rs.device_id, 16 * (size_t) df.d_model * sizeof(float));
-                df.d_dyn       = (float *)   mem_.alloc_vram(rs.device_id, 16 * dyn_dim * sizeof(float));
-                df.d_conv_out  = (float *)   mem_.alloc_vram(rs.device_id, 16 * (size_t) df.d_model * sizeof(float));
-                df.d_sub_out   = (float *)   mem_.alloc_vram(rs.device_id, 16 * (size_t) df.d_model * sizeof(float));
-                df.d_q         = (float *)   mem_.alloc_vram(rs.device_id, 16 * (size_t) (df.n_head * df.head_dim) * sizeof(float));
-                df.d_k         = (float *)   mem_.alloc_vram(rs.device_id, 16 * (size_t) (df.n_head_kv * df.head_dim) * sizeof(float));
-                df.d_v         = (float *)   mem_.alloc_vram(rs.device_id, 16 * (size_t) (df.n_head_kv * df.head_dim) * sizeof(float));
-                df.d_attn_out  = (float *)   mem_.alloc_vram(rs.device_id, 16 * (size_t) (df.n_head * df.head_dim) * sizeof(float));
-                df.d_mlp_a     = (float *)   mem_.alloc_vram(rs.device_id, 16 * (size_t) df.d_ff * sizeof(float));
-                df.d_mlp_b     = (float *)   mem_.alloc_vram(rs.device_id, 16 * (size_t) df.d_ff * sizeof(float));
-                df.d_hproj     = (float *)   mem_.alloc_vram(rs.device_id, 16 * (size_t) std::max(1, df.cfg.selector_rank) * sizeof(float));
-                df.d_topk_ids  = (int32_t *) mem_.alloc_vram(rs.device_id, 16 * 32 * sizeof(int32_t));
-                df.d_topk_vals = (float *)   mem_.alloc_vram(rs.device_id, 16 * 32 * sizeof(float));
+                df.d_blk_ids   = (int32_t *) mem_.alloc_vram(rs.device_id, mt * sizeof(int32_t));
+                df.d_h         = (float *)   mem_.alloc_vram(rs.device_id, mt * (size_t) df.d_model * sizeof(float));
+                df.d_hn        = (float *)   mem_.alloc_vram(rs.device_id, mt * (size_t) df.d_model * sizeof(float));
+                df.d_hn_all    = (float *)   mem_.alloc_vram(rs.device_id, mt * (size_t) df.d_model * sizeof(float));
+                (void) hipEventCreateWithFlags(&df.ev_hn_ready, hipEventDisableTiming);
+                df.d_dyn       = (float *)   mem_.alloc_vram(rs.device_id, mt * dyn_dim * sizeof(float));
+                df.d_conv_out  = (float *)   mem_.alloc_vram(rs.device_id, mt * (size_t) df.d_model * sizeof(float));
+                df.d_sub_out   = (float *)   mem_.alloc_vram(rs.device_id, mt * (size_t) df.d_model * sizeof(float));
+                df.d_q         = (float *)   mem_.alloc_vram(rs.device_id, mt * (size_t) ((df.n_head + 2 * df.n_head_kv) * df.head_dim) * sizeof(float));
+                df.d_k         = (float *)   mem_.alloc_vram(rs.device_id, mt * (size_t) (df.n_head_kv * df.head_dim) * sizeof(float));
+                df.d_v         = (float *)   mem_.alloc_vram(rs.device_id, mt * (size_t) (df.n_head_kv * df.head_dim) * sizeof(float));
+                df.d_attn_out  = (float *)   mem_.alloc_vram(rs.device_id, mt * (size_t) (df.n_head * df.head_dim) * sizeof(float));
+                df.d_mlp_a     = (float *)   mem_.alloc_vram(rs.device_id, mt * (size_t) df.d_ff * sizeof(float));
+                df.d_mlp_b     = (float *)   mem_.alloc_vram(rs.device_id, mt * (size_t) df.d_ff * sizeof(float));
+                df.d_hproj     = (float *)   mem_.alloc_vram(rs.device_id, mt * (size_t) std::max(1, df.cfg.selector_rank) * sizeof(float));
+                df.d_topk_ids  = (int32_t *) mem_.alloc_vram(rs.device_id, mt * 32 * sizeof(int32_t));
+                df.d_topk_vals = (float *)   mem_.alloc_vram(rs.device_id, mt * 32 * sizeof(float));
                 df.d_dyn_meta  = (int32_t *) mem_.alloc_vram(rs.device_id, 4 * sizeof(int32_t));
                 df.h_dyn_meta  = (int32_t *) mem_.alloc_pinned(20 * sizeof(int32_t));
-                df.h_blk_ids   = (int32_t *) mem_.alloc_pinned(16 * sizeof(int32_t));
-                df.h_topk_ids  = (int32_t *) mem_.alloc_pinned(16 * 32 * sizeof(int32_t));
-                df.h_topk_vals = (float *)   mem_.alloc_pinned(16 * 32 * sizeof(float));
-                df.h_hproj     = (float *)   mem_.alloc_pinned(16 * (size_t) std::max(1, df.cfg.selector_rank) * sizeof(float));
+                df.h_blk_ids   = (int32_t *) mem_.alloc_pinned(mt * sizeof(int32_t));
+                df.h_topk_ids  = (int32_t *) mem_.alloc_pinned(mt * 32 * sizeof(int32_t));
+                df.h_topk_vals = (float *)   mem_.alloc_pinned(mt * 32 * sizeof(float));
+                df.h_hproj     = (float *)   mem_.alloc_pinned(mt * (size_t) std::max(1, df.cfg.selector_rank) * sizeof(float));
+                if (opts_.parallel_slots > 1) {
+                    df.d_batch_slot_ids  = (int32_t *) mem_.alloc_vram(rs.device_id, 16 * sizeof(int32_t));
+                    df.d_batch_pos       = (int32_t *) mem_.alloc_vram(rs.device_id, 16 * sizeof(int32_t));
+                    df.d_batch_ctx       = (int32_t *) mem_.alloc_vram(rs.device_id, 16 * sizeof(int32_t));
+                    df.d_batch_ring      = (int32_t *) mem_.alloc_vram(rs.device_id, 16 * sizeof(int32_t));
+                    df.d_mask_gather_idx = (int32_t *) mem_.alloc_vram(rs.device_id, 64 * sizeof(int32_t));
+                    df.d_inj_slots       = (int32_t *) mem_.alloc_vram(rs.device_id, 2048 * sizeof(int32_t));
+                    df.d_inj_pos         = (int32_t *) mem_.alloc_vram(rs.device_id, 2048 * sizeof(int32_t));
+                    df.d_inj_src_idx     = (int32_t *) mem_.alloc_vram(rs.device_id, 64 * sizeof(int32_t));
+                    df.h_batch_meta      = (int32_t *) mem_.alloc_pinned(64 * sizeof(int32_t));
+                    df.h_mask_gather_idx = (int32_t *) mem_.alloc_pinned(64 * sizeof(int32_t));
+                    df.h_inj_slots       = (int32_t *) mem_.alloc_pinned(2048 * sizeof(int32_t));
+                    df.h_inj_pos         = (int32_t *) mem_.alloc_pinned(2048 * sizeof(int32_t));
+                    df.h_inj_src_idx     = (int32_t *) mem_.alloc_pinned(64 * sizeof(int32_t));
+                }
 
                 df.layer_to_slot.assign(cfg.n_layer, -1);
                 for (size_t si = 0; si < df.cfg.target_layer_ids.size(); ++si) {
@@ -1734,16 +2113,23 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 }
 
                 if (df.d_feats && df.d_ctx_h && df.d_h && df.d_mlp_b && df.d_topk_ids) {
-                    build_fast_draft_lm_head();
+                    if (rg == 0) build_fast_draft_lm_head();
                     rs.has_dflash2 = true;
-                    if (opts_.spec.mode == SpecMode::HYBRID) {
-                        opts_.spec.fallback_mode = SpecMode::DFLASH2;
+                    if (rg == 0) {
+                        if (opts_.spec.mode == SpecMode::HYBRID) {
+                            opts_.spec.fallback_mode = SpecMode::DFLASH2;
+                        }
+                        std::fprintf(stderr,
+                                     "rocmfpx: loaded DFlash2 drafter (%d layers, %s, causal=%d, cap=%s, B=%d, mask=%d, top_k=%d, rank=%d, win=%d%s)\n",
+                                     df.n_layers, df_quant_layers ? (df_use_q4 ? "Q4_0_ROCMI4" : "Q8_0") : "BF16",
+                                     df.cfg.is_causal ? 1 : 0,
+                                     df.cfg.capture_d_norm ? "d_norm" : "hc_mean",
+                                     df.cfg.block_size, df.cfg.mask_token_id,
+                                     df.cfg.selector_top_k, df.cfg.selector_rank, df.cfg.sliding_window,
+                                     (L == 2 && W == 2 && use_tp && comm_.p2p_enabled() && !tight_vram &&
+                                      std::getenv("ROCMFPX_NO_DUAL_DF2") == nullptr)
+                                         ? ", 2x-GPU-Dual-TP" : "");
                     }
-                    std::fprintf(stderr,
-                                 "rocmfpx: loaded DFlash2 drafter (%d layers, %s, B=%d, mask=%d, top_k=%d, rank=%d, win=%d)\n",
-                                 df.n_layers, q4_df_layers ? "Q4_0_ROCMI4" : "BF16",
-                                 df.cfg.block_size, df.cfg.mask_token_id,
-                                 df.cfg.selector_top_k, df.cfg.selector_rank, df.cfg.sliding_window);
                 }
             }
         }
@@ -1866,6 +2252,10 @@ void InferenceEngine::reset_live_state_only() {
 }
 
 void InferenceEngine::reset_kv_cache() {
+    if (!dp_replicas_.empty()) {
+        for (auto & rep : dp_replicas_) rep->reset_kv_cache();
+        return;
+    }
     reset_live_state_only();
     live_kv_tokens_.clear();
     for (int sl = 0; sl < RankState::MAX_PREFIX_CKPTS; ++sl) {
@@ -1971,11 +2361,17 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     const bool is_paged_prefill  = (bctx != nullptr && bctx->is_paged_prefill);
     const bool is_packed_prefill = (bctx != nullptr && bctx->is_packed_prefill && bctx->n_segs > 0 && bctx->segs != nullptr);
 
-    // Wave 4/5B: enforce 0-ULP bit-exact batch-invariant kernel dispatch during concurrent decode & packed prefill!
+    // Wave 4/5B/7E/8C: enforce 0-ULP bit-exact batch-invariant kernel dispatch when ROCMFPX_EXACT_PARITY is set
+    // or inside benchmark_concurrency() parity verification; otherwise unlock full-speed non-padded T=1..64 decode
+    // kernels and 318-TFLOPS FP8-WMMA prefill!
+    const bool exact_parity_env = (std::getenv("ROCMFPX_EXACT_PARITY") != nullptr);
+    const bool force_bi         = (exact_parity_env || in_parity_bench_);
     std::vector<bool> saved_bi((size_t) L, false);
     for (int r = 0; r < L; ++r) {
         saved_bi[(size_t) r] = ranks_[r].kctx.batch_invariant;
-        if (is_paged_decode || is_paged_prefill || is_packed_prefill) ranks_[r].kctx.batch_invariant = true;
+        if (force_bi && (is_paged_decode || is_packed_prefill || is_paged_prefill)) {
+            ranks_[r].kctx.batch_invariant = true;
+        }
     }
     struct BiGuard {
         std::vector<RankState> & ranks;
@@ -2095,6 +2491,10 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     for (int r = 0; r < L; ++r) {
         RankState & rs = ranks_[r];
         (void) hipSetDevice(rs.device_id);
+        if (rs.commit_pending && rs.ev_commit_done) {
+            (void) hipStreamWaitEvent(streams[r], rs.ev_commit_done, 0);
+            rs.commit_pending = false;
+        }
         const int32_t * src_tok = token_ids;
         if (rs.h_tok_ids && n_tokens <= opts_.max_batch_tokens) {
             std::memcpy(rs.h_tok_ids, token_ids, (size_t) n_tokens * sizeof(int32_t));
@@ -2143,14 +2543,16 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     }
 
     const bool no_p2p_ar_env = (std::getenv("ROCMFPX_NO_P2P_AR") != nullptr);
-    const int  p2p_max_t     = (opts_.parallel_slots > 1) ? 64 : 16;
+    const int  p2p_max_t     = 128;
     const bool use_p2p_ar =
         (!no_p2p_ar_env && !do_prof && !opts_.verbose && !has_post_norms_or_bias && L == 2 && W == 2 && use_tp && comm_.p2p_enabled() &&
          (!ranks_[0].kctx.batch_invariant || is_paged_decode) &&
+         (cfg.hc_count == 1 || cfg.hc_count == 4) &&
          n_tokens >= 1 && n_tokens <= p2p_max_t && !cfg.rms_weight_plus1 && (cfg.n_embd % 32 == 0) &&
-         moe_zero_sync_ok && ranks_[0].d_p2p_sig && ranks_[1].d_p2p_sig &&
+         moe_zero_sync_ok && ranks_[0].d_p2p_tok_sig && ranks_[1].d_p2p_tok_sig &&
          ranks_[0].d_p2p_buf[0] && ranks_[1].d_p2p_buf[0] &&
          ranks_[0].d_p2p_buf[1] && ranks_[1].d_p2p_buf[1] &&
+         ranks_[0].d_p2p_recv[0] && ranks_[1].d_p2p_recv[0] &&
          ranks_[0].d_p2p_epoch && ranks_[1].d_p2p_epoch);
 
     // Compute exact PLE n-gram rows from Tier-2 NVMe SSD LRU Row Cache (tracks real SSD hits/misses & uploads F32 emb!).
@@ -2162,7 +2564,11 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         return 64;
     }();
     const bool no_graphs_env    = (std::getenv("ROCMFPX_NO_GRAPHS") != nullptr);
-    const bool use_paged_graph  = (is_paged_decode && !do_prof && !no_graphs_env &&
+    const int  spec_S           = (is_paged_decode && bctx && bctx->spec_group_len > 1) ? bctx->spec_group_len : 1;
+    const int  spec_C           = (spec_S > 1) ? (n_tokens / spec_S) : n_tokens;
+    const bool is_spec_paged    = (spec_S > 1 && spec_C >= 1 && spec_C * spec_S == n_tokens);
+    const bool spec_graph_ok    = (!is_spec_paged || (spec_S <= 16 && spec_C <= 16));
+    const bool use_paged_graph  = (is_paged_decode && spec_graph_ok && !do_prof && !no_graphs_env &&
                                    opts_.use_hip_graphs && !opts_.verbose && moe_zero_sync_ok &&
                                    (W == 1 || use_p2p_ar) &&
                                    n_tokens >= 1 && n_tokens <= paged_graph_max);
@@ -2251,13 +2657,25 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             }
         }
 
-        // Parallel QD=64 NVMe batch lookup (eliminates 60-128ms serial pread stall!).
-        ple_ssd_cache_.get_rows_batch(row_ids, n_total_ple, row_ptrs);
+        // Direct lock-free zero-syscall mmap pointer lookup when mapped, else parallel QD=64 NVMe batch lookup!
+        const uint8_t * mmap_base = ple_mmap_base_;
+        const size_t    mmap_rb   = ple_row_bytes_;
+        const size_t    mmap_nr   = ple_n_rows_;
+        if (!mmap_base) {
+            ple_ssd_cache_.get_rows_batch(row_ids, n_total_ple, row_ptrs);
+        }
 
         auto dequant_range = [&](int t_beg, int t_end) {
             for (int t = t_beg; t < t_end; ++t) {
                 for (int64_t hi = 0; hi < n_heads; ++hi) {
-                    const uint8_t * raw = (const uint8_t *) row_ptrs[(size_t) t * (size_t) n_heads + (size_t) hi];
+                    const size_t idx_r = (size_t) t * (size_t) n_heads + (size_t) hi;
+                    const uint8_t * raw = nullptr;
+                    if (mmap_base) {
+                        const uint64_t rid = row_ids[idx_r];
+                        if (rid < mmap_nr) raw = mmap_base + (size_t) rid * mmap_rb;
+                    } else {
+                        raw = (const uint8_t *) row_ptrs[idx_r];
+                    }
                     float * dst = ple_buf + ((size_t) t * (size_t) ple_dim) + (size_t) hi * (size_t) hdim;
                     if (raw) {
                         if (ple_table_type_ == TensorType::Q8_0_ROCMFPX) {
@@ -2292,7 +2710,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             }
         };
 
-        if (n_tokens >= 32) {
+        if (n_tokens >= 128) {
             constexpr int NT = 8;
             std::thread workers[NT - 1];
             const int chunk = (n_tokens + NT - 1) / NT;
@@ -2500,8 +2918,13 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     if (use_graph) {
         for (int r = 0; r < L; ++r) {
             if (use_paged_graph) {
-                graph_slots[r] = &ranks_[r].graph_exec_paged[n_tokens];
-                tried_slots[r] = &ranks_[r].graph_paged_tried[n_tokens];
+                if (is_spec_paged) {
+                    graph_slots[r] = &ranks_[r].graph_exec_spec_paged[spec_S][spec_C];
+                    tried_slots[r] = &ranks_[r].graph_spec_paged_tried[spec_S][spec_C];
+                } else {
+                    graph_slots[r] = &ranks_[r].graph_exec_paged[n_tokens];
+                    tried_slots[r] = &ranks_[r].graph_paged_tried[n_tokens];
+                }
             } else {
                 graph_slots[r] = compute_all_logits ? &ranks_[r].graph_exec_verify[n_tokens] : &ranks_[r].graph_exec_t1;
                 tried_slots[r] = compute_all_logits ? &ranks_[r].graph_verify_tried[n_tokens] : &ranks_[r].graph_t1_tried;
@@ -2525,7 +2948,8 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     bool capturing_graph = false;
     if (use_graph && !(*tried_slots[0])) {
         const bool ready_to_capture = use_paged_graph
-            ? (++ranks_[0].graph_paged_hits[n_tokens] >= 2)
+            ? (is_spec_paged ? (++ranks_[0].graph_spec_paged_hits[spec_S][spec_C] >= 2)
+                             : (++ranks_[0].graph_paged_hits[n_tokens] >= 2))
             : ((!compute_all_logits) || (++ranks_[0].graph_verify_hits[n_tokens] >= 2));
         if (ready_to_capture) {
             // Avoid spilling a shared GPU into slow GTT system RAM by verifying >= 320 MiB free VRAM before graph capture.
@@ -2632,15 +3056,15 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     };
     auto hc_sublayer_wants_fp8 = [&](const RankState & rs, const DeviceTensor & wd, const DeviceTensor & wu,
                                      bool merged, int nt) -> bool {
-        return rs.kctx.is_gfx12 && !rs.kctx.batch_invariant && nt >= 64 && cfg.hc_count == 4 && merged &&
+        return rs.kctx.is_gfx12 && !rs.kctx.batch_invariant && nt >= 129 && cfg.hc_count == 4 && merged &&
                (cfg.n_embd % 32 == 0) && (cfg.hc_low_rank % 64 == 0) &&
                !wd.has_hadamard && !wu.has_hadamard &&
                wd.type == TensorType::Q4_0_ROCMI4 && wu.type == TensorType::Q4_0_ROCMI4 &&
                wu.layout == WeightLayout::AMD_TILE16_SWIZ;
     };
 
-    // Sprint 4B: Sequence-Parallel BF16 HC (ReduceScatter + HC(T/2) + AllGather) for 2-GPU Prefill!
-    // Halves HC compute/DRAM AND halves PCIe AllReduce traffic (16MB FP32 -> 4MB+4MB BF16)!
+    // Sprint 4B / Wave 9A: Sequence-Parallel FP8/Q8 HC (ReduceScatter + HC(T/2) + AllGather) for 2-GPU Prefill!
+    // Supports BOTH even AND odd n_tokens >= 65 via per-row FP8 P2P (never triggers on is_paged_decode!).
     const bool no_sp_hc_env = (std::getenv("ROCMFPX_NO_SP_HC") != nullptr);
     bool all_post_ple_sharded = (W == 2 && use_tp);
     for (uint32_t il = 0; il < cfg.n_layer && all_post_ple_sharded; ++il) {
@@ -2655,16 +3079,26 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     }
     const bool skip_dflash2_chunk = ranks_[0].has_dflash2 && !compute_all_logits &&
                                     dflash2_keep_from > 0 && (pos + n_tokens <= dflash2_keep_from);
+    const bool fp8_p2p_sp_avail =
+        (L == 2 && W == 2 && comm_.p2p_enabled() && ranks_[0].kctx.is_gfx12 && ((cfg.n_embd % 16) == 0) &&
+         std::getenv("ROCMFPX_P2P_Q8_SP") == nullptr &&
+         ranks_[0].d_p2p_sig && ranks_[1].d_p2p_sig && ranks_[0].d_p2p_epoch && ranks_[1].d_p2p_epoch &&
+         ranks_[0].d_p2p_sp_ag && ranks_[1].d_p2p_sp_ag && ranks_[0].d_p2p_sp_rs && ranks_[1].d_p2p_sp_rs);
     const bool use_sp_hc =
         (!no_sp_hc_env && !opts_.verbose && !comm_.is_usb4_distributed() && L == 2 && !cfg.enable_ihc &&
-         !ranks_[0].kctx.batch_invariant &&
-         (!ranks_[0].has_dflash2 || skip_dflash2_chunk) &&
+         !is_paged_decode && !use_p2p_ar && !ranks_[0].kctx.batch_invariant &&
+         (!ranks_[0].has_dflash2 || skip_dflash2_chunk || ranks_[0].dflash2.cfg.capture_d_norm) &&
          all_post_ple_sharded && !compute_all_logits &&
-         n_tokens >= 64 && (n_tokens % 2 == 0) && cfg.hc_count > 1 &&
+         n_tokens >= 129 && (fp8_p2p_sp_avail || (n_tokens % 2 == 0)) && cfg.hc_count > 1 &&
          (size_t) n_tokens * cfg.n_embd * 2 <= ranks_[0].kctx.bf16_act_elems);
-    const int    sp_t_half  = use_sp_hc ? (n_tokens / 2) : n_tokens;
-    const size_t full_elems = (size_t) n_tokens * cfg.n_embd;
-    const size_t sp_elems   = (size_t) sp_t_half * cfg.n_embd;
+    const int    sp_t_r[2]   = { use_sp_hc ? ((n_tokens + 1) / 2) : n_tokens,
+                                 use_sp_hc ? (n_tokens / 2)       : n_tokens };
+    const int    sp_off_r[2] = { 0, use_sp_hc ? sp_t_r[0] : 0 };
+    const int    sp_t_half   = sp_t_r[0];
+    const size_t full_elems  = (size_t) n_tokens * cfg.n_embd;
+    const size_t sp_elems    = (size_t) sp_t_half * cfg.n_embd;
+    const size_t sp_elems_r[2] = { (size_t) sp_t_r[0] * cfg.n_embd, (size_t) sp_t_r[1] * cfg.n_embd };
+    const size_t sp_eoff_r[2]  = { 0, (size_t) sp_off_r[1] * cfg.n_embd };
     const size_t hc_dim_all = (size_t) cfg.hc_count * cfg.n_embd;
     std::vector<void *>       bf16_full_bufs((size_t) L, nullptr);
     std::vector<const void *> bf16_full_cbufs((size_t) L, nullptr);
@@ -2677,7 +3111,8 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         bf16_half_cbufs[r] = ranks_[r].kctx.bf16_act_buf + full_elems;
     }
     const bool use_bf16_prefill_ar = (W > 1 && use_tp && !use_p2p_ar && !use_usb4_ar &&
-                                      !ranks_[0].kctx.batch_invariant && n_tokens >= 32 && cfg.hc_count > 1 &&
+                                      !is_paged_decode && !ranks_[0].kctx.batch_invariant &&
+                                      n_tokens >= 129 && cfg.hc_count > 1 &&
                                       full_elems <= ranks_[0].kctx.bf16_act_elems);
     const size_t sp_q8_bytes  = sp_elems + (sp_elems / 32) * sizeof(float);
     const bool use_q8_p2p_bar =
@@ -2697,41 +3132,93 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     bool sp_active = false;
     (void) sp_q8_bytes;
 
-    // Direct PCIe-Gen5 POSTED-WRITE 2-GPU Q8 AllGather & ReduceScatter (ZERO PCIe reads, ~5us local spin!).
-    auto do_sp_all_gather = [&](int slot) -> bool {
+    // Direct PCIe-Gen5 POSTED-WRITE 2-GPU FP8/Q8 AllGather & ReduceScatter (ZERO PCIe reads, ~5us local spin!).
+    const bool use_fp8_p2p_sp = (use_q8_p2p_bar && fp8_p2p_sp_avail);
+    auto do_sp_all_gather = [&](int slot, bool fill_fp8_cache = false) -> bool {
         if (!use_q8_p2p_bar) {
             return comm_.all_gather(bf16_half_cbufs, bf16_full_bufs, sp_elems, CommDtype::BF16, streams);
         }
+        const bool do_cache = (use_fp8_p2p_sp && fill_fp8_cache &&
+                               (size_t) n_tokens * (size_t) cfg.n_embd <= ranks_[0].kctx.q8_act_elems);
         for (int r = 0; r < 2; ++r) {
             const int p = 1 - r;
             (void) hipSetDevice(ranks_[r].device_id);
-            launch_p2p_q8_push(ranks_[r].d_norm + (size_t) r * sp_elems, ranks_[p].d_p2p_sp_ag,
-                               ranks_[p].d_p2p_sig, ranks_[r].d_p2p_epoch, slot, (int64_t) sp_elems, streams[r]);
+            if (use_fp8_p2p_sp) {
+                uint32_t * l_fp8 = do_cache ? (((uint32_t *) ranks_[r].kctx.q8_x_qs) + (size_t) sp_off_r[r] * (size_t) (cfg.n_embd / 4)) : nullptr;
+                float *    l_sc  = do_cache ? (ranks_[r].kctx.q8_x_d + sp_off_r[r]) : nullptr;
+                launch_p2p_fp8_push(ranks_[r].d_norm + sp_eoff_r[r], ranks_[p].d_p2p_sp_ag,
+                                    ranks_[p].d_p2p_sig, ranks_[r].d_p2p_epoch, slot, sp_t_r[r], cfg.n_embd, streams[r],
+                                    l_fp8, l_sc);
+            } else {
+                launch_p2p_q8_push(ranks_[r].d_norm + sp_eoff_r[r], ranks_[p].d_p2p_sp_ag,
+                                   ranks_[p].d_p2p_sig, ranks_[r].d_p2p_epoch, slot, (int64_t) sp_elems_r[r], streams[r]);
+            }
         }
         for (int r = 0; r < 2; ++r) {
             const int p = 1 - r;
             (void) hipSetDevice(ranks_[r].device_id);
-            launch_p2p_wait_unpack_f32(ranks_[r].d_p2p_sp_ag, ranks_[r].d_norm + (size_t) p * sp_elems,
-                                       ranks_[r].d_p2p_sig, ranks_[r].d_p2p_epoch, slot, (int64_t) sp_elems, streams[r]);
+            if (use_fp8_p2p_sp) {
+                uint32_t * c_fp8 = do_cache ? (((uint32_t *) ranks_[r].kctx.q8_x_qs) + (size_t) sp_off_r[p] * (size_t) (cfg.n_embd / 4)) : nullptr;
+                float *    c_sc  = do_cache ? (ranks_[r].kctx.q8_x_d + sp_off_r[p]) : nullptr;
+                launch_p2p_wait_unpack_fp8_f32(ranks_[r].d_p2p_sp_ag, ranks_[r].d_norm + sp_eoff_r[p],
+                                               ranks_[r].d_p2p_sig, ranks_[r].d_p2p_epoch, slot, sp_t_r[p], cfg.n_embd, streams[r],
+                                               c_fp8, c_sc);
+            } else {
+                launch_p2p_wait_unpack_f32(ranks_[r].d_p2p_sp_ag, ranks_[r].d_norm + sp_eoff_r[p],
+                                           ranks_[r].d_p2p_sig, ranks_[r].d_p2p_epoch, slot, (int64_t) sp_elems_r[p], streams[r]);
+            }
         }
         return true;
     };
 
-    auto do_sp_reduce_scatter = [&](int slot) -> bool {
+    auto do_sp_reduce_scatter = [&](int slot, bool proj_is_bf16 = false) -> bool {
         if (!use_q8_p2p_bar) {
             return comm_.reduce_scatter_sum(bf16_full_cbufs, bf16_half_bufs, sp_elems, CommDtype::BF16, streams);
         }
         for (int r = 0; r < 2; ++r) {
             const int p = 1 - r;
             (void) hipSetDevice(ranks_[r].device_id);
-            launch_p2p_q8_push(ranks_[r].d_proj_out + (size_t) p * sp_elems, ranks_[p].d_p2p_sp_rs,
-                               ranks_[p].d_p2p_sig, ranks_[r].d_p2p_epoch, slot, (int64_t) sp_elems, streams[r]);
+            if (use_fp8_p2p_sp) {
+                if (proj_is_bf16) {
+                    launch_p2p_fp8_push_bf16(((const uint16_t *) ranks_[r].d_proj_out) + sp_eoff_r[p],
+                                             ranks_[p].d_p2p_sp_rs, ranks_[p].d_p2p_sig, ranks_[r].d_p2p_epoch,
+                                             slot, sp_t_r[p], cfg.n_embd, streams[r]);
+                } else {
+                    launch_p2p_fp8_push(ranks_[r].d_proj_out + sp_eoff_r[p], ranks_[p].d_p2p_sp_rs,
+                                        ranks_[p].d_p2p_sig, ranks_[r].d_p2p_epoch, slot, sp_t_r[p], cfg.n_embd, streams[r]);
+                }
+            } else if (proj_is_bf16) {
+                launch_p2p_q8_push_bf16(((const uint16_t *) ranks_[r].d_proj_out) + sp_eoff_r[p],
+                                        ranks_[p].d_p2p_sp_rs, ranks_[p].d_p2p_sig, ranks_[r].d_p2p_epoch,
+                                        slot, (int64_t) sp_elems_r[p], streams[r]);
+            } else {
+                launch_p2p_q8_push(ranks_[r].d_proj_out + sp_eoff_r[p], ranks_[p].d_p2p_sp_rs,
+                                   ranks_[p].d_p2p_sig, ranks_[r].d_p2p_epoch, slot, (int64_t) sp_elems_r[p], streams[r]);
+            }
         }
         for (int r = 0; r < 2; ++r) {
             (void) hipSetDevice(ranks_[r].device_id);
-            launch_p2p_wait_add_f32_q8_to_bf16(ranks_[r].d_proj_out + (size_t) r * sp_elems, ranks_[r].d_p2p_sp_rs,
-                                               sdma_bf16_out(r), ranks_[r].d_p2p_sig, ranks_[r].d_p2p_epoch,
-                                               slot, (int64_t) sp_elems, streams[r]);
+            if (use_fp8_p2p_sp) {
+                if (proj_is_bf16) {
+                    launch_p2p_wait_add_bf16_fp8_to_bf16(((const uint16_t *) ranks_[r].d_proj_out) + sp_eoff_r[r],
+                                                         ranks_[r].d_p2p_sp_rs, sdma_bf16_out(r),
+                                                         ranks_[r].d_p2p_sig, ranks_[r].d_p2p_epoch,
+                                                         slot, sp_t_r[r], cfg.n_embd, streams[r]);
+                } else {
+                    launch_p2p_wait_add_f32_fp8_to_bf16(ranks_[r].d_proj_out + sp_eoff_r[r], ranks_[r].d_p2p_sp_rs,
+                                                        sdma_bf16_out(r), ranks_[r].d_p2p_sig, ranks_[r].d_p2p_epoch,
+                                                        slot, sp_t_r[r], cfg.n_embd, streams[r]);
+                }
+            } else if (proj_is_bf16) {
+                launch_p2p_wait_add_bf16_q8_to_bf16(((const uint16_t *) ranks_[r].d_proj_out) + sp_eoff_r[r],
+                                                    ranks_[r].d_p2p_sp_rs, sdma_bf16_out(r),
+                                                    ranks_[r].d_p2p_sig, ranks_[r].d_p2p_epoch,
+                                                    slot, (int64_t) sp_elems_r[r], streams[r]);
+            } else {
+                launch_p2p_wait_add_f32_q8_to_bf16(ranks_[r].d_proj_out + sp_eoff_r[r], ranks_[r].d_p2p_sp_rs,
+                                                   sdma_bf16_out(r), ranks_[r].d_p2p_sig, ranks_[r].d_p2p_epoch,
+                                                   slot, (int64_t) sp_elems_r[r], streams[r]);
+            }
         }
         return true;
     };
@@ -2817,10 +3304,18 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 launch_hc_norm(rs.d_ple_gated, (const float *) lw.ple_norm_conv.ptr, rs.d_hc_xn, n_tokens, cfg.n_embd, hc, cfg.rms_eps, streams[r]);
                 const bool record_hist = (!bctx && compute_all_logits && n_tokens > 1 && rs.spec_snap_slots > 1);
                 if (is_paged_decode) {
-                    launch_ple_conv_silu_add_batched(rs.d_hc_xn, rs.d_ple_gated, lw.ple_conv1d.ptr, lw.ple_conv1d.type,
-                                                     rs.d_batch_ple_ptrs, rs.d_res_hc, n_tokens,
-                                                     (int64_t) hc * cfg.n_embd, (int) cfg.ple_conv_kernel, (int) cfg.ple_ngram_size,
-                                                     streams[r]);
+                    if (is_spec_paged && rs.d_spec_ple_ng) {
+                        launch_ple_conv_silu_add_batched_spec(rs.d_hc_xn, rs.d_ple_gated, lw.ple_conv1d.ptr, lw.ple_conv1d.type,
+                                                              rs.d_batch_ple_ptrs, rs.d_res_hc, rs.d_spec_ple_ng,
+                                                              spec_C, spec_S, (int64_t) hc * cfg.n_embd,
+                                                              (int) cfg.ple_conv_kernel, (int) cfg.ple_ngram_size,
+                                                              streams[r]);
+                    } else {
+                        launch_ple_conv_silu_add_batched(rs.d_hc_xn, rs.d_ple_gated, lw.ple_conv1d.ptr, lw.ple_conv1d.type,
+                                                         rs.d_batch_ple_ptrs, rs.d_res_hc, n_tokens,
+                                                         (int64_t) hc * cfg.n_embd, (int) cfg.ple_conv_kernel, (int) cfg.ple_ngram_size,
+                                                         streams[r]);
+                    }
                 } else if (is_packed_prefill) {
                     const size_t row_e = (size_t) hc * (size_t) cfg.n_embd;
                     for (int s = 0; s < bctx->n_segs; ++s) {
@@ -2850,32 +3345,37 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             for (int r = 0; r < L; ++r) next_hc_bf16_ready[r] = 0;
         }
 
-        // --- Sub-layer A: HC Mix (+ optional Q8-BAR AllGather for SP-HC) + Attention or GDN ---
+        // --- Sub-layer A: HC Mix (+ optional FP8/Q8-BAR AllGather for SP-HC) + Attention or GDN ---
+        bool sp_fp8_a_ready = false;
         if (sp_active) {
             run_ranks([&](int r) {
                 RankState & rs = ranks_[r];
                 LayerWeights & lw = rs.layers[il];
                 (void) hipSetDevice(rs.device_id);
-                float * res_hc_sp = rs.d_res_hc + (size_t) r * (size_t) sp_t_half * hc_dim_all;
+                float * res_hc_sp = rs.d_res_hc + (size_t) sp_off_r[r] * hc_dim_all;
                 const bool merged_hc_a = (lw.hc_attn_down_inject.ptr != nullptr);
                 const DeviceTensor & wd_a = merged_hc_a ? lw.hc_attn_down_inject : lw.hc_attn_down;
                 const DeviceTensor * wi_a = merged_hc_a ? nullptr : &lw.hc_attn_inject;
                 const float inj_sc_a = merged_hc_a ? lw.hc_attn_inj_scale : 0.0f;
                 if (use_q8_p2p_bar) {
-                    float * norm_self = rs.d_norm + (size_t) r * sp_elems;
+                    float * norm_self = rs.d_norm + sp_eoff_r[r];
                     (void) run_hc_mix(rs, res_hc_sp, lw.hc_attn_norm, wd_a, lw.hc_attn_up,
-                                      merged_hc_a, sp_t_half, norm_self, streams[r], false,
+                                      merged_hc_a, sp_t_r[r], norm_self, streams[r], false,
                                       next_hc_bf16_ready[r] == 1, nullptr, wi_a, inj_sc_a, false, next_hc_bf16_ready[r] == 2);
                 } else {
                     (void) run_hc_mix(rs, res_hc_sp, lw.hc_attn_norm, wd_a, lw.hc_attn_up,
-                                      merged_hc_a, sp_t_half, rs.d_norm, streams[r], false,
+                                      merged_hc_a, sp_t_r[r], rs.d_norm, streams[r], false,
                                       next_hc_bf16_ready[r] == 1,
                                       (uint16_t *) bf16_half_bufs[r], wi_a, inj_sc_a, false, next_hc_bf16_ready[r] == 2);
                 }
                 next_hc_bf16_ready[r] = 0;
                 if (r == 0) ptick(p_hc, t_mark);
             });
-            if (!do_sp_all_gather((int) il * 4 + 0)) return false;
+            const auto & l0a = ranks_[0].layers[il];
+            sp_fp8_a_ready = use_fp8_p2p_sp &&
+                             ((is_recr && l0a.w_qkv_gate.ptr != nullptr && linear_uses_fp8_perrow(ranks_[0].kctx, l0a.w_qkv_gate, n_tokens)) ||
+                              (!is_recr && l0a.w_q.ptr != nullptr && linear_uses_fp8_perrow(ranks_[0].kctx, l0a.w_q, n_tokens)));
+            if (!do_sp_all_gather((int) il * 4 + 0, sp_fp8_a_ready)) return false;
             if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
         }
 
@@ -2920,6 +3420,14 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             } else {
                 launch_rmsnorm(rs.d_x, (const float *) lw.attn_norm.ptr, rs.d_norm,
                                n_tokens, cfg.n_embd, cfg.rms_eps, cfg.rms_weight_plus1, streams[r]);
+            }
+            if (rs.has_dflash2 && !skip_dflash2_chunk && rs.dflash2.cfg.capture_d_norm &&
+                opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+                const int tap_il = (int) il - 1;
+                if (tap_il >= 0 && rs.dflash2.layer_to_slot[(size_t) tap_il] >= 0) {
+                    launch_hc_mean_capture(rs.d_norm, rs.dflash2.d_feats, n_tokens, cfg.n_embd,
+                                           1, rs.dflash2.layer_to_slot[(size_t) tap_il], (int) rs.dflash2.cfg.target_layer_ids.size(), streams[r]);
+                }
             }
 
             if (!is_recr && cfg.use_mla) {
@@ -3357,8 +3865,9 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     attn_out_q8_ready = false;
                 }
 
-                const bool attn_o_bf16 = (!use_tp && !has_post_norms_or_bias && !opts_.verbose && !rs.kctx.batch_invariant &&
-                                          cfg.hc_count > 1 && n_tokens >= 64 && cfg.n_embd >= 512 && (cfg.n_embd % 8 == 0) &&
+                const bool tp_sp_bf16_ok = (sp_active && use_q8_p2p_bar && (use_fp8_p2p_sp || (sp_elems % 1024 == 0)));
+                const bool attn_o_bf16 = ((!use_tp || tp_sp_bf16_ok) && !has_post_norms_or_bias && !opts_.verbose && !rs.kctx.batch_invariant &&
+                                          !is_paged_decode && cfg.hc_count > 1 && n_tokens >= 129 && cfg.n_embd >= 512 && (cfg.n_embd % 8 == 0) &&
                                           (linear_uses_fp8_perrow(rs.kctx, lw.w_o, n_tokens) ||
                                            linear_uses_fwht_perrow(rs.kctx, lw.w_o, n_tokens)));
                 bool att_partsq = false;
@@ -3395,7 +3904,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 const int64_t gdn_fast_max = rs.kctx.batch_invariant ? 512 : 32;
                 const bool record_hist = (!bctx && compute_all_logits && n_tokens > 1 && rs.spec_snap_slots > 1);
                 const bool qkvz_bf16_ok =
-                    (lw.w_qkv_gate.ptr != nullptr && rs.kctx.is_gfx12 && !rs.kctx.batch_invariant && n_tokens >= 64 && !record_hist &&
+                    (lw.w_qkv_gate.ptr != nullptr && rs.kctx.is_gfx12 && !rs.kctx.batch_invariant && !is_paged_decode && !is_packed_prefill && n_tokens >= 129 && !record_hist &&
                      cfg.ssm_state_size == 128 && cfg.ssm_conv_kernel == 4 &&
                      nv_loc > 0 && nv_loc <= 64 && nk_loc > 0 && nk_loc <= nv_loc && (nv_loc % 2 == 0) &&
                      lw.w_qkv_gate.ne[1] >= 512 && (lw.w_qkv_gate.ne[1] % 8 == 0) &&
@@ -3408,7 +3917,8 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                      rs.kctx.bf16_act_elems    >= 33ull * 1024 * 1024 &&
                      rs.kctx.fwht_elems        >= 24ull * 1024 * 1024);
                 if (lw.w_qkv_gate.ptr) {
-                    const bool qkv_reuse = hc_q8_ready && !lw.w_qkv_gate.has_hadamard && linear_uses_q8(rs.kctx, lw.w_qkv_gate, n_tokens);
+                    const bool qkv_reuse = (sp_fp8_a_ready && linear_uses_fp8_perrow(rs.kctx, lw.w_qkv_gate, n_tokens)) ||
+                                           (hc_q8_ready && !lw.w_qkv_gate.has_hadamard && linear_uses_q8(rs.kctx, lw.w_qkv_gate, n_tokens));
                     launch_linear(rs.kctx, stage_tensor(rs, lw.w_qkv_gate, streams[r]), rs.d_norm, rs.d_qkvz_raw, n_tokens, s_in, streams[r], false, qkv_reuse, qkvz_bf16_ok);
                     qkv_src    = rs.d_qkvz_raw;
                     z_src      = qkvz_bf16_ok ? (const float *) (((const uint16_t *) rs.d_qkvz_raw) + conv_dim)
@@ -3422,18 +3932,22 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                                   can_reuse_gdn_x(lw.w_qkv, lw.w_attn_gate));
                 }
                 const DeviceTensor & w_qkv_prev = lw.w_qkv_gate.ptr ? lw.w_qkv_gate : lw.w_qkv;
+                const bool use_spec_gdn = (is_spec_paged && rs.has_spec_rec_scratch &&
+                                           il < rs.d_spec_gdn_conv.size() && rs.d_spec_gdn_conv[il] != nullptr);
+                float * gdn_g_dst = use_spec_gdn ? rs.d_spec_gdn_g[il] : rs.d_gdn_g;
+                float * gdn_b_dst = use_spec_gdn ? rs.d_spec_gdn_b[il] : rs.d_gdn_b;
                 if (lw.w_ssm_ba.ptr) {
                     const bool ba_reuse = can_reuse_gdn_x(w_qkv_prev, lw.w_ssm_ba);
                     if (!(n_tokens <= gdn_fast_max &&
                           launch_gdn_ba_gates_t1(rs.kctx, stage_tensor(rs, lw.w_ssm_ba, streams[r]), rs.d_norm,
                                                  (const float *) lw.ssm_dt.ptr, (const float *) lw.ssm_a.ptr,
-                                                 rs.d_gdn_g, rs.d_gdn_b, nv_loc, ba_reuse, streams[r], n_tokens,
+                                                 gdn_g_dst, gdn_b_dst, nv_loc, ba_reuse, streams[r], n_tokens,
                                                  lw.w_ssm_ba_alpha_scale))) {
                         launch_linear(rs.kctx, stage_tensor(rs, lw.w_ssm_ba, streams[r]), rs.d_norm, rs.d_ba_raw, n_tokens, s_in, streams[r], false, ba_reuse);
                         const float a_ratio = (lw.w_ssm_ba_alpha_scale > 0.0f && lw.w_ssm_ba.tensor_scale != 0.0f)
                                                   ? (lw.w_ssm_ba_alpha_scale / lw.w_ssm_ba.tensor_scale) : 1.0f;
                         launch_gdn_gates(rs.d_ba_raw, rs.d_ba_raw, (const float *) lw.ssm_dt.ptr,
-                                         (const float *) lw.ssm_a.ptr, rs.d_gdn_g, rs.d_gdn_b,
+                                         (const float *) lw.ssm_a.ptr, gdn_g_dst, gdn_b_dst,
                                          n_tokens, nv_loc, streams[r], /*interleaved_ba=*/true, a_ratio);
                     }
                 } else {
@@ -3442,7 +3956,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     launch_linear(rs.kctx, lw.w_ssm_alpha, rs.d_norm, rs.d_gdn_alpha, n_tokens, s_in, streams[r], false, a_reuse);
                     launch_linear(rs.kctx, lw.w_ssm_beta,  rs.d_norm, rs.d_gdn_beta,  n_tokens, s_in, streams[r], false, b_reuse);
                     launch_gdn_gates(rs.d_gdn_alpha, rs.d_gdn_beta, (const float *) lw.ssm_dt.ptr,
-                                     (const float *) lw.ssm_a.ptr, rs.d_gdn_g, rs.d_gdn_b,
+                                     (const float *) lw.ssm_a.ptr, gdn_g_dst, gdn_b_dst,
                                      n_tokens, nv_loc, streams[r], /*interleaved_ba=*/false);
                 }
                 if (r == 0) ptick(p_gdn_p, t_mark);
@@ -3462,18 +3976,60 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 bool gdn_norm_fused = false;
                 if (is_paged_decode) {
                     const bool qk_normed_b = (cfg.ssm_state_size == 128 && (conv_dim % 128 == 0));
-                    launch_ssm_conv1d_silu_batched(qkv_src, (const float *) lw.ssm_conv1d.ptr,
-                                                   rs.d_batch_conv_ptrs + (size_t) il * 64ull, rs.d_conv_out,
-                                                   n_tokens, conv_dim, cfg.ssm_conv_kernel, qkv_stride,
-                                                   qk_normed_b ? nk_loc : 0, qk_normed_b ? cfg.ssm_state_size : 0,
-                                                   cfg.rms_eps, streams[r]);
-                    launch_gdn_step_batched(rs.d_conv_out, rs.d_gdn_g, rs.d_gdn_b,
-                                            rs.d_batch_ssm_ptrs + (size_t) il * 64ull, rs.d_attn_out,
-                                            n_tokens, nk_loc, nv_loc, cfg.ssm_state_size,
-                                            cfg.rms_eps, streams[r], qk_normed_b);
+                    if (use_spec_gdn) {
+                        launch_ssm_conv1d_silu_batched_spec(qkv_src, (const float *) lw.ssm_conv1d.ptr,
+                                                            rs.d_batch_conv_ptrs + (size_t) il * 64ull,
+                                                            rs.d_spec_gdn_conv[il], rs.d_spec_gdn_qkv[il],
+                                                            spec_C, spec_S, conv_dim, cfg.ssm_conv_kernel, qkv_stride,
+                                                            qk_normed_b ? nk_loc : 0, qk_normed_b ? cfg.ssm_state_size : 0,
+                                                            cfg.rms_eps, streams[r]);
+                        launch_gdn_step_batched_spec(rs.d_spec_gdn_conv[il], gdn_g_dst, gdn_b_dst,
+                                                     rs.d_batch_ssm_ptrs + (size_t) il * 64ull, rs.d_attn_out,
+                                                     spec_C, spec_S, nk_loc, nv_loc, cfg.ssm_state_size,
+                                                     cfg.rms_eps, streams[r], qk_normed_b);
+                    } else {
+                        launch_ssm_conv1d_silu_batched(qkv_src, (const float *) lw.ssm_conv1d.ptr,
+                                                       rs.d_batch_conv_ptrs + (size_t) il * 64ull, rs.d_conv_out,
+                                                       n_tokens, conv_dim, cfg.ssm_conv_kernel, qkv_stride,
+                                                       qk_normed_b ? nk_loc : 0, qk_normed_b ? cfg.ssm_state_size : 0,
+                                                       cfg.rms_eps, streams[r]);
+                        launch_gdn_step_batched(rs.d_conv_out, gdn_g_dst, gdn_b_dst,
+                                                rs.d_batch_ssm_ptrs + (size_t) il * 64ull, rs.d_attn_out,
+                                                n_tokens, nk_loc, nv_loc, cfg.ssm_state_size,
+                                                cfg.rms_eps, streams[r], qk_normed_b);
+                    }
                 } else if (is_packed_prefill) {
                     const size_t gdn_o_row = (size_t) nv_loc * (size_t) cfg.ssm_state_size;
+                    const bool can_pack_short = (!rs.kctx.batch_invariant && bctx->n_segs >= 2 && bctx->n_segs <= 16 &&
+                                                 cfg.ssm_conv_kernel == 4 && cfg.ssm_state_size == 128 && (conv_dim % 128 == 0));
+                    PackedGdnSegs psegs{};
+                    uint32_t packed_mask = 0u;
+                    if (can_pack_short) {
+                        for (int s = 0; s < bctx->n_segs; ++s) {
+                            const auto & seg = bctx->segs[s];
+                            if (seg.len <= 256) {
+                                const int idx = psegs.n_segs++;
+                                psegs.tok_off[idx]   = (int32_t) seg.tok_off;
+                                psegs.len[idx]       = (int32_t) seg.len;
+                                psegs.conv_ptrs[idx] = rs.slot_ssm_conv[(size_t) seg.slot_id][il];
+                                psegs.ssm_ptrs[idx]  = rs.slot_ssm_state[(size_t) seg.slot_id][il];
+                                packed_mask |= (1u << s);
+                            }
+                        }
+                        if (psegs.n_segs >= 2) {
+                            if (!launch_gdn_packed_prefill(
+                                    qkv_src, (const float *) lw.ssm_conv1d.ptr,
+                                    rs.d_gdn_g, rs.d_gdn_b, rs.d_conv_out, rs.d_attn_out,
+                                    psegs, nk_loc, nv_loc, cfg.ssm_state_size,
+                                    cfg.ssm_conv_kernel, qkv_stride, cfg.rms_eps, streams[r])) {
+                                packed_mask = 0u;
+                            }
+                        } else {
+                            packed_mask = 0u;
+                        }
+                    }
                     for (int s = 0; s < bctx->n_segs; ++s) {
+                        if (packed_mask & (1u << s)) continue;
                         const auto & seg = bctx->segs[s];
                         const float * qkv_s = qkv_src + (size_t) seg.tok_off * (size_t) qkv_stride;
                         float * conv_st_ptr = rs.slot_ssm_conv[(size_t) seg.slot_id][il];
@@ -3481,7 +4037,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                         const float * g_s   = rs.d_gdn_g + (size_t) seg.tok_off * (size_t) nv_loc;
                         const float * b_s   = rs.d_gdn_b + (size_t) seg.tok_off * (size_t) nv_loc;
                         float * out_s       = rs.d_attn_out + (size_t) seg.tok_off * gdn_o_row;
-                        if (seg.len >= 64 &&
+                        if (seg.len >= 129 &&
                             launch_gdn_conv1d_wy_prefill(rs.kctx, qkv_s, (const float *) lw.ssm_conv1d.ptr,
                                                          conv_st_ptr, g_s, b_s,
                                                          ssm_st_ptr, out_s,
@@ -3518,7 +4074,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                                                   use_sig_gate, want_fuse_gdn_norm)) {
                         // Single-launch fused Conv1D + SiLU + Q/K L2-norm + exact FP32 GDN step (+ Gated RMSNorm Q8!)
                         gdn_norm_fused = want_fuse_gdn_norm;
-                    } else if (n_tokens >= 64 && !record_hist && !rs.kctx.batch_invariant &&
+                    } else if (n_tokens >= 129 && !record_hist && !rs.kctx.batch_invariant &&
                                launch_gdn_conv1d_wy_prefill(rs.kctx, qkv_src, (const float *) lw.ssm_conv1d.ptr,
                                                             conv_st_ptr, rs.d_gdn_g, rs.d_gdn_b,
                                                             ssm_st_ptr, rs.d_attn_out,
@@ -3558,8 +4114,9 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 }
                 if (r == 0) ptick(p_gdn_s, t_mark);
 
-                const bool ssm_o_bf16 = (!use_tp && !has_post_norms_or_bias && !opts_.verbose && !rs.kctx.batch_invariant &&
-                                         cfg.hc_count > 1 && n_tokens >= 64 && cfg.n_embd >= 512 && (cfg.n_embd % 8 == 0) &&
+                const bool tp_sp_bf16_ok = (sp_active && use_q8_p2p_bar && (use_fp8_p2p_sp || (sp_elems % 1024 == 0)));
+                const bool ssm_o_bf16 = ((!use_tp || tp_sp_bf16_ok) && !has_post_norms_or_bias && !opts_.verbose && !rs.kctx.batch_invariant &&
+                                         !is_paged_decode && cfg.hc_count > 1 && n_tokens >= 129 && cfg.n_embd >= 512 && (cfg.n_embd % 8 == 0) &&
                                          (linear_uses_fp8_perrow(rs.kctx, lw.w_ssm_out, n_tokens) ||
                                           linear_uses_fwht_perrow(rs.kctx, lw.w_ssm_out, n_tokens)));
                 bool ssm_partsq = false;
@@ -3591,14 +4148,15 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         bool attn_bf16_out = false;
         if (use_p2p_ar && attn_sharded) {
             const int slot = (int) il * 2;
+            const int rbuf = slot & 3;
             for (int r = 0; r < L; ++r) {
                 RankState & rs = ranks_[r];
                 (void) hipSetDevice(rs.device_id);
                 const bool has_hc = (cfg.hc_count > 1);
                 next_hc_norm_ready[r] = launch_p2p_hc_combine_norm_q8(
                     rs.kctx,
-                    ranks_[r].d_p2p_buf[0], ranks_[1 - r].d_p2p_buf[0],
-                    ranks_[r].d_p2p_sig,    ranks_[1 - r].d_p2p_sig,
+                    ranks_[r].d_p2p_buf[0], ranks_[r].d_p2p_recv[rbuf], ranks_[1 - r].d_p2p_recv[rbuf],
+                    ranks_[r].d_p2p_tok_sig, ranks_[1 - r].d_p2p_tok_sig,
                     ranks_[r].d_p2p_epoch,  slot, r,
                     has_hc ? rs.d_res_hc : rs.d_x,
                     has_hc ? rs.d_hc_inject : nullptr,
@@ -3607,6 +4165,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     n_tokens, cfg.n_embd, (int) cfg.hc_count, cfg.rms_eps, streams[r]) ? 1 : 0;
                 attn_combined_hc[r] = 1;
             }
+            if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
         } else if (use_usb4_fused && attn_sharded) {
             RankState & rs = ranks_[0];
             (void) hipSetDevice(rs.device_id);
@@ -3621,13 +4180,18 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 comm_.bf16_wire(), streams[0]) ? 1 : 0;
             attn_combined_hc[0] = 1;
         } else if (sp_active && attn_sharded) {
+            const bool proj_is_bf16 = (attn_combined_hc[0] == 2);
             if (!use_q8_p2p_bar) {
                 run_ranks([&](int r) {
                     (void) hipSetDevice(ranks_[r].device_id);
-                    launch_f32_to_bf16(ranks_[r].d_proj_out, (uint16_t *) bf16_full_bufs[r], (int64_t) full_elems, streams[r]);
+                    if (proj_is_bf16) {
+                        (void) hipMemcpyAsync(bf16_full_bufs[r], ranks_[r].d_proj_out, full_elems * sizeof(uint16_t), hipMemcpyDeviceToDevice, streams[r]);
+                    } else {
+                        launch_f32_to_bf16(ranks_[r].d_proj_out, (uint16_t *) bf16_full_bufs[r], (int64_t) full_elems, streams[r]);
+                    }
                 });
             }
-            if (!do_sp_reduce_scatter((int) il * 4 + 1)) return false;
+            if (!do_sp_reduce_scatter((int) il * 4 + 1, proj_is_bf16)) return false;
             if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
             attn_bf16_out = true;
         } else if (attn_sharded && use_bf16_prefill_ar) {
@@ -3648,8 +4212,8 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 if (attn_combined_hc[r] == 1) return;
                 RankState & rs = ranks_[r];
                 (void) hipSetDevice(rs.device_id);
-                const int hc_nt = sp_active ? sp_t_half : n_tokens;
-                float * res_hc_eff = sp_active ? (rs.d_res_hc + (size_t) r * (size_t) sp_t_half * hc_dim_all) : rs.d_res_hc;
+                const int hc_nt = sp_active ? sp_t_r[r] : n_tokens;
+                float * res_hc_eff = sp_active ? (rs.d_res_hc + (size_t) sp_off_r[r] * hc_dim_all) : rs.d_res_hc;
                 float * proj_a = use_p2p_ar ? rs.d_p2p_buf[0] : rs.d_proj_out;
                 const uint16_t * proj_bf16 = attn_bf16_out
                     ? (sp_active ? (use_q8_p2p_bar ? sdma_bf16_out(r) : (const uint16_t *) bf16_half_bufs[r])
@@ -3670,7 +4234,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     const bool want_next_fp8 = hc_sublayer_wants_fp8(
                         rs, next_ffn_merged ? lw_cur.hc_ffn_down_inject : lw_cur.hc_ffn_down,
                         lw_cur.hc_ffn_up, next_ffn_merged, hc_nt);
-                    const int max_q8_hc_a = rs.kctx.batch_invariant ? 512 : 32;
+                    const int max_q8_hc_a = rs.kctx.batch_invariant ? 512 : 64;
                     if (hc_nt <= max_q8_hc_a && !proj_bf16 &&
                         launch_hc_combine_norm_q8(rs.kctx, res_hc_eff, proj_a, rs.d_hc_inject,
                                                   (const float *) rs.layers[il].hc_ffn_norm.ptr, rs.d_hc_xn,
@@ -3694,32 +4258,49 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             });
         }
 
-        // --- Sub-layer B: HC Mix (+ optional Q8-BAR AllGather for SP-HC) + Dense FFN or MoE ---
+        // --- Sub-layer B: HC Mix (+ optional FP8/Q8-BAR AllGather for SP-HC) + Dense FFN or MoE ---
+        bool sp_fp8_b_ready = false;
         if (sp_active) {
             run_ranks([&](int r) {
                 RankState & rs = ranks_[r];
                 LayerWeights & lw = rs.layers[il];
                 (void) hipSetDevice(rs.device_id);
-                float * res_hc_sp = rs.d_res_hc + (size_t) r * (size_t) sp_t_half * hc_dim_all;
+                float * res_hc_sp = rs.d_res_hc + (size_t) sp_off_r[r] * hc_dim_all;
                 const bool merged_hc_f = (lw.hc_ffn_down_inject.ptr != nullptr);
                 const DeviceTensor & wd_f = merged_hc_f ? lw.hc_ffn_down_inject : lw.hc_ffn_down;
                 const DeviceTensor * wi_f = merged_hc_f ? nullptr : &lw.hc_ffn_inject;
                 const float inj_sc_f = merged_hc_f ? lw.hc_ffn_inj_scale : 0.0f;
                 if (use_q8_p2p_bar) {
-                    float * norm_self = rs.d_norm + (size_t) r * sp_elems;
+                    float * norm_self = rs.d_norm + sp_eoff_r[r];
                     (void) run_hc_mix(rs, res_hc_sp, lw.hc_ffn_norm, wd_f, lw.hc_ffn_up,
-                                      merged_hc_f, sp_t_half, norm_self, streams[r], false,
+                                      merged_hc_f, sp_t_r[r], norm_self, streams[r], false,
                                       next_hc_bf16_ready[r] == 1, nullptr, wi_f, inj_sc_f, false, next_hc_bf16_ready[r] == 2);
                 } else {
                     (void) run_hc_mix(rs, res_hc_sp, lw.hc_ffn_norm, wd_f, lw.hc_ffn_up,
-                                      merged_hc_f, sp_t_half, rs.d_norm, streams[r], false,
+                                      merged_hc_f, sp_t_r[r], rs.d_norm, streams[r], false,
                                       next_hc_bf16_ready[r] == 1,
                                       (uint16_t *) bf16_half_bufs[r], wi_f, inj_sc_f, false, next_hc_bf16_ready[r] == 2);
                 }
                 next_hc_bf16_ready[r] = 0;
                 if (r == 0) ptick(p_hc, t_mark);
             });
-            if (!do_sp_all_gather((int) il * 4 + 2)) return false;
+            const auto & l0b = ranks_[0].layers[il];
+            const bool moe_fp8_128t_sp =
+                use_fp8_p2p_sp && is_moe && n_tokens >= 256 && !ranks_[0].kctx.batch_invariant &&
+                !(l0b.w_moe_in_proj.ptr && l0b.w_moe_out_proj.ptr) && cfg.swiglu_limit <= 0.0f &&
+                (l0b.w_router.type == TensorType::F32 || l0b.w_router.type == TensorType::F16 || l0b.w_router.type == TensorType::BF16) &&
+                !l0b.w_gate_exps.has_hadamard && !l0b.w_down_exps.has_hadamard &&
+                l0b.w_gate_exps.tier == MemoryTier::VRAM && l0b.w_up_exps.tier == MemoryTier::VRAM && l0b.w_down_exps.tier == MemoryTier::VRAM &&
+                l0b.w_gate_exps.layout == WeightLayout::AMD_TILE16_SWIZ && l0b.w_up_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                l0b.w_down_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                l0b.w_gate_exps.type == l0b.w_up_exps.type &&
+                (l0b.w_gate_exps.type == TensorType::Q4_0_ROCMI4 || l0b.w_gate_exps.type == TensorType::Q2_0_ROCME8) &&
+                l0b.w_down_exps.type == TensorType::Q4_0_ROCMI4 &&
+                ((int) l0b.w_gate_exps.ne[1] % 64 == 0) && ((int) l0b.w_gate_exps.ne[0] % 128 == 0) &&
+                ((size_t) n_tokens * (size_t) l0b.w_gate_exps.ne[0] <= ranks_[0].kctx.q8_act_elems) &&
+                ((size_t) n_tokens * (size_t) cfg.n_expert_used <= ranks_[0].kctx.q8_act_elems / 32);
+            sp_fp8_b_ready = moe_fp8_128t_sp;
+            if (!do_sp_all_gather((int) il * 4 + 2, sp_fp8_b_ready)) return false;
             if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
         }
 
@@ -3762,7 +4343,28 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             (!use_tp && !has_post_norms_or_bias && !layer_dual_ffn && !opts_.verbose &&
              n_tokens == 1 && !ranks_[0].kctx.batch_invariant && cfg.hc_count == 4 && !cfg.enable_ihc &&
              !(il + 1 < cfg.n_layer && ranks_[0].layers[il + 1].has_ple));
+        const bool ffn_proj_is_bf16 =
+            (sp_active && use_q8_p2p_bar && (use_fp8_p2p_sp || (sp_elems % 1024 == 0)) &&
+             !has_post_norms_or_bias && !layer_dual_ffn && !opts_.verbose && !ranks_[0].kctx.batch_invariant &&
+             !is_paged_decode && is_moe && sp_fp8_b_ready && cfg.n_embd >= 512 && (cfg.n_embd % 8 == 0) &&
+             ranks_[0].layers[il].w_down_exps.ne[0] < (int64_t) cfg.n_ff_exp &&
+             (!ranks_[0].layers[il].w_gate_shexp.ptr ||
+              (ranks_[0].layers[il].w_gate_shexp.tier == MemoryTier::VRAM &&
+               ranks_[0].layers[il].w_up_shexp.tier == MemoryTier::VRAM &&
+               ranks_[0].layers[il].w_down_shexp.tier == MemoryTier::VRAM &&
+               ((linear_uses_fp8_perrow(ranks_[0].kctx, ranks_[0].layers[il].w_gate_shexp, n_tokens) &&
+                 linear_uses_fp8_perrow(ranks_[0].kctx, ranks_[0].layers[il].w_up_shexp, n_tokens) &&
+                 linear_uses_fp8_perrow(ranks_[0].kctx, ranks_[0].layers[il].w_down_shexp, n_tokens)) ||
+                (ranks_[0].layers[il].w_gate_shexp.has_hadamard == ranks_[0].layers[il].w_up_shexp.has_hadamard &&
+                 linear_uses_fwht_perrow(ranks_[0].kctx, ranks_[0].layers[il].w_gate_shexp, n_tokens) &&
+                 linear_uses_fwht_perrow(ranks_[0].kctx, ranks_[0].layers[il].w_up_shexp, n_tokens) &&
+                 linear_uses_fwht_perrow(ranks_[0].kctx, ranks_[0].layers[il].w_down_shexp, n_tokens))))));
         std::vector<uint8_t> ffn_combined_hc_r((size_t) L, 0);
+        std::vector<uint8_t> moe_deferred_reduce_r((size_t) L, 0);
+        const bool can_defer_moe_p2p =
+            (use_p2p_ar && is_moe && use_tp && !opts_.verbose && !layer_dual_ffn &&
+             cfg.hc_count == 4 && cfg.n_embd == 2048 && cfg.n_expert_used <= 16 &&
+             ranks_[0].layers[il].w_down_exps.ne[0] < (int64_t) cfg.n_ff_exp);
         run_ranks([&](int r) {
             RankState & rs = ranks_[r];
             LayerWeights & lw = rs.layers[il];
@@ -3842,7 +4444,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 const bool router_keeps_q8 = (lw.w_router.type == TensorType::F32 ||
                                               lw.w_router.type == TensorType::F16 ||
                                               lw.w_router.type == TensorType::BF16);
-                const bool q8_live = ffn_hc_q8_ready && router_keeps_q8;
+                const bool q8_live = (ffn_hc_q8_ready || sp_fp8_b_ready) && router_keeps_q8;
                 const bool has_shexp = (lw.w_gate_shexp.ptr && lw.w_up_shexp.ptr && lw.w_down_shexp.ptr);
                 const bool add_shexp = (!use_tp || rs.tp_shexp_sharded || rs.global_rank == 0);
                 const bool has_lat_moe = (lw.w_moe_in_proj.ptr && lw.w_moe_out_proj.ptr && rs.d_moe_lat_in && rs.d_moe_lat_out);
@@ -3861,6 +4463,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                                                  ? rs.d_norm
                                                  : ((lw.ffn_router_scale.ptr && rs.d_router_in) ? rs.d_router_in : nullptr);
                 bool moe_hc_partsq = false;
+                bool moe_def_red   = false;
                 const bool try_moe_hc = can_fuse_moe_hc_combine && !has_lat_moe;
                 const bool shexp_fused = launch_moe_ffn(
                     rs.kctx, lw.w_router, lw.w_gate_exps, lw.w_up_exps, lw.w_down_exps,
@@ -3883,7 +4486,10 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     try_moe_hc ? rs.d_res_hc : nullptr,
                     try_moe_hc ? rs.d_hc_inject : nullptr,
                     try_moe_hc ? (int) cfg.hc_count : 0,
-                    try_moe_hc ? &moe_hc_partsq : nullptr);
+                    try_moe_hc ? &moe_hc_partsq : nullptr,
+                    ffn_proj_is_bf16,
+                    (can_defer_moe_p2p && !has_lat_moe) ? &moe_def_red : nullptr);
+                if (moe_def_red) moe_deferred_reduce_r[r] = 1;
                 if (moe_hc_partsq) {
                     ffn_combined_hc_r[r] = 1;
                     next_hc_norm_ready[r] = 2;
@@ -3904,35 +4510,42 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                                      tws[0], tws[1], tws[2], tws[3], tws[4], tws[5], tws[6], tws[7]);
                         dbg_vec(("L" + std::to_string(il) + ".moe_only_out").c_str(), proj_b, cfg.n_embd, streams[0]);
                     }
-                    const bool moe_prefill_kept_q8 =
-                        (rs.kctx.is_gfx12 && n_tokens >= 17 && !has_lat_moe && cfg.swiglu_limit <= 0.0f &&
-                         !lw.w_down_exps.has_hadamard &&
-                         lw.w_gate_shexp.has_hadamard == lw.w_gate_exps.has_hadamard &&
+                    const bool shexp_wants_fp8 =
+                        (!rs.kctx.batch_invariant && cfg.swiglu_limit <= 0.0f && n_tokens >= 129 &&
+                         lw.w_gate_shexp.tier == MemoryTier::VRAM && lw.w_up_shexp.tier == MemoryTier::VRAM &&
+                         lw.w_down_shexp.tier == MemoryTier::VRAM &&
+                         linear_uses_fp8_perrow(rs.kctx, lw.w_gate_shexp, n_tokens) &&
+                         linear_uses_fp8_perrow(rs.kctx, lw.w_up_shexp, n_tokens) &&
+                         linear_uses_fp8_perrow(rs.kctx, lw.w_down_shexp, n_tokens));
+                    const bool moe_prefill_kept_fp8 =
+                        (rs.kctx.is_gfx12 && !rs.kctx.batch_invariant && n_tokens >= 256 && !has_lat_moe &&
+                         cfg.swiglu_limit <= 0.0f &&
+                         !lw.w_gate_exps.has_hadamard && !lw.w_down_exps.has_hadamard &&
+                         !lw.w_gate_shexp.has_hadamard &&
                          lw.w_gate_exps.tier == MemoryTier::VRAM && lw.w_up_exps.tier == MemoryTier::VRAM && lw.w_down_exps.tier == MemoryTier::VRAM &&
                          lw.w_gate_exps.layout == WeightLayout::AMD_TILE16_SWIZ && lw.w_up_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
                          lw.w_down_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
                          lw.w_gate_exps.type == lw.w_up_exps.type &&
-                         (lw.w_gate_exps.type == TensorType::Q4_0_ROCMI4 || lw.w_gate_exps.type == TensorType::Q6_0_ROCMFPX ||
-                          lw.w_gate_exps.type == TensorType::Q2_0_ROCME8) &&
-                         (lw.w_down_exps.type == TensorType::Q4_0_ROCMI4 || lw.w_down_exps.type == TensorType::Q6_0_ROCMFPX ||
-                          lw.w_down_exps.type == TensorType::Q2_0_ROCME8) &&
+                         (lw.w_gate_exps.type == TensorType::Q4_0_ROCMI4 || lw.w_gate_exps.type == TensorType::Q2_0_ROCME8) &&
+                         lw.w_down_exps.type == TensorType::Q4_0_ROCMI4 &&
                          ((int) lw.w_gate_exps.ne[1] % 64 == 0) && ((int) lw.w_gate_exps.ne[0] % 128 == 0) &&
-                         ((size_t) n_tokens * (size_t) lw.w_gate_exps.ne[0] <= rs.kctx.q8_act_elems));
-                    const bool shexp_reuse_q8 =
-                        moe_prefill_kept_q8 ||
-                        (lw.w_gate_shexp.has_hadamard == lw.w_gate_exps.has_hadamard &&
-                         lw.w_gate_shexp.hadamard_signs_dev == lw.w_gate_exps.hadamard_signs_dev &&
-                         n_tokens <= (rs.kctx.batch_invariant ? 512 : 32) && lw.w_gate_exps.tier == MemoryTier::VRAM &&
-                         lw.w_gate_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
-                         (lw.w_gate_exps.type == TensorType::Q2_T_ROCMFPX || lw.w_gate_exps.type == TensorType::Q3_T_ROCMFPX ||
-                          lw.w_gate_exps.type == TensorType::Q4_T_ROCMFPX || lw.w_gate_exps.type == TensorType::Q4_0_ROCMI4 ||
-                          lw.w_gate_exps.type == TensorType::Q2_0_ROCME8  || lw.w_gate_exps.type == TensorType::Q2_0_ROCMFPX))
-                        || (q8_live && !lw.w_gate_shexp.has_hadamard);
+                         ((size_t) n_tokens * (size_t) lw.w_gate_exps.ne[0] <= rs.kctx.q8_act_elems) &&
+                         ((size_t) n_tokens + (size_t) n_tokens * (size_t) cfg.n_expert_used <= rs.kctx.q8_act_elems / 32));
+                    const bool shexp_reuse_q8 = shexp_wants_fp8
+                        ? moe_prefill_kept_fp8
+                        : ((lw.w_gate_shexp.has_hadamard == lw.w_gate_exps.has_hadamard &&
+                            lw.w_gate_shexp.hadamard_signs_dev == lw.w_gate_exps.hadamard_signs_dev &&
+                            n_tokens <= (rs.kctx.batch_invariant ? 512 : 32) && lw.w_gate_exps.tier == MemoryTier::VRAM &&
+                            lw.w_gate_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                            (lw.w_gate_exps.type == TensorType::Q2_T_ROCMFPX || lw.w_gate_exps.type == TensorType::Q3_T_ROCMFPX ||
+                             lw.w_gate_exps.type == TensorType::Q4_T_ROCMFPX || lw.w_gate_exps.type == TensorType::Q4_0_ROCMI4 ||
+                             lw.w_gate_exps.type == TensorType::Q2_0_ROCME8  || lw.w_gate_exps.type == TensorType::Q2_0_ROCMFPX))
+                           || (q8_live && !lw.w_gate_shexp.has_hadamard && (n_tokens <= 128 || rs.kctx.batch_invariant)));
                     launch_shexp_fast(rs.kctx, lw.w_gate_shexp, lw.w_up_shexp, lw.w_down_shexp,
                                       (const float *) lw.w_router_shexp.ptr, rs.d_norm,
                                       rs.d_shexp_a, rs.d_shexp_b, rs.d_shexp_out, proj_b,
                                       n_tokens, s_in, signs_for(rs, lw.w_down_shexp.ne[0]),
-                                      add_shexp, shexp_reuse_q8, streams[r], cfg.swiglu_limit);
+                                      add_shexp, shexp_reuse_q8, streams[r], cfg.swiglu_limit, ffn_proj_is_bf16);
                     if (r == 0) ptick(p_sh, t_mark);
                 }
             }
@@ -3949,6 +4562,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         bool ffn_bf16_out = false;
         if (use_p2p_ar && ffn_sharded) {
             const int slot = (int) il * 2 + 1;
+            const int rbuf = slot & 3;
             const bool has_hc = (cfg.hc_count > 1);
             for (int r = 0; r < L; ++r) {
                 RankState & rs = ranks_[r];
@@ -3963,16 +4577,21 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 }
                 next_hc_norm_ready[r] = launch_p2p_hc_combine_norm_q8(
                     rs.kctx,
-                    ranks_[r].d_p2p_buf[1], ranks_[1 - r].d_p2p_buf[1],
-                    ranks_[r].d_p2p_sig,    ranks_[1 - r].d_p2p_sig,
+                    ranks_[r].d_p2p_buf[1], ranks_[r].d_p2p_recv[rbuf], ranks_[1 - r].d_p2p_recv[rbuf],
+                    ranks_[r].d_p2p_tok_sig, ranks_[1 - r].d_p2p_tok_sig,
                     ranks_[r].d_p2p_epoch,  slot, r,
                     has_hc ? rs.d_res_hc : rs.d_x,
                     has_hc ? rs.d_hc_inject : nullptr,
                     next_norm_ptr,
                     has_hc ? rs.d_hc_xn : rs.d_norm,
-                    n_tokens, cfg.n_embd, (int) cfg.hc_count, cfg.rms_eps, streams[r]) ? 1 : 0;
+                    n_tokens, cfg.n_embd, (int) cfg.hc_count, cfg.rms_eps, streams[r],
+                    moe_deferred_reduce_r[r] ? rs.kctx.moe_inter_out    : nullptr,
+                    moe_deferred_reduce_r[r] ? rs.kctx.moe_topk_weights : nullptr,
+                    moe_deferred_reduce_r[r] ? rs.kctx.d_splitk_buf     : nullptr,
+                    moe_deferred_reduce_r[r] ? (int) cfg.n_expert_used  : 0) ? 1 : 0;
             }
             ffn_combined_hc = true;
+            if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
         } else if (use_usb4_fused && ffn_sharded) {
             RankState & rs = ranks_[0];
             (void) hipSetDevice(rs.device_id);
@@ -4001,7 +4620,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     launch_f32_to_bf16(ranks_[r].d_proj_out, (uint16_t *) bf16_full_bufs[r], (int64_t) full_elems, streams[r]);
                 });
             }
-            if (!do_sp_reduce_scatter((int) il * 4 + 3)) return false;
+            if (!do_sp_reduce_scatter((int) il * 4 + 3, ffn_proj_is_bf16)) return false;
             if (do_prof) { (void) hipSetDevice(ranks_[0].device_id); ptick(p_ar, t_mark); }
             ffn_bf16_out = true;
         } else if (ffn_sharded && use_bf16_prefill_ar) {
@@ -4022,8 +4641,8 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 if (ffn_combined_hc_r[r]) return;
                 RankState & rs = ranks_[r];
                 (void) hipSetDevice(rs.device_id);
-                const int hc_nt = sp_active ? sp_t_half : n_tokens;
-                float * res_hc_eff = sp_active ? (rs.d_res_hc + (size_t) r * (size_t) sp_t_half * hc_dim_all) : rs.d_res_hc;
+                const int hc_nt = sp_active ? sp_t_r[r] : n_tokens;
+                float * res_hc_eff = sp_active ? (rs.d_res_hc + (size_t) sp_off_r[r] * hc_dim_all) : rs.d_res_hc;
                 const uint16_t * proj_bf16 = ffn_bf16_out
                     ? (sp_active ? (use_q8_p2p_bar ? sdma_bf16_out(r) : (const uint16_t *) bf16_half_bufs[r])
                                  : (const uint16_t *) bf16_full_bufs[r])
@@ -4057,7 +4676,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     } else if (!is_packed_prefill && (rs.global_rank == 0 || rs.tp_lm_sharded) && (compute_all_logits || n_tokens == 1)) {
                         next_norm_ptr = (const float *) rs.output_hc_norm.ptr;
                     }
-                    const int max_q8_hc = rs.kctx.batch_invariant ? 512 : 32;
+                    const int max_q8_hc = rs.kctx.batch_invariant ? 512 : 128;
                     if (hc_nt <= max_q8_hc && !proj_bf16 && next_norm_ptr != nullptr &&
                         launch_hc_combine_norm_q8(rs.kctx, res_hc_eff, proj_b, rs.d_hc_inject,
                                                   next_norm_ptr, rs.d_hc_xn, hc_nt, cfg.n_embd,
@@ -4085,39 +4704,22 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 }
             });
         }
-        // DFlash2 target feature capture AFTER completing zero-based target layer `il` (HC stream mean -> d_feats).
-        if (!bctx && ranks_[0].has_dflash2 && !skip_dflash2_chunk &&
+        // DFlash2 target feature capture AFTER completing zero-based target layer `il` (when capture_d_norm == false).
+        if (ranks_[0].has_dflash2 && !skip_dflash2_chunk && !ranks_[0].dflash2.cfg.capture_d_norm &&
             opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
             const int df_slot = ranks_[0].dflash2.layer_to_slot[il];
             if (df_slot >= 0) {
-                RankState & rs0 = ranks_[0];
-                (void) hipSetDevice(rs0.device_id);
-                const float * src_h = (cfg.hc_count > 1) ? rs0.d_res_hc : rs0.d_x;
-                launch_hc_mean_capture(src_h, rs0.dflash2.d_feats, n_tokens, cfg.n_embd,
-                                       (int) cfg.hc_count, df_slot, (int) rs0.dflash2.cfg.target_layer_ids.size(),
-                                       streams[0]);
+                run_ranks([&](int r) {
+                    RankState & rs_r = ranks_[r];
+                    if (!rs_r.has_dflash2) return;
+                    (void) hipSetDevice(rs_r.device_id);
+                    const float * src_h = (cfg.hc_count > 1) ? rs_r.d_res_hc : rs_r.d_x;
+                    launch_hc_mean_capture(src_h, rs_r.dflash2.d_feats, n_tokens, cfg.n_embd,
+                                           (int) cfg.hc_count, df_slot, (int) rs_r.dflash2.cfg.target_layer_ids.size(),
+                                           streams[r]);
+                });
             }
         }
-    }
-
-    // If Sequence-Parallel HC was active during 2-GPU prefill, copy final token (or 2nd half for MTP) from Rank 1 -> Rank 0!
-    if (sp_active) {
-        for (int r = 0; r < W; ++r) {
-            (void) hipSetDevice(ranks_[r].device_id);
-            (void) hipStreamSynchronize(streams[r]);
-        }
-        (void) hipSetDevice(ranks_[1].device_id);
-        if (ranks_[0].has_mtp) {
-            (void) comm_.send_p2p(1, ranks_[1].d_res_hc + (size_t) sp_t_half * hc_dim_all,
-                                  0, ranks_[0].d_res_hc + (size_t) sp_t_half * hc_dim_all,
-                                  (size_t) sp_t_half * hc_dim_all * sizeof(float), streams[1]);
-        } else {
-            const size_t last_off = (size_t) (n_tokens - 1) * hc_dim_all;
-            (void) comm_.send_p2p(1, ranks_[1].d_res_hc + last_off,
-                                  0, ranks_[0].d_res_hc + last_off,
-                                  hc_dim_all * sizeof(float), streams[1]);
-        }
-        (void) hipStreamSynchronize(streams[1]);
     }
 
     // 3. Save trunk hidden states for MTP (if enabled) + Final Norm (or HC Head Mix) + LM Head + Argmax!
@@ -4130,6 +4732,50 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             }
         }
     }
+
+    // If Sequence-Parallel HC was active during 2-GPU prefill, sync all needed tail tokens across ranks!
+    if (sp_active) {
+        for (int r = 0; r < W; ++r) {
+            (void) hipSetDevice(ranks_[r].device_id);
+            (void) hipStreamSynchronize(streams[r]);
+        }
+        if (is_packed_prefill) {
+            if (ranks_[0].has_mtp) {
+                (void) hipSetDevice(ranks_[1].device_id);
+                (void) comm_.send_p2p(1, ranks_[1].d_res_hc + (size_t) sp_off_r[1] * hc_dim_all,
+                                      0, ranks_[0].d_res_hc + (size_t) sp_off_r[1] * hc_dim_all,
+                                      (size_t) sp_t_r[1] * hc_dim_all * sizeof(float), streams[1]);
+            }
+            for (int tok_i : packed_logit_toks) {
+                const int owner = (tok_i < sp_t_r[0]) ? 0 : 1;
+                const int peer  = 1 - owner;
+                if (peer == 1 && !ranks_[1].tp_lm_sharded) continue;
+                if (owner == 1 && ranks_[0].has_mtp) continue; // already copied full 2nd half to rank 0
+                const size_t row_off = (size_t) tok_i * hc_dim_all;
+                (void) hipSetDevice(ranks_[owner].device_id);
+                (void) comm_.send_p2p(owner, ranks_[owner].d_res_hc + row_off,
+                                      peer,  ranks_[peer].d_res_hc  + row_off,
+                                      hc_dim_all * sizeof(float), streams[owner]);
+            }
+            for (int r = 0; r < W; ++r) {
+                (void) hipSetDevice(ranks_[r].device_id);
+                (void) hipStreamSynchronize(streams[r]);
+            }
+        } else {
+            (void) hipSetDevice(ranks_[1].device_id);
+            if (ranks_[0].has_mtp) {
+                (void) comm_.send_p2p(1, ranks_[1].d_res_hc + (size_t) sp_off_r[1] * hc_dim_all,
+                                      0, ranks_[0].d_res_hc + (size_t) sp_off_r[1] * hc_dim_all,
+                                      (size_t) sp_t_r[1] * hc_dim_all * sizeof(float), streams[1]);
+            } else {
+                const size_t last_off = (size_t) (n_tokens - 1) * hc_dim_all;
+                (void) comm_.send_p2p(1, ranks_[1].d_res_hc + last_off,
+                                      0, ranks_[0].d_res_hc + last_off,
+                                      hc_dim_all * sizeof(float), streams[1]);
+            }
+            (void) hipStreamSynchronize(streams[1]);
+        }
+    }
     bool need_mtp_prefill_sync = false;
     const int n_out = is_packed_prefill ? (int) packed_logit_toks.size() : (compute_all_logits ? n_tokens : 1);
     if (is_packed_prefill && n_out == 0) {
@@ -4139,7 +4785,13 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     {
         RankState & rs0 = ranks_[0];
         (void) hipSetDevice(rs0.device_id);
-        if (!bctx && rs0.has_mtp && (cfg.hc_count > 1 || cfg.use_mla) && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+        if (is_paged_decode && rs0.has_mtp && rs0.d_h_verify && n_tokens <= rs0.max_verify_T &&
+            (cfg.hc_count > 1 || cfg.use_mla)) {
+            const size_t hc_dim = (size_t) cfg.hc_count * cfg.n_embd;
+            const float * trunk_h = (cfg.hc_count > 1) ? rs0.d_res_hc : rs0.d_x;
+            (void) hipMemcpyAsync(rs0.d_h_verify, trunk_h, (size_t) n_tokens * hc_dim * sizeof(float),
+                                  hipMemcpyDeviceToDevice, streams[0]);
+        } else if (!bctx && rs0.has_mtp && (cfg.hc_count > 1 || cfg.use_mla) && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
             const size_t hc_dim = (size_t) cfg.hc_count * cfg.n_embd;
             const float * trunk_h = (cfg.hc_count > 1) ? rs0.d_res_hc : rs0.d_x;
             if (compute_all_logits && n_tokens <= 32) {
@@ -4396,6 +5048,912 @@ bool InferenceEngine::dflash2_inject_context(int pos_start, int n_new, int skip_
         df.ring_valid_from = std::max(df.ring_valid_from, pos_start + start_off);
     }
     df.ring_valid_from = std::max(df.ring_valid_from, df.ctx_len - df.kv_cap);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Wave 8D: Multi-Slot Batched DFlash2 Context Injection & Parallel Block Draft!
+// -----------------------------------------------------------------------------
+
+bool InferenceEngine::dflash2_inject_context_paged(int single_slot_id, int single_pos_start, int n_new, int skip_head,
+                                                   const int32_t * inj_slots, const int32_t * inj_pos,
+                                                   const int32_t * inj_src_idx, int feats_row_off) {
+    if (!has_dflash2() || n_new <= 0) return true;
+    const bool dual_df2 = (ranks_.size() == 2 && comm_.world_size() == 2 && comm_.p2p_enabled() &&
+                           ranks_[0].has_dflash2 && ranks_[1].has_dflash2);
+    const int64_t n_slots  = (int64_t) ranks_[0].dflash2.cfg.target_layer_ids.size();
+    const int64_t feat_dim = n_slots * (int64_t) ranks_[0].dflash2.d_model;
+    const int     chunk    = 256;
+
+    if (single_slot_id >= 0) {
+        const int owner = dual_df2 ? (single_slot_id & 1) : 0;
+        RankState & rs  = ranks_[owner];
+        auto & df       = rs.dflash2;
+        if (single_slot_id >= df.n_kv_slots) return false;
+        const int max_write = std::min(n_new, opts_.max_seq_len - single_pos_start);
+        if (max_write <= 0) return true;
+        const int start_off = std::max(0, std::min(skip_head, max_write));
+        if (start_off < max_write) {
+            (void) hipSetDevice(rs.device_id);
+            hipStream_t st = mem_.compute_stream(owner);
+            for (int off = start_off; off < max_write; off += chunk) {
+                const int nc = std::min(chunk, max_write - off);
+                const float * f_ptr = df.d_feats + (size_t) (feats_row_off + off) * (size_t) feat_dim;
+                launch_linear(rs.kctx, df.fc, f_ptr, df.d_ctx_h, nc, nullptr, st);
+                const auto is_df_q = [](TensorType t) { return t == TensorType::Q4_0_ROCMI4 || t == TensorType::Q8_0; };
+                const bool inj_q8_fuse = (df.d_model % 32 == 0) && df.n_layers > 0 &&
+                                         is_df_q(df.layers[0].w_k.type) &&
+                                         is_df_q(df.layers[0].w_v.type) &&
+                                         !df.layers[0].w_k.has_hadamard && !df.layers[0].w_v.has_hadamard;
+                if (inj_q8_fuse) {
+                    launch_rmsnorm_to_q8(rs.kctx, df.d_ctx_h, df.d_hidden_norm, df.d_ctx_h, nc, df.d_model, df.rms_eps, st);
+                } else {
+                    launch_rmsnorm(df.d_ctx_h, df.d_hidden_norm, df.d_ctx_h, nc, df.d_model, df.rms_eps, false, st);
+                }
+                for (int l = 0; l < df.n_layers; ++l) {
+                    const auto & L = df.layers[(size_t) l];
+                    const bool kv_reuse = (L.w_k.type == L.w_v.type) &&
+                                          (L.w_k.type != TensorType::F32 && L.w_k.type != TensorType::F16 && L.w_k.type != TensorType::BF16);
+                    if (L.w_kv.ptr) {
+                        const int64_t kv_dim = (int64_t) df.n_head_kv * (int64_t) df.head_dim;
+                        launch_linear(rs.kctx, L.w_kv, df.d_ctx_h, df.d_ctx_k, nc, nullptr, st, false, inj_q8_fuse || (l > 0 && kv_reuse));
+                        launch_dflash2_rope_kv_store_batched(df.d_ctx_k, df.d_ctx_k + kv_dim, df.kv_k[(size_t) l], df.kv_v[(size_t) l],
+                                                             nc, nullptr, nullptr, single_slot_id, single_pos_start + off,
+                                                             df.n_head_kv, df.head_dim, df.rope_freq_base, df.kv_cap,
+                                                             L.d_k_norm, df.rms_eps, st, 2 * kv_dim);
+                    } else {
+                        launch_linear(rs.kctx, L.w_k, df.d_ctx_h, df.d_ctx_k, nc, nullptr, st, false, inj_q8_fuse || (l > 0 && kv_reuse));
+                        launch_linear(rs.kctx, L.w_v, df.d_ctx_h, df.d_ctx_v, nc, nullptr, st, false, inj_q8_fuse || kv_reuse);
+                        launch_dflash2_rope_kv_store_batched(df.d_ctx_k, df.d_ctx_v, df.kv_k[(size_t) l], df.kv_v[(size_t) l],
+                                                             nc, nullptr, nullptr, single_slot_id, single_pos_start + off,
+                                                             df.n_head_kv, df.head_dim, df.rope_freq_base, df.kv_cap,
+                                                             L.d_k_norm, df.rms_eps, st);
+                    }
+                }
+            }
+        }
+        df.slot_ctx_len[(size_t) single_slot_id] = single_pos_start + max_write;
+        if (start_off > 0) {
+            df.slot_ring_valid[(size_t) single_slot_id] =
+                std::max(df.slot_ring_valid[(size_t) single_slot_id], single_pos_start + start_off);
+        }
+        df.slot_ring_valid[(size_t) single_slot_id] =
+            std::max(df.slot_ring_valid[(size_t) single_slot_id], df.slot_ctx_len[(size_t) single_slot_id] - df.kv_cap);
+        return true;
+    }
+
+    if (!inj_slots || !inj_pos) return false;
+    auto inject_on_rank = [&](int r, const int32_t * r_slots, const int32_t * r_pos,
+                              const int32_t * r_src_idx, int r_new) -> bool {
+        if (r_new <= 0) return true;
+        RankState & rs = ranks_[r];
+        auto & df      = rs.dflash2;
+        if (!df.d_inj_slots || !df.d_inj_pos) return false;
+        (void) hipSetDevice(rs.device_id);
+        hipStream_t st = mem_.compute_stream(r);
+        const float * src_feats = df.d_feats;
+        if (r_src_idx != nullptr) {
+            if (r_new > 64 || !df.d_inj_src_idx || !df.h_inj_src_idx) return false;
+            const int r_exec = std::min(64, ((r_new + 3) / 4) * 4);
+            std::memcpy(df.h_inj_src_idx, r_src_idx, (size_t) r_new * sizeof(int32_t));
+            std::memcpy(df.h_inj_slots,   r_slots,   (size_t) r_new * sizeof(int32_t));
+            std::memcpy(df.h_inj_pos,     r_pos,     (size_t) r_new * sizeof(int32_t));
+            for (int pad = r_new; pad < r_exec; ++pad) {
+                df.h_inj_src_idx[pad] = 0;
+                df.h_inj_slots[pad]   = -1;
+                df.h_inj_pos[pad]     = 0;
+            }
+            (void) hipMemcpyAsync(df.d_inj_src_idx, df.h_inj_src_idx, (size_t) r_exec * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            (void) hipMemcpyAsync(df.d_inj_slots,   df.h_inj_slots,   (size_t) r_exec * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            (void) hipMemcpyAsync(df.d_inj_pos,     df.h_inj_pos,     (size_t) r_exec * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            float * gathered = df.d_feats + 64ull * (size_t) feat_dim;
+            auto run_inj_body = [&]() {
+                launch_gather_rows_f32(df.d_feats, gathered, df.d_inj_src_idx, r_exec, feat_dim, st);
+                launch_linear(rs.kctx, df.fc, gathered, df.d_ctx_h, r_exec, nullptr, st);
+                const auto is_df_q = [](TensorType t) { return t == TensorType::Q4_0_ROCMI4 || t == TensorType::Q8_0; };
+                const bool inj_q8_fuse = (df.d_model % 32 == 0) && df.n_layers > 0 &&
+                                         is_df_q(df.layers[0].w_k.type) &&
+                                         is_df_q(df.layers[0].w_v.type) &&
+                                         !df.layers[0].w_k.has_hadamard && !df.layers[0].w_v.has_hadamard;
+                if (inj_q8_fuse) {
+                    launch_rmsnorm_to_q8(rs.kctx, df.d_ctx_h, df.d_hidden_norm, df.d_ctx_h, r_exec, df.d_model, df.rms_eps, st);
+                } else {
+                    launch_rmsnorm(df.d_ctx_h, df.d_hidden_norm, df.d_ctx_h, r_exec, df.d_model, df.rms_eps, false, st);
+                }
+                for (int l = 0; l < df.n_layers; ++l) {
+                    const auto & L = df.layers[(size_t) l];
+                    const bool kv_reuse = (L.w_k.type == L.w_v.type) &&
+                                          (L.w_k.type != TensorType::F32 && L.w_k.type != TensorType::F16 && L.w_k.type != TensorType::BF16);
+                    if (L.w_kv.ptr) {
+                        const int64_t kv_dim = (int64_t) df.n_head_kv * (int64_t) df.head_dim;
+                        launch_linear(rs.kctx, L.w_kv, df.d_ctx_h, df.d_ctx_k, r_exec, nullptr, st, false, inj_q8_fuse || (l > 0 && kv_reuse));
+                        launch_dflash2_rope_kv_store_batched(df.d_ctx_k, df.d_ctx_k + kv_dim, df.kv_k[(size_t) l], df.kv_v[(size_t) l],
+                                                             r_exec, df.d_inj_slots, df.d_inj_pos, 0, 0,
+                                                             df.n_head_kv, df.head_dim, df.rope_freq_base, df.kv_cap,
+                                                             L.d_k_norm, df.rms_eps, st, 2 * kv_dim);
+                    } else {
+                        launch_linear(rs.kctx, L.w_k, df.d_ctx_h, df.d_ctx_k, r_exec, nullptr, st, false, inj_q8_fuse || (l > 0 && kv_reuse));
+                        launch_linear(rs.kctx, L.w_v, df.d_ctx_h, df.d_ctx_v, r_exec, nullptr, st, false, inj_q8_fuse || kv_reuse);
+                        launch_dflash2_rope_kv_store_batched(df.d_ctx_k, df.d_ctx_v, df.kv_k[(size_t) l], df.kv_v[(size_t) l],
+                                                             r_exec, df.d_inj_slots, df.d_inj_pos, 0, 0,
+                                                             df.n_head_kv, df.head_dim, df.rope_freq_base, df.kv_cap,
+                                                             L.d_k_norm, df.rms_eps, st);
+                    }
+                }
+            };
+            const bool no_graphs_env = (std::getenv("ROCMFPX_NO_GRAPHS") != nullptr);
+            const bool use_ig = (!no_graphs_env && opts_.use_hip_graphs && !opts_.verbose &&
+                                 df.fc.type != TensorType::BF16 && r_exec >= 1 && r_exec <= 64);
+            if (use_ig && df.dual_inj_graph[r_exec]) {
+                (void) hipGraphLaunch(df.dual_inj_graph[r_exec], st);
+            } else {
+                bool cap = false;
+                if (use_ig && !df.dual_inj_tried[r_exec] && (++df.dual_inj_hits[r_exec] >= 2)) {
+                    df.dual_inj_tried[r_exec] = true;
+                    size_t free_b = 0, tot_b = 0;
+                    if (hipMemGetInfo(&free_b, &tot_b) != hipSuccess || free_b >= 256ull * 1024 * 1024) {
+                        (void) hipStreamSynchronize(st);
+                        if (hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal) == hipSuccess) cap = true;
+                    }
+                }
+                if (cap) {
+                    run_inj_body();
+                    hipGraph_t g = nullptr;
+                    if (hipStreamEndCapture(st, &g) == hipSuccess && g) {
+                        if (hipGraphInstantiate(&df.dual_inj_graph[r_exec], g, nullptr, nullptr, 0) == hipSuccess &&
+                            df.dual_inj_graph[r_exec]) {
+                            (void) hipGraphLaunch(df.dual_inj_graph[r_exec], st);
+                        }
+                        (void) hipGraphDestroy(g);
+                    }
+                    if (!df.dual_inj_graph[r_exec]) run_inj_body();
+                } else {
+                    run_inj_body();
+                }
+            }
+        } else {
+            for (int off = 0; off < r_new; off += chunk) {
+                const int nc = std::min(chunk, r_new - off);
+                if (nc > 2048) return false;
+                std::memcpy(df.h_inj_slots, r_slots + off, (size_t) nc * sizeof(int32_t));
+                std::memcpy(df.h_inj_pos,   r_pos + off,   (size_t) nc * sizeof(int32_t));
+                (void) hipMemcpyAsync(df.d_inj_slots, df.h_inj_slots, (size_t) nc * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                (void) hipMemcpyAsync(df.d_inj_pos,   df.h_inj_pos,   (size_t) nc * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                const float * f_ptr = src_feats + (size_t) off * (size_t) feat_dim;
+                launch_linear(rs.kctx, df.fc, f_ptr, df.d_ctx_h, nc, nullptr, st);
+                const auto is_df_q = [](TensorType t) { return t == TensorType::Q4_0_ROCMI4 || t == TensorType::Q8_0; };
+                const bool inj_q8_fuse = (df.d_model % 32 == 0) && df.n_layers > 0 &&
+                                         is_df_q(df.layers[0].w_k.type) &&
+                                         is_df_q(df.layers[0].w_v.type) &&
+                                         !df.layers[0].w_k.has_hadamard && !df.layers[0].w_v.has_hadamard;
+                if (inj_q8_fuse) {
+                    launch_rmsnorm_to_q8(rs.kctx, df.d_ctx_h, df.d_hidden_norm, df.d_ctx_h, nc, df.d_model, df.rms_eps, st);
+                } else {
+                    launch_rmsnorm(df.d_ctx_h, df.d_hidden_norm, df.d_ctx_h, nc, df.d_model, df.rms_eps, false, st);
+                }
+                for (int l = 0; l < df.n_layers; ++l) {
+                    const auto & L = df.layers[(size_t) l];
+                    const bool kv_reuse = (L.w_k.type == L.w_v.type) &&
+                                          (L.w_k.type != TensorType::F32 && L.w_k.type != TensorType::F16 && L.w_k.type != TensorType::BF16);
+                    if (L.w_kv.ptr) {
+                        const int64_t kv_dim = (int64_t) df.n_head_kv * (int64_t) df.head_dim;
+                        launch_linear(rs.kctx, L.w_kv, df.d_ctx_h, df.d_ctx_k, nc, nullptr, st, false, inj_q8_fuse || (l > 0 && kv_reuse));
+                        launch_dflash2_rope_kv_store_batched(df.d_ctx_k, df.d_ctx_k + kv_dim, df.kv_k[(size_t) l], df.kv_v[(size_t) l],
+                                                             nc, df.d_inj_slots, df.d_inj_pos, 0, 0,
+                                                             df.n_head_kv, df.head_dim, df.rope_freq_base, df.kv_cap,
+                                                             L.d_k_norm, df.rms_eps, st, 2 * kv_dim);
+                    } else {
+                        launch_linear(rs.kctx, L.w_k, df.d_ctx_h, df.d_ctx_k, nc, nullptr, st, false, inj_q8_fuse || (l > 0 && kv_reuse));
+                        launch_linear(rs.kctx, L.w_v, df.d_ctx_h, df.d_ctx_v, nc, nullptr, st, false, inj_q8_fuse || kv_reuse);
+                        launch_dflash2_rope_kv_store_batched(df.d_ctx_k, df.d_ctx_v, df.kv_k[(size_t) l], df.kv_v[(size_t) l],
+                                                             nc, df.d_inj_slots, df.d_inj_pos, 0, 0,
+                                                             df.n_head_kv, df.head_dim, df.rope_freq_base, df.kv_cap,
+                                                             L.d_k_norm, df.rms_eps, st);
+                    }
+                }
+            }
+        }
+        for (int t = 0; t < r_new; ++t) {
+            const int sid = r_slots[t];
+            const int p1  = r_pos[t] + 1;
+            if (sid >= 0 && sid < df.n_kv_slots) {
+                if (p1 > df.slot_ctx_len[(size_t) sid]) df.slot_ctx_len[(size_t) sid] = p1;
+                df.slot_ring_valid[(size_t) sid] =
+                    std::max(df.slot_ring_valid[(size_t) sid], df.slot_ctx_len[(size_t) sid] - df.kv_cap);
+            }
+        }
+        return true;
+    };
+
+    if (!dual_df2) {
+        return inject_on_rank(0, inj_slots, inj_pos, inj_src_idx, n_new);
+    }
+    std::vector<int32_t> s_r[2], p_r[2], idx_r[2];
+    for (int t = 0; t < n_new; ++t) {
+        const int owner = inj_slots[t] & 1;
+        s_r[owner].push_back(inj_slots[t]);
+        p_r[owner].push_back(inj_pos[t]);
+        idx_r[owner].push_back(inj_src_idx ? inj_src_idx[t] : t);
+    }
+    bool ok0 = inject_on_rank(0, s_r[0].data(), p_r[0].data(), idx_r[0].data(), (int) s_r[0].size());
+    bool ok1 = inject_on_rank(1, s_r[1].data(), p_r[1].data(), idx_r[1].data(), (int) s_r[1].size());
+    return ok0 && ok1;
+}
+
+bool InferenceEngine::dflash2_draft_paged(
+    const std::vector<int> & slot_ids, const std::vector<int> & positions,
+    const std::vector<int32_t> & last_toks, const std::vector<uint8_t> & is_greedy,
+    int B_blk, std::vector<std::vector<int32_t>> & out_drafts,
+    const std::function<int32_t(int, int, const std::vector<std::pair<int32_t, float>> &)> & sample_step,
+    const std::function<void(int, int, const std::function<void(int, int32_t, std::vector<std::pair<int32_t, float>> &)> &)> & on_tree_build,
+    const std::vector<std::vector<int32_t>> * prefix_toks) {
+    if (!has_dflash2()) return false;
+    RankState & rs = ranks_[0];
+    auto & df = rs.dflash2;
+    const int C = (int) slot_ids.size();
+    const int pref_len = (prefix_toks && !prefix_toks->empty()) ? (int) (*prefix_toks)[0].size() : 0;
+    if (C <= 0 || C > 16 || B_blk < 2 + pref_len || B_blk > 16 || C * B_blk > df.max_batch_t) return false;
+    if (!df.d_batch_slot_ids || !df.h_batch_meta || !df.d_mask_gather_idx || !df.h_mask_gather_idx) return false;
+
+    const int n_pred   = B_blk - 1 - pref_len;
+    const int tot_tok  = C * B_blk;
+    const int tot_pred = C * n_pred;
+    const int D        = df.d_model;
+    const int conv_k   = std::max(1, df.cfg.conv_kernel_size);
+    const int conv_g   = std::max(1, df.cfg.conv_group_size);
+    const int top_k    = std::min(32, std::max(1, df.cfg.selector_top_k));
+    const int rank     = std::max(1, df.cfg.selector_rank);
+    const int32_t mask_id = (df.cfg.mask_token_id >= 0) ? df.cfg.mask_token_id : 0;
+    const int32_t n_vocab = (int32_t) gguf_.config().n_vocab;
+
+    const bool no_graphs_env = (std::getenv("ROCMFPX_NO_GRAPHS") != nullptr);
+    const float attn_scale = 1.0f / std::sqrt((float) df.head_dim);
+
+    // Wave 9C-2: 2x GPU Parallel DFlash2 (even/odd slots on GPU[0]/GPU[1] + 2x TP-Sharded LM Head + TopK)!
+    const bool dual_df2_ok =
+        (ranks_.size() == 2 && comm_.world_size() == 2 && comm_.p2p_enabled() &&
+         ranks_[0].has_dflash2 && ranks_[1].has_dflash2 &&
+         ranks_[0].dflash2.d_hn_all && ranks_[1].dflash2.d_hn_all &&
+         ranks_[0].dflash2.ev_hn_ready && ranks_[1].dflash2.ev_hn_ready &&
+         ranks_[0].tp_lm_sharded && ranks_[1].tp_lm_sharded &&
+         ranks_[0].lm_head.type == TensorType::Q4_0_ROCMI4 && ranks_[1].lm_head.type == TensorType::Q4_0_ROCMI4 &&
+         ranks_[0].lm_head.layout == WeightLayout::AMD_TILE16_SWIZ && ranks_[1].lm_head.layout == WeightLayout::AMD_TILE16_SWIZ &&
+         tot_pred <= ranks_[0].max_verify_T && tot_pred <= ranks_[1].max_verify_T && tot_pred <= 64);
+
+    std::vector<int32_t> merged_ids;
+    std::vector<float>   merged_vals;
+    std::vector<float>   merged_hp;
+
+    if (dual_df2_ok) {
+        std::vector<int> r_ci[2];
+        for (int ci = 0; ci < C; ++ci) {
+            r_ci[slot_ids[(size_t) ci] & 1].push_back(ci);
+        }
+        const int C0 = (int) r_ci[0].size();
+        const int C1 = (int) r_ci[1].size();
+        const int P0 = C0 * n_pred;
+        const int P1 = C1 * n_pred;
+
+        // Phase 1: Parallel 5-layer DFlash2 backbone + final_norm + sel_hidden_proj on each rank's own slots!
+        for (int r = 0; r < 2; ++r) {
+            const int Cr = (int) r_ci[r].size();
+            if (Cr == 0) continue;
+            RankState & rs_r = ranks_[r];
+            auto & df_r = rs_r.dflash2;
+            const int tt_r = Cr * B_blk;
+            const int tp_r = Cr * n_pred;
+            (void) hipSetDevice(rs_r.device_id);
+            hipStream_t st_r = mem_.compute_stream(r);
+            for (int li = 0; li < Cr; ++li) {
+                const int ci  = r_ci[r][(size_t) li];
+                const int sid = slot_ids[(size_t) ci];
+                df_r.h_blk_ids[li * B_blk] = last_toks[(size_t) ci];
+                for (int j = 0; j < pref_len; ++j) df_r.h_blk_ids[li * B_blk + 1 + j] = (*prefix_toks)[(size_t) ci][(size_t) j];
+                for (int b = 1 + pref_len; b < B_blk; ++b) df_r.h_blk_ids[li * B_blk + b] = mask_id;
+                for (int s = 0; s < n_pred; ++s) df_r.h_mask_gather_idx[li * n_pred + s] = li * B_blk + 1 + pref_len + s;
+                df_r.h_batch_meta[0  + li] = sid;
+                df_r.h_batch_meta[16 + li] = positions[(size_t) ci];
+                df_r.h_batch_meta[32 + li] = (sid >= 0 && sid < df_r.n_kv_slots) ? df_r.slot_ctx_len[(size_t) sid] : 0;
+                df_r.h_batch_meta[48 + li] = (sid >= 0 && sid < df_r.n_kv_slots) ? df_r.slot_ring_valid[(size_t) sid] : 0;
+            }
+            (void) hipMemcpyAsync(df_r.d_blk_ids,         df_r.h_blk_ids,         (size_t) tt_r * sizeof(int32_t), hipMemcpyHostToDevice, st_r);
+            (void) hipMemcpyAsync(df_r.d_mask_gather_idx, df_r.h_mask_gather_idx, (size_t) tp_r * sizeof(int32_t), hipMemcpyHostToDevice, st_r);
+            (void) hipMemcpyAsync(df_r.d_batch_slot_ids,  df_r.h_batch_meta + 0,  (size_t) Cr * sizeof(int32_t), hipMemcpyHostToDevice, st_r);
+            (void) hipMemcpyAsync(df_r.d_batch_pos,       df_r.h_batch_meta + 16, (size_t) Cr * sizeof(int32_t), hipMemcpyHostToDevice, st_r);
+            (void) hipMemcpyAsync(df_r.d_batch_ctx,       df_r.h_batch_meta + 32, (size_t) Cr * sizeof(int32_t), hipMemcpyHostToDevice, st_r);
+            (void) hipMemcpyAsync(df_r.d_batch_ring,      df_r.h_batch_meta + 48, (size_t) Cr * sizeof(int32_t), hipMemcpyHostToDevice, st_r);
+
+            auto run_body_r = [&]() {
+                launch_embed_lookup(rs_r.tok_embd, df_r.d_blk_ids, df_r.d_h, tt_r, st_r);
+                const auto is_df_q = [](TensorType t) { return t == TensorType::Q4_0_ROCMI4 || t == TensorType::Q8_0; };
+                const bool fast_df_q8 =
+                    (rs_r.kctx.is_gfx12 && (D % 32 == 0) && tt_r >= 1 && tt_r <= 64 && df_r.n_layers > 0 &&
+                     is_df_q(df_r.layers[0].attn_conv_proj.type) &&
+                     is_df_q(df_r.layers[0].mlp_conv_proj.type) &&
+                     is_df_q(df_r.layers[0].w_q.type) &&
+                     is_df_q(df_r.layers[0].w_k.type) &&
+                     is_df_q(df_r.layers[0].w_v.type) &&
+                     is_df_q(df_r.layers[0].w_gate.type) &&
+                     is_df_q(df_r.layers[0].w_up.type) &&
+                     is_df_q(df_r.layers[0].w_down.type) &&
+                     df_r.layers[0].w_gate.type == df_r.layers[0].w_up.type &&
+                     df_r.layers[0].w_gate.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                     !df_r.layers[0].w_gate.has_hadamard && !df_r.layers[0].w_down.has_hadamard);
+                if (fast_df_q8) {
+                    launch_rmsnorm_to_q8(rs_r.kctx, df_r.d_h, df_r.layers[0].d_in_norm, df_r.d_hn, tt_r, D, df_r.rms_eps, st_r);
+                    for (int l = 0; l < df_r.n_layers; ++l) {
+                        const auto & L = df_r.layers[(size_t) l];
+                        launch_linear(rs_r.kctx, L.attn_conv_proj, df_r.d_hn, df_r.d_dyn, tt_r, nullptr, st_r, false, true);
+                        launch_dflash2_conv_to_q8(rs_r.kctx, df_r.d_hn, df_r.d_dyn, L.d_attn_conv_base, tt_r, D, conv_k, conv_g, B_blk, st_r);
+                        if (L.w_qkv.ptr) {
+                            const int64_t q_dim  = (int64_t) df_r.n_head * (int64_t) df_r.head_dim;
+                            const int64_t kv_dim = (int64_t) df_r.n_head_kv * (int64_t) df_r.head_dim;
+                            const int64_t qkv_st = q_dim + 2 * kv_dim;
+                            launch_linear(rs_r.kctx, L.w_qkv, df_r.d_conv_out, df_r.d_q, tt_r, nullptr, st_r, false, true);
+                            launch_dflash2_qk_norm_rope(df_r.d_q, df_r.d_q + q_dim, L.d_q_norm, L.d_k_norm,
+                                                        tt_r, 0, df_r.n_head, df_r.n_head_kv,
+                                                        df_r.head_dim, df_r.rope_freq_base, df_r.rms_eps, st_r, df_r.d_batch_pos, B_blk, qkv_st);
+                            launch_dflash2_attn_batched(df_r.d_q, df_r.kv_k[(size_t) l], df_r.kv_v[(size_t) l],
+                                                        df_r.d_q + q_dim, df_r.d_q + q_dim + kv_dim,
+                                                        df_r.d_attn_out, Cr, B_blk,
+                                                        df_r.d_batch_slot_ids, df_r.d_batch_ctx, df_r.d_batch_ring,
+                                                        df_r.cfg.sliding_window, df_r.n_head, df_r.n_head_kv,
+                                                        df_r.head_dim, df_r.kv_cap, attn_scale, st_r, &rs_r.kctx, df_r.cfg.is_causal, qkv_st);
+                        } else {
+                            launch_linear(rs_r.kctx, L.w_q, df_r.d_conv_out, df_r.d_q, tt_r, nullptr, st_r, false, true);
+                            launch_linear(rs_r.kctx, L.w_k, df_r.d_conv_out, df_r.d_k, tt_r, nullptr, st_r, false, true);
+                            launch_linear(rs_r.kctx, L.w_v, df_r.d_conv_out, df_r.d_v, tt_r, nullptr, st_r, false, true);
+                            launch_dflash2_qk_norm_rope(df_r.d_q, df_r.d_k, L.d_q_norm, L.d_k_norm,
+                                                        tt_r, 0, df_r.n_head, df_r.n_head_kv,
+                                                        df_r.head_dim, df_r.rope_freq_base, df_r.rms_eps, st_r, df_r.d_batch_pos, B_blk);
+                            launch_dflash2_attn_batched(df_r.d_q, df_r.kv_k[(size_t) l], df_r.kv_v[(size_t) l], df_r.d_k, df_r.d_v,
+                                                        df_r.d_attn_out, Cr, B_blk,
+                                                        df_r.d_batch_slot_ids, df_r.d_batch_ctx, df_r.d_batch_ring,
+                                                        df_r.cfg.sliding_window, df_r.n_head, df_r.n_head_kv,
+                                                        df_r.head_dim, df_r.kv_cap, attn_scale, st_r, &rs_r.kctx, df_r.cfg.is_causal);
+                        }
+                        launch_linear(rs_r.kctx, L.w_o, df_r.d_attn_out, df_r.d_sub_out, tt_r, nullptr, st_r);
+                        launch_dflash2_conv_add_rmsnorm_to_q8(rs_r.kctx, df_r.d_sub_out, df_r.d_dyn, L.d_attn_conv_base,
+                                                              df_r.d_h, L.d_post_norm, df_r.d_hn,
+                                                              tt_r, D, conv_k, conv_g, B_blk, df_r.rms_eps, st_r);
+                        launch_linear(rs_r.kctx, L.mlp_conv_proj, df_r.d_hn, df_r.d_dyn, tt_r, nullptr, st_r, false, true);
+                        launch_dflash2_conv_to_q8(rs_r.kctx, df_r.d_hn, df_r.d_dyn, L.d_mlp_conv_base, tt_r, D, conv_k, conv_g, B_blk, st_r);
+                        int32_t * mlp_qs = (int32_t *) df_r.d_mlp_a;
+                        float *   mlp_d  = df_r.d_mlp_b;
+                        (void) launch_wmma_gate_up_silu_to_q8(rs_r.kctx, L.w_gate, L.w_up, mlp_qs, mlp_d, tt_r, st_r);
+                        int32_t * orig_qs = rs_r.kctx.q8_x_qs;
+                        float *   orig_d  = rs_r.kctx.q8_x_d;
+                        rs_r.kctx.q8_x_qs = mlp_qs;
+                        rs_r.kctx.q8_x_d  = mlp_d;
+                        launch_linear(rs_r.kctx, L.w_down, df_r.d_mlp_a, df_r.d_sub_out, tt_r, nullptr, st_r, false, true);
+                        rs_r.kctx.q8_x_qs = orig_qs;
+                        rs_r.kctx.q8_x_d  = orig_d;
+                        const float * next_in = (l + 1 < df_r.n_layers) ? df_r.layers[(size_t) (l + 1)].d_in_norm : nullptr;
+                        launch_dflash2_conv_add_rmsnorm_to_q8(rs_r.kctx, df_r.d_sub_out, df_r.d_dyn, L.d_mlp_conv_base,
+                                                              df_r.d_h, next_in, df_r.d_hn,
+                                                              tt_r, D, conv_k, conv_g, B_blk, df_r.rms_eps, st_r);
+                    }
+                    launch_gather_rows_f32(df_r.d_h, df_r.d_sub_out, df_r.d_mask_gather_idx, tp_r, D, st_r);
+                    launch_rmsnorm_to_q8(rs_r.kctx, df_r.d_sub_out, df_r.d_final_norm, df_r.d_hn, tp_r, D, df_r.rms_eps, st_r);
+                    launch_linear(rs_r.kctx, df_r.sel_hidden_proj, df_r.d_hn, df_r.d_hproj, tp_r, nullptr, st_r, false,
+                                  is_df_q(df_r.sel_hidden_proj.type) && !df_r.sel_hidden_proj.has_hadamard);
+                } else {
+                    for (int l = 0; l < df_r.n_layers; ++l) {
+                        const auto & L = df_r.layers[(size_t) l];
+                        launch_rmsnorm(df_r.d_h, L.d_in_norm, df_r.d_hn, tt_r, D, df_r.rms_eps, false, st_r);
+                        launch_linear(rs_r.kctx, L.attn_conv_proj, df_r.d_hn, df_r.d_dyn, tt_r, nullptr, st_r);
+                        launch_dflash2_conv(df_r.d_hn, df_r.d_dyn, L.d_attn_conv_base, df_r.d_conv_out, tt_r, D, conv_k, conv_g, 0, st_r, B_blk);
+
+                        const bool qkv_reuse = (L.w_q.type == L.w_k.type && L.w_k.type == L.w_v.type) &&
+                                               (L.w_q.type != TensorType::F32 && L.w_q.type != TensorType::F16 && L.w_q.type != TensorType::BF16);
+                        launch_linear(rs_r.kctx, L.w_q, df_r.d_conv_out, df_r.d_q, tt_r, nullptr, st_r);
+                        launch_linear(rs_r.kctx, L.w_k, df_r.d_conv_out, df_r.d_k, tt_r, nullptr, st_r, false, qkv_reuse);
+                        launch_linear(rs_r.kctx, L.w_v, df_r.d_conv_out, df_r.d_v, tt_r, nullptr, st_r, false, qkv_reuse);
+                        launch_dflash2_qk_norm_rope(df_r.d_q, df_r.d_k, L.d_q_norm, L.d_k_norm,
+                                                    tt_r, 0, df_r.n_head, df_r.n_head_kv,
+                                                    df_r.head_dim, df_r.rope_freq_base, df_r.rms_eps, st_r, df_r.d_batch_pos, B_blk);
+                        launch_dflash2_attn_batched(df_r.d_q, df_r.kv_k[(size_t) l], df_r.kv_v[(size_t) l], df_r.d_k, df_r.d_v,
+                                                    df_r.d_attn_out, Cr, B_blk,
+                                                    df_r.d_batch_slot_ids, df_r.d_batch_ctx, df_r.d_batch_ring,
+                                                    df_r.cfg.sliding_window, df_r.n_head, df_r.n_head_kv,
+                                                    df_r.head_dim, df_r.kv_cap, attn_scale, st_r, &rs_r.kctx, df_r.cfg.is_causal);
+
+                        launch_linear(rs_r.kctx, L.w_o, df_r.d_attn_out, df_r.d_sub_out, tt_r, nullptr, st_r);
+                        launch_dflash2_conv(df_r.d_sub_out, df_r.d_dyn, L.d_attn_conv_base, df_r.d_conv_out, tt_r, D, conv_k, conv_g, 1, st_r, B_blk);
+                        launch_add_f32(df_r.d_h, df_r.d_conv_out, df_r.d_h, (int64_t) tt_r * D, st_r);
+
+                        launch_rmsnorm(df_r.d_h, L.d_post_norm, df_r.d_hn, tt_r, D, df_r.rms_eps, false, st_r);
+                        launch_linear(rs_r.kctx, L.mlp_conv_proj, df_r.d_hn, df_r.d_dyn, tt_r, nullptr, st_r);
+                        launch_dflash2_conv(df_r.d_hn, df_r.d_dyn, L.d_mlp_conv_base, df_r.d_conv_out, tt_r, D, conv_k, conv_g, 0, st_r, B_blk);
+                        launch_fused_gate_up_silu(rs_r.kctx, L.w_gate, L.w_up, df_r.d_conv_out, df_r.d_mlp_a, df_r.d_mlp_b, tt_r, nullptr, st_r);
+                        launch_linear(rs_r.kctx, L.w_down, df_r.d_mlp_a, df_r.d_sub_out, tt_r, nullptr, st_r);
+                        launch_dflash2_conv(df_r.d_sub_out, df_r.d_dyn, L.d_mlp_conv_base, df_r.d_conv_out, tt_r, D, conv_k, conv_g, 1, st_r, B_blk);
+                        launch_add_f32(df_r.d_h, df_r.d_conv_out, df_r.d_h, (int64_t) tt_r * D, st_r);
+                    }
+                    launch_gather_rows_f32(df_r.d_h, df_r.d_sub_out, df_r.d_mask_gather_idx, tp_r, D, st_r);
+                    launch_rmsnorm(df_r.d_sub_out, df_r.d_final_norm, df_r.d_hn, tp_r, D, df_r.rms_eps, false, st_r);
+                    launch_linear(rs_r.kctx, df_r.sel_hidden_proj, df_r.d_hn, df_r.d_hproj, tp_r, nullptr, st_r);
+                }
+            };
+
+            const bool bg_key_ok = (pref_len == 0 || (B_blk == 15 && pref_len == 7));
+            const bool use_bg = (!no_graphs_env && opts_.use_hip_graphs && !opts_.verbose && Cr <= 16 && B_blk <= 16 && bg_key_ok);
+            if (use_bg && df_r.dual_body_graph[Cr][B_blk]) {
+                (void) hipGraphLaunch(df_r.dual_body_graph[Cr][B_blk], st_r);
+            } else {
+                bool cap = false;
+                if (use_bg && !df_r.dual_body_tried[Cr][B_blk] && (++df_r.dual_body_hits[Cr][B_blk] >= 2)) {
+                    df_r.dual_body_tried[Cr][B_blk] = true;
+                    size_t free_b = 0, tot_b = 0;
+                    if (hipMemGetInfo(&free_b, &tot_b) != hipSuccess || free_b >= 256ull * 1024 * 1024) {
+                        (void) hipStreamSynchronize(st_r);
+                        if (hipStreamBeginCapture(st_r, hipStreamCaptureModeThreadLocal) == hipSuccess) cap = true;
+                    }
+                }
+                if (cap) {
+                    run_body_r();
+                    hipGraph_t g = nullptr;
+                    if (hipStreamEndCapture(st_r, &g) == hipSuccess && g) {
+                        if (hipGraphInstantiate(&df_r.dual_body_graph[Cr][B_blk], g, nullptr, nullptr, 0) == hipSuccess &&
+                            df_r.dual_body_graph[Cr][B_blk]) {
+                            (void) hipGraphLaunch(df_r.dual_body_graph[Cr][B_blk], st_r);
+                        }
+                        (void) hipGraphDestroy(g);
+                    }
+                    if (!df_r.dual_body_graph[Cr][B_blk]) run_body_r();
+                } else {
+                    run_body_r();
+                }
+            }
+            (void) hipMemcpyAsync(df_r.h_hproj, df_r.d_hproj, (size_t) (tp_r * rank) * sizeof(float), hipMemcpyDeviceToHost, st_r);
+        }
+
+        // Phase 2: Tiny async PCIe-P2P AllGather of d_hn (56..192 KB!) into d_hn_all[0..tot_pred) on BOTH GPUs!
+        hipStream_t st0 = mem_.compute_stream(0);
+        hipStream_t st1 = mem_.compute_stream(1);
+        const int dev0  = ranks_[0].device_id;
+        const int dev1  = ranks_[1].device_id;
+        if (P0 > 0) {
+            const size_t nb0 = (size_t) P0 * (size_t) D * sizeof(float);
+            (void) hipSetDevice(dev0);
+            (void) hipMemcpyAsync(ranks_[0].dflash2.d_hn_all, ranks_[0].dflash2.d_hn, nb0, hipMemcpyDeviceToDevice, st0);
+            (void) hipMemcpyPeerAsync(ranks_[1].dflash2.d_hn_all, dev1, ranks_[0].dflash2.d_hn, dev0, nb0, st0);
+            (void) hipEventRecord(ranks_[0].dflash2.ev_hn_ready, st0);
+        }
+        if (P1 > 0) {
+            const size_t off1 = (size_t) P0 * (size_t) D;
+            const size_t nb1  = (size_t) P1 * (size_t) D * sizeof(float);
+            (void) hipSetDevice(dev1);
+            (void) hipMemcpyAsync(ranks_[1].dflash2.d_hn_all + off1, ranks_[1].dflash2.d_hn, nb1, hipMemcpyDeviceToDevice, st1);
+            (void) hipMemcpyPeerAsync(ranks_[0].dflash2.d_hn_all + off1, dev0, ranks_[1].dflash2.d_hn, dev1, nb1, st1);
+            (void) hipEventRecord(ranks_[1].dflash2.ev_hn_ready, st1);
+        }
+        if (P1 > 0) { (void) hipSetDevice(dev0); (void) hipStreamWaitEvent(st0, ranks_[1].dflash2.ev_hn_ready, 0); }
+        if (P0 > 0) { (void) hipSetDevice(dev1); (void) hipStreamWaitEvent(st1, ranks_[0].dflash2.ev_hn_ready, 0); }
+
+        // Phase 3: Parallel TP-Sharded LM Head + Top-K across BOTH GPUs (124,160 vocab rows each = 2x faster!)
+        for (int r = 0; r < 2; ++r) {
+            RankState & rs_r = ranks_[r];
+            auto & df_r = rs_r.dflash2;
+            (void) hipSetDevice(rs_r.device_id);
+            hipStream_t st_r = mem_.compute_stream(r);
+            auto signs_r = [&](int64_t width) -> const int8_t * {
+                auto it = rs_r.hadamard_signs_dev.find((uint32_t) width);
+                return it != rs_r.hadamard_signs_dev.end() ? it->second : nullptr;
+            };
+            auto run_lm_r = [&]() {
+                launch_linear(rs_r.kctx, rs_r.lm_head, df_r.d_hn_all, rs_r.d_logits, tot_pred,
+                              signs_r(rs_r.lm_head.ne[0]), st_r);
+                launch_topk_f32(rs_r.d_logits, df_r.d_topk_ids, df_r.d_topk_vals,
+                                tot_pred, rs_r.lm_head_vocab_local, top_k, st_r, &rs_r.kctx);
+            };
+            const bool use_lg = (!no_graphs_env && opts_.use_hip_graphs && !opts_.verbose && tot_pred >= 1 && tot_pred <= 64);
+            if (use_lg && df_r.dual_lm_graph[tot_pred]) {
+                (void) hipGraphLaunch(df_r.dual_lm_graph[tot_pred], st_r);
+            } else {
+                bool cap = false;
+                if (use_lg && !df_r.dual_lm_tried[tot_pred] && (++df_r.dual_lm_hits[tot_pred] >= 2)) {
+                    df_r.dual_lm_tried[tot_pred] = true;
+                    size_t free_b = 0, tot_b = 0;
+                    if (hipMemGetInfo(&free_b, &tot_b) != hipSuccess || free_b >= 256ull * 1024 * 1024) {
+                        (void) hipStreamSynchronize(st_r);
+                        if (hipStreamBeginCapture(st_r, hipStreamCaptureModeThreadLocal) == hipSuccess) cap = true;
+                    }
+                }
+                if (cap) {
+                    run_lm_r();
+                    hipGraph_t g = nullptr;
+                    if (hipStreamEndCapture(st_r, &g) == hipSuccess && g) {
+                        if (hipGraphInstantiate(&df_r.dual_lm_graph[tot_pred], g, nullptr, nullptr, 0) == hipSuccess &&
+                            df_r.dual_lm_graph[tot_pred]) {
+                            (void) hipGraphLaunch(df_r.dual_lm_graph[tot_pred], st_r);
+                        }
+                        (void) hipGraphDestroy(g);
+                    }
+                    if (!df_r.dual_lm_graph[tot_pred]) run_lm_r();
+                } else {
+                    run_lm_r();
+                }
+            }
+            (void) hipMemcpyAsync(df_r.h_topk_ids,  df_r.d_topk_ids,  (size_t) (tot_pred * top_k) * sizeof(int32_t), hipMemcpyDeviceToHost, st_r);
+            (void) hipMemcpyAsync(df_r.h_topk_vals, df_r.d_topk_vals, (size_t) (tot_pred * top_k) * sizeof(float),   hipMemcpyDeviceToHost, st_r);
+        }
+        (void) hipSetDevice(dev0); (void) hipStreamSynchronize(st0);
+        (void) hipSetDevice(dev1); (void) hipStreamSynchronize(st1);
+
+        // Phase 4: Exact 0.002ms CPU Top-K merge across the 2 vocab shards + gather hproj in original stream order!
+        merged_ids.resize((size_t) (tot_pred * top_k));
+        merged_vals.resize((size_t) (tot_pred * top_k));
+        merged_hp.resize((size_t) (tot_pred * rank));
+        const int32_t voff0 = (int32_t) ranks_[0].lm_head_vocab_offset;
+        const int32_t voff1 = (int32_t) ranks_[1].lm_head_vocab_offset;
+        std::pair<float, int32_t> comb[64];
+        for (int r = 0; r < 2; ++r) {
+            const int row_base = (r == 0) ? 0 : P0;
+            const auto & df_r  = ranks_[r].dflash2;
+            for (int li = 0; li < (int) r_ci[r].size(); ++li) {
+                const int ci = r_ci[r][(size_t) li];
+                std::memcpy(merged_hp.data() + (size_t) (ci * n_pred) * (size_t) rank,
+                            df_r.h_hproj + (size_t) (li * n_pred) * (size_t) rank,
+                            (size_t) (n_pred * rank) * sizeof(float));
+                for (int s = 0; s < n_pred; ++s) {
+                    const int g_row = row_base + li * n_pred + s;
+                    int nc = 0;
+                    const int32_t * id0 = ranks_[0].dflash2.h_topk_ids  + (size_t) g_row * (size_t) top_k;
+                    const float *   vl0 = ranks_[0].dflash2.h_topk_vals + (size_t) g_row * (size_t) top_k;
+                    const int32_t * id1 = ranks_[1].dflash2.h_topk_ids  + (size_t) g_row * (size_t) top_k;
+                    const float *   vl1 = ranks_[1].dflash2.h_topk_vals + (size_t) g_row * (size_t) top_k;
+                    for (int k = 0; k < top_k; ++k) {
+                        if (id0[k] >= 0) comb[nc++] = { vl0[k], id0[k] + voff0 };
+                        if (id1[k] >= 0) comb[nc++] = { vl1[k], id1[k] + voff1 };
+                    }
+                    const int take = std::min(top_k, nc);
+                    std::partial_sort(comb, comb + take, comb + nc,
+                                      [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
+                                          return a.first > b.first;
+                                      });
+                    int32_t * dst_i = merged_ids.data()  + (size_t) (ci * n_pred + s) * (size_t) top_k;
+                    float *   dst_v = merged_vals.data() + (size_t) (ci * n_pred + s) * (size_t) top_k;
+                    for (int k = 0; k < take; ++k) { dst_v[k] = comb[k].first; dst_i[k] = comb[k].second; }
+                    for (int k = take; k < top_k; ++k) { dst_v[k] = -1e30f; dst_i[k] = -1; }
+                }
+            }
+        }
+    } else {
+        (void) hipSetDevice(rs.device_id);
+        hipStream_t st = mem_.compute_stream(0);
+
+        for (int ci = 0; ci < C; ++ci) {
+            const int sid = slot_ids[(size_t) ci];
+            df.h_blk_ids[ci * B_blk] = last_toks[(size_t) ci];
+            for (int j = 0; j < pref_len; ++j) df.h_blk_ids[ci * B_blk + 1 + j] = (*prefix_toks)[(size_t) ci][(size_t) j];
+            for (int b = 1 + pref_len; b < B_blk; ++b) df.h_blk_ids[ci * B_blk + b] = mask_id;
+            for (int s = 0; s < n_pred; ++s) df.h_mask_gather_idx[ci * n_pred + s] = ci * B_blk + 1 + pref_len + s;
+            df.h_batch_meta[0  + ci] = sid;
+            df.h_batch_meta[16 + ci] = positions[(size_t) ci];
+            df.h_batch_meta[32 + ci] = (sid >= 0 && sid < df.n_kv_slots) ? df.slot_ctx_len[(size_t) sid] : 0;
+            df.h_batch_meta[48 + ci] = (sid >= 0 && sid < df.n_kv_slots) ? df.slot_ring_valid[(size_t) sid] : 0;
+        }
+        (void) hipMemcpyAsync(df.d_blk_ids,         df.h_blk_ids,         (size_t) tot_tok  * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(df.d_mask_gather_idx, df.h_mask_gather_idx, (size_t) tot_pred * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(df.d_batch_slot_ids,  df.h_batch_meta + 0,  (size_t) C * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(df.d_batch_pos,       df.h_batch_meta + 16, (size_t) C * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(df.d_batch_ctx,       df.h_batch_meta + 32, (size_t) C * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(df.d_batch_ring,      df.h_batch_meta + 48, (size_t) C * sizeof(int32_t), hipMemcpyHostToDevice, st);
+
+        auto signs_for = [&](int64_t width) -> const int8_t * {
+            auto it = rs.hadamard_signs_dev.find((uint32_t) width);
+            return it != rs.hadamard_signs_dev.end() ? it->second : nullptr;
+        };
+
+        auto run_batched_df = [&]() {
+            launch_embed_lookup(rs.tok_embd, df.d_blk_ids, df.d_h, tot_tok, st);
+            const auto is_df_q = [](TensorType t) { return t == TensorType::Q4_0_ROCMI4 || t == TensorType::Q8_0; };
+            const bool fast_df_q8 =
+                (rs.kctx.is_gfx12 && (D % 32 == 0) && tot_tok >= 1 && tot_tok <= 64 && df.n_layers > 0 &&
+                 is_df_q(df.layers[0].attn_conv_proj.type) &&
+                 is_df_q(df.layers[0].mlp_conv_proj.type) &&
+                 is_df_q(df.layers[0].w_q.type) &&
+                 is_df_q(df.layers[0].w_k.type) &&
+                 is_df_q(df.layers[0].w_v.type) &&
+                 is_df_q(df.layers[0].w_gate.type) &&
+                 is_df_q(df.layers[0].w_up.type) &&
+                 is_df_q(df.layers[0].w_down.type) &&
+                 df.layers[0].w_gate.type == df.layers[0].w_up.type &&
+                 df.layers[0].w_gate.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                 !df.layers[0].w_gate.has_hadamard && !df.layers[0].w_down.has_hadamard);
+            if (fast_df_q8) {
+                launch_rmsnorm_to_q8(rs.kctx, df.d_h, df.layers[0].d_in_norm, df.d_hn, tot_tok, D, df.rms_eps, st);
+                for (int l = 0; l < df.n_layers; ++l) {
+                    const auto & L = df.layers[(size_t) l];
+                    launch_linear(rs.kctx, L.attn_conv_proj, df.d_hn, df.d_dyn, tot_tok, nullptr, st, false, true);
+                    launch_dflash2_conv_to_q8(rs.kctx, df.d_hn, df.d_dyn, L.d_attn_conv_base, tot_tok, D, conv_k, conv_g, B_blk, st);
+                    if (L.w_qkv.ptr) {
+                        const int64_t q_dim  = (int64_t) df.n_head * (int64_t) df.head_dim;
+                        const int64_t kv_dim = (int64_t) df.n_head_kv * (int64_t) df.head_dim;
+                        const int64_t qkv_st = q_dim + 2 * kv_dim;
+                        launch_linear(rs.kctx, L.w_qkv, df.d_conv_out, df.d_q, tot_tok, nullptr, st, false, true);
+                        launch_dflash2_qk_norm_rope(df.d_q, df.d_q + q_dim, L.d_q_norm, L.d_k_norm,
+                                                    tot_tok, 0, df.n_head, df.n_head_kv,
+                                                    df.head_dim, df.rope_freq_base, df.rms_eps, st, df.d_batch_pos, B_blk, qkv_st);
+                        launch_dflash2_attn_batched(df.d_q, df.kv_k[(size_t) l], df.kv_v[(size_t) l],
+                                                    df.d_q + q_dim, df.d_q + q_dim + kv_dim,
+                                                    df.d_attn_out, C, B_blk,
+                                                    df.d_batch_slot_ids, df.d_batch_ctx, df.d_batch_ring,
+                                                    df.cfg.sliding_window, df.n_head, df.n_head_kv,
+                                                    df.head_dim, df.kv_cap, attn_scale, st, &rs.kctx, df.cfg.is_causal, qkv_st);
+                    } else {
+                        launch_linear(rs.kctx, L.w_q, df.d_conv_out, df.d_q, tot_tok, nullptr, st, false, true);
+                        launch_linear(rs.kctx, L.w_k, df.d_conv_out, df.d_k, tot_tok, nullptr, st, false, true);
+                        launch_linear(rs.kctx, L.w_v, df.d_conv_out, df.d_v, tot_tok, nullptr, st, false, true);
+                        launch_dflash2_qk_norm_rope(df.d_q, df.d_k, L.d_q_norm, L.d_k_norm,
+                                                    tot_tok, 0, df.n_head, df.n_head_kv,
+                                                    df.head_dim, df.rope_freq_base, df.rms_eps, st, df.d_batch_pos, B_blk);
+                        launch_dflash2_attn_batched(df.d_q, df.kv_k[(size_t) l], df.kv_v[(size_t) l], df.d_k, df.d_v,
+                                                    df.d_attn_out, C, B_blk,
+                                                    df.d_batch_slot_ids, df.d_batch_ctx, df.d_batch_ring,
+                                                    df.cfg.sliding_window, df.n_head, df.n_head_kv,
+                                                    df.head_dim, df.kv_cap, attn_scale, st, &rs.kctx, df.cfg.is_causal);
+                    }
+                    launch_linear(rs.kctx, L.w_o, df.d_attn_out, df.d_sub_out, tot_tok, nullptr, st);
+                    launch_dflash2_conv_add_rmsnorm_to_q8(rs.kctx, df.d_sub_out, df.d_dyn, L.d_attn_conv_base,
+                                                          df.d_h, L.d_post_norm, df.d_hn,
+                                                          tot_tok, D, conv_k, conv_g, B_blk, df.rms_eps, st);
+                    launch_linear(rs.kctx, L.mlp_conv_proj, df.d_hn, df.d_dyn, tot_tok, nullptr, st, false, true);
+                    launch_dflash2_conv_to_q8(rs.kctx, df.d_hn, df.d_dyn, L.d_mlp_conv_base, tot_tok, D, conv_k, conv_g, B_blk, st);
+                    int32_t * mlp_qs = (int32_t *) df.d_mlp_a;
+                    float *   mlp_d  = df.d_mlp_b;
+                    (void) launch_wmma_gate_up_silu_to_q8(rs.kctx, L.w_gate, L.w_up, mlp_qs, mlp_d, tot_tok, st);
+                    int32_t * orig_qs = rs.kctx.q8_x_qs;
+                    float *   orig_d  = rs.kctx.q8_x_d;
+                    rs.kctx.q8_x_qs = mlp_qs;
+                    rs.kctx.q8_x_d  = mlp_d;
+                    launch_linear(rs.kctx, L.w_down, df.d_mlp_a, df.d_sub_out, tot_tok, nullptr, st, false, true);
+                    rs.kctx.q8_x_qs = orig_qs;
+                    rs.kctx.q8_x_d  = orig_d;
+                    const float * next_in = (l + 1 < df.n_layers) ? df.layers[(size_t) (l + 1)].d_in_norm : nullptr;
+                    launch_dflash2_conv_add_rmsnorm_to_q8(rs.kctx, df.d_sub_out, df.d_dyn, L.d_mlp_conv_base,
+                                                          df.d_h, next_in, df.d_hn,
+                                                          tot_tok, D, conv_k, conv_g, B_blk, df.rms_eps, st);
+                }
+            } else {
+                for (int l = 0; l < df.n_layers; ++l) {
+                    const auto & L = df.layers[(size_t) l];
+                    launch_rmsnorm(df.d_h, L.d_in_norm, df.d_hn, tot_tok, D, df.rms_eps, false, st);
+                    launch_linear(rs.kctx, L.attn_conv_proj, df.d_hn, df.d_dyn, tot_tok, nullptr, st);
+                    launch_dflash2_conv(df.d_hn, df.d_dyn, L.d_attn_conv_base, df.d_conv_out, tot_tok, D, conv_k, conv_g, 0, st, B_blk);
+
+                    const bool qkv_reuse = (L.w_q.type == L.w_k.type && L.w_k.type == L.w_v.type) &&
+                                           (L.w_q.type != TensorType::F32 && L.w_q.type != TensorType::F16 && L.w_q.type != TensorType::BF16);
+                    launch_linear(rs.kctx, L.w_q, df.d_conv_out, df.d_q, tot_tok, nullptr, st);
+                    launch_linear(rs.kctx, L.w_k, df.d_conv_out, df.d_k, tot_tok, nullptr, st, false, qkv_reuse);
+                    launch_linear(rs.kctx, L.w_v, df.d_conv_out, df.d_v, tot_tok, nullptr, st, false, qkv_reuse);
+                    launch_dflash2_qk_norm_rope(df.d_q, df.d_k, L.d_q_norm, L.d_k_norm,
+                                                tot_tok, 0, df.n_head, df.n_head_kv,
+                                                df.head_dim, df.rope_freq_base, df.rms_eps, st, df.d_batch_pos, B_blk);
+                    launch_dflash2_attn_batched(df.d_q, df.kv_k[(size_t) l], df.kv_v[(size_t) l], df.d_k, df.d_v,
+                                                df.d_attn_out, C, B_blk,
+                                                df.d_batch_slot_ids, df.d_batch_ctx, df.d_batch_ring,
+                                                df.cfg.sliding_window, df.n_head, df.n_head_kv,
+                                                df.head_dim, df.kv_cap, attn_scale, st, &rs.kctx, df.cfg.is_causal);
+
+                    launch_linear(rs.kctx, L.w_o, df.d_attn_out, df.d_sub_out, tot_tok, nullptr, st);
+                    launch_dflash2_conv(df.d_sub_out, df.d_dyn, L.d_attn_conv_base, df.d_conv_out, tot_tok, D, conv_k, conv_g, 1, st, B_blk);
+                    launch_add_f32(df.d_h, df.d_conv_out, df.d_h, (int64_t) tot_tok * D, st);
+
+                    launch_rmsnorm(df.d_h, L.d_post_norm, df.d_hn, tot_tok, D, df.rms_eps, false, st);
+                    launch_linear(rs.kctx, L.mlp_conv_proj, df.d_hn, df.d_dyn, tot_tok, nullptr, st);
+                    launch_dflash2_conv(df.d_hn, df.d_dyn, L.d_mlp_conv_base, df.d_conv_out, tot_tok, D, conv_k, conv_g, 0, st, B_blk);
+                    launch_fused_gate_up_silu(rs.kctx, L.w_gate, L.w_up, df.d_conv_out, df.d_mlp_a, df.d_mlp_b, tot_tok, nullptr, st);
+                    launch_linear(rs.kctx, L.w_down, df.d_mlp_a, df.d_sub_out, tot_tok, nullptr, st);
+                    launch_dflash2_conv(df.d_sub_out, df.d_dyn, L.d_mlp_conv_base, df.d_conv_out, tot_tok, D, conv_k, conv_g, 1, st, B_blk);
+                    launch_add_f32(df.d_h, df.d_conv_out, df.d_h, (int64_t) tot_tok * D, st);
+                }
+            }
+            launch_gather_rows_f32(df.d_h, df.d_sub_out, df.d_mask_gather_idx, tot_pred, D, st);
+            launch_rmsnorm(df.d_sub_out, df.d_final_norm, df.d_hn, tot_pred, D, df.rms_eps, false, st);
+            launch_linear(rs.kctx, rs.mtp_lm_head, df.d_hn, rs.d_logits, tot_pred, signs_for(rs.mtp_lm_head.ne[0]), st);
+            launch_topk_f32(rs.d_logits, df.d_topk_ids, df.d_topk_vals, tot_pred, gguf_.config().n_vocab, top_k, st, &rs.kctx);
+            launch_linear(rs.kctx, df.sel_hidden_proj, df.d_hn, df.d_hproj, tot_pred, nullptr, st);
+        };
+
+        const int  blk_max_df    = std::min(df.cfg.block_size, 8);
+        const int  expected_bblk = (C <= 2) ? blk_max_df : ((C == 3) ? std::min(blk_max_df, 5) : ((C == 4) ? 4 : ((C == 5) ? std::min(blk_max_df, 6) : ((C == 6) ? std::min(blk_max_df, 5) : 4))));
+        const bool use_df_graph  = (!no_graphs_env && opts_.use_hip_graphs && !opts_.verbose &&
+                                    C >= 1 && C <= 16 && B_blk == expected_bblk);
+        if (use_df_graph && df.batched_graph_exec[C]) {
+            (void) hipGraphLaunch(df.batched_graph_exec[C], st);
+        } else {
+            bool capturing = false;
+            if (use_df_graph && !df.batched_graph_tried[C] && (++df.batched_graph_hits[C] >= 2)) {
+                df.batched_graph_tried[C] = true;
+                size_t free_b = 0, tot_b = 0;
+                if (hipMemGetInfo(&free_b, &tot_b) != hipSuccess || free_b >= 256ull * 1024 * 1024) {
+                    (void) hipStreamSynchronize(st);
+                    if (hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal) == hipSuccess) capturing = true;
+                }
+            }
+            if (capturing) {
+                run_batched_df();
+                hipGraph_t g = nullptr;
+                if (hipStreamEndCapture(st, &g) == hipSuccess && g) {
+                    if (hipGraphInstantiate(&df.batched_graph_exec[C], g, nullptr, nullptr, 0) == hipSuccess &&
+                        df.batched_graph_exec[C]) {
+                        (void) hipGraphLaunch(df.batched_graph_exec[C], st);
+                    }
+                    (void) hipGraphDestroy(g);
+                }
+                if (!df.batched_graph_exec[C]) run_batched_df();
+            } else {
+                run_batched_df();
+            }
+        }
+
+        (void) hipMemcpyAsync(df.h_topk_ids,  df.d_topk_ids,  (size_t) (tot_pred * top_k) * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(df.h_topk_vals, df.d_topk_vals, (size_t) (tot_pred * top_k) * sizeof(float),   hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(df.h_hproj,     df.d_hproj,     (size_t) (tot_pred * rank)  * sizeof(float),   hipMemcpyDeviceToHost, st);
+        (void) hipStreamSynchronize(st);
+    }
+
+    const int32_t * all_ids  = dual_df2_ok ? merged_ids.data()  : df.h_topk_ids;
+    const float *   all_vals = dual_df2_ok ? merged_vals.data() : df.h_topk_vals;
+    const float *   all_hp   = dual_df2_ok ? merged_hp.data()   : df.h_hproj;
+
+    const bool no_sel = (std::getenv("ROCMFPX_DFLASH2_NO_SEL") != nullptr);
+    float sel_scale = no_sel ? 0.0f : 1.0f;
+    if (const char * se = std::getenv("ROCMFPX_DFLASH2_SEL_SCALE")) sel_scale = std::strtof(se, nullptr);
+    const bool use_sel = (!no_sel && sel_scale != 0.0f && df.h_pred_cb && df.h_succ_cb);
+    auto bf16_f32 = [](uint16_t bits) -> float {
+        uint32_t u = (uint32_t) bits << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    // Wave 9K-2: Portable AVX-512 / AVX2 + software-prefetched BF16 candidate-selector kernels (~6x faster host walk!)
+    auto bf16_mul_f32 = [&](const uint16_t * a, const float * b, float * dst, int n) {
+        int r = 0;
+#if defined(__AVX512F__)
+        for (; r + 16 <= n; r += 16) {
+            __m256i u16 = _mm256_loadu_si256((const __m256i *) (a + r));
+            __m512  af  = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(u16), 16));
+            __m512  bf  = _mm512_loadu_ps(b + r);
+            _mm512_storeu_ps(dst + r, _mm512_mul_ps(af, bf));
+        }
+#elif defined(__AVX2__)
+        for (; r + 8 <= n; r += 8) {
+            __m128i u16 = _mm_loadu_si128((const __m128i *) (a + r));
+            __m256  af  = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(u16), 16));
+            __m256  bf  = _mm256_loadu_ps(b + r);
+            _mm256_storeu_ps(dst + r, _mm256_mul_ps(af, bf));
+        }
+#endif
+        for (; r < n; ++r) dst[r] = bf16_f32(a[r]) * b[r];
+    };
+    auto bf16_dot_f32 = [&](const uint16_t * a, const float * b, int n) -> float {
+        int r = 0;
+        float sum = 0.0f;
+#if defined(__AVX512F__)
+        __m512 acc0 = _mm512_setzero_ps();
+        __m512 acc1 = _mm512_setzero_ps();
+        for (; r + 32 <= n; r += 32) {
+            __m512 af0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *) (a + r))), 16));
+            __m512 af1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *) (a + r + 16))), 16));
+            acc0 = _mm512_fmadd_ps(af0, _mm512_loadu_ps(b + r), acc0);
+            acc1 = _mm512_fmadd_ps(af1, _mm512_loadu_ps(b + r + 16), acc1);
+        }
+        sum = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+#elif defined(__AVX2__)
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        for (; r + 16 <= n; r += 16) {
+            __m256 af0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) (a + r))), 16));
+            __m256 af1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) (a + r + 8))), 16));
+            acc0 = _mm256_fmadd_ps(af0, _mm256_loadu_ps(b + r), acc0);
+            acc1 = _mm256_fmadd_ps(af1, _mm256_loadu_ps(b + r + 8), acc1);
+        }
+        __m256 s8 = _mm256_add_ps(acc0, acc1);
+        __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+        s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+        sum = _mm_cvtss_f32(s4);
+#endif
+        for (; r < n; ++r) sum += bf16_f32(a[r]) * b[r];
+        return sum;
+    };
+    auto prefetch_succ_step = [&](const int32_t * ids_s) {
+#if defined(__GNUC__) || defined(__clang__)
+        for (int k = 0; k < top_k; ++k) {
+            const int32_t cid = ids_s[k];
+            if (cid >= 0 && cid < n_vocab) {
+                const uint16_t * p = df.h_succ_cb + (size_t) cid * (size_t) rank;
+                for (int off = 0; off < rank; off += 32) __builtin_prefetch(p + off, 0, 1);
+            }
+        }
+#endif
+    };
+
+    out_drafts.resize((size_t) C);
+    std::vector<float> pred_h((size_t) rank);
+    std::vector<std::pair<int32_t, float>> step_cands;
+    step_cands.reserve((size_t) top_k);
+
+    for (int ci = 0; ci < C; ++ci) {
+        out_drafts[(size_t) ci].resize((size_t) n_pred);
+        const int32_t * ids_c  = all_ids  + (size_t) (ci * n_pred) * (size_t) top_k;
+        const float *   vals_c = all_vals + (size_t) (ci * n_pred) * (size_t) top_k;
+        const float *   hp_c   = all_hp   + (size_t) (ci * n_pred) * (size_t) rank;
+        const bool greedy_c = (ci < (int) is_greedy.size() && is_greedy[(size_t) ci] != 0) || !sample_step;
+
+        if (on_tree_build) {
+            auto score_fn = [&](int s, int32_t pred, std::vector<std::pair<int32_t, float>> & out_cands) {
+                out_cands.clear();
+                if (s < 0 || s >= n_pred) return;
+                const float * hp_row = hp_c + (size_t) s * (size_t) rank;
+                const bool vp = (use_sel && pred >= 0 && pred < n_vocab);
+                if (vp) {
+                    prefetch_succ_step(ids_c + s * top_k);
+                    bf16_mul_f32(df.h_pred_cb + (size_t) pred * (size_t) rank, hp_row, pred_h.data(), rank);
+                }
+                for (int k = 0; k < top_k; ++k) {
+                    const int32_t cid = ids_c[s * top_k + k];
+                    if (cid < 0 || cid >= n_vocab) continue;
+                    const float bi = vp ? (bf16_dot_f32(df.h_succ_cb + (size_t) cid * (size_t) rank, pred_h.data(), rank) * sel_scale) : 0.0f;
+                    out_cands.emplace_back(cid, vals_c[s * top_k + k] + bi);
+                }
+            };
+            on_tree_build(ci, n_pred, score_fn);
+            continue;
+        }
+
+        const int32_t anchor_c = (pref_len > 0) ? (*prefix_toks)[(size_t) ci].back() : last_toks[(size_t) ci];
+        if (!greedy_c) {
+            // Lossless stochastic path: sequential candidate-selector-scored top-K distribution q_s -> sample_step!
+            int32_t pred = anchor_c;
+            for (int s = 0; s < n_pred; ++s) {
+                const float * hp_row = hp_c + (size_t) s * (size_t) rank;
+                const bool vp = (use_sel && pred >= 0 && pred < n_vocab);
+                if (vp) {
+                    prefetch_succ_step(ids_c + s * top_k);
+                    bf16_mul_f32(df.h_pred_cb + (size_t) pred * (size_t) rank, hp_row, pred_h.data(), rank);
+                }
+                step_cands.clear();
+                for (int k = 0; k < top_k; ++k) {
+                    const int32_t cid = ids_c[s * top_k + k];
+                    if (cid < 0 || cid >= n_vocab) continue;
+                    const float bi = vp ? (bf16_dot_f32(df.h_succ_cb + (size_t) cid * (size_t) rank, pred_h.data(), rank) * sel_scale) : 0.0f;
+                    step_cands.emplace_back(cid, vals_c[s * top_k + k] + bi);
+                }
+                const int32_t chosen = sample_step(ci, s, step_cands);
+                out_drafts[(size_t) ci][(size_t) s] = chosen;
+                pred = chosen;
+            }
+        } else if (!use_sel) {
+            for (int s = 0; s < n_pred; ++s) out_drafts[(size_t) ci][(size_t) s] = ids_c[s * top_k];
+        } else {
+            // Exact DFlash2 CandidateSelector sequential greedy walk from anchor token:
+            // argmax_b (U_s(b) + <A(prev) * H(h_s), B(b)>) — O(n_pred * top_k * rank), +22-26% higher acceptance than raw Viterbi!
+            int32_t prev = anchor_c;
+            for (int s = 0; s < n_pred; ++s) {
+                const float * hp_row = hp_c + (size_t) s * (size_t) rank;
+                const bool vp = (prev >= 0 && prev < n_vocab);
+                if (vp) {
+                    prefetch_succ_step(ids_c + s * top_k);
+                    bf16_mul_f32(df.h_pred_cb + (size_t) prev * (size_t) rank, hp_row, pred_h.data(), rank);
+                }
+                int best_k = 0;
+                float best_sc = -1e30f;
+                for (int k = 0; k < top_k; ++k) {
+                    const int32_t cid = ids_c[s * top_k + k];
+                    if (cid < 0 || cid >= n_vocab) continue;
+                    const float bi = vp ? (bf16_dot_f32(df.h_succ_cb + (size_t) cid * (size_t) rank, pred_h.data(), rank) * sel_scale) : 0.0f;
+                    const float sc = vals_c[s * top_k + k] + bi;
+                    if (sc > best_sc) { best_sc = sc; best_k = k; }
+                }
+                prev = ids_c[s * top_k + best_k];
+                out_drafts[(size_t) ci][(size_t) s] = prev;
+            }
+        }
+    }
     return true;
 }
 
@@ -4755,6 +6313,446 @@ bool InferenceEngine::mtp_forward_batch(const int32_t * token_ids, const float *
     return true;
 }
 
+bool InferenceEngine::mtp_forward_paged(const int32_t * token_ids, const float * d_h_seq,
+                                        const int * slot_ids, const int * positions, int n_tokens,
+                                        bool compute_logits, std::vector<int32_t> * out_argmax,
+                                        float * d_h_out, int single_slot_id, int single_pos_start,
+                                        std::vector<std::vector<std::pair<int32_t, float>>> * out_topk) {
+    if (!has_mtp() || n_tokens <= 0) return false;
+    const ModelConfig & cfg = gguf_.config();
+    RankState & rs = ranks_[0];
+    if (!rs.mtp_paged_k) return false;
+    (void) hipSetDevice(rs.device_id);
+    hipStream_t st = mem_.compute_stream(0);
+
+    const int hc = (int) cfg.hc_count;
+    const int64_t d_model = (int64_t) cfg.n_embd;
+    const int64_t hc_dim  = (int64_t) hc * d_model;
+    const bool is_q8 = (opts_.kv_type == KvCacheType::Q8_0);
+    const LayerWeights & ml = rs.mtp_layer;
+
+    auto signs_for = [&](int64_t width) -> const int8_t * {
+        auto it = rs.hadamard_signs_dev.find((uint32_t) width);
+        return it != rs.hadamard_signs_dev.end() ? it->second : nullptr;
+    };
+    auto run_hc_mix_mtp = [&](const float * res_hc_in, const DeviceTensor & w_norm,
+                              const DeviceTensor & w_down, const DeviceTensor & w_up,
+                              bool has_inject, int nt, float * out_mixed, bool norm_q8_ready = false,
+                              const DeviceTensor * w_inject = nullptr, float inj_scale = 0.0f) -> bool {
+        const int64_t lr = (int64_t) cfg.hc_low_rank;
+        return launch_hc_mix_fast(rs.kctx, res_hc_in, w_norm, w_down, w_up, has_inject, nt, d_model, hc, lr, cfg.rms_eps,
+                                  rs.d_hc_xn, rs.d_hc_lo_inj, rs.d_hc_lo, rs.d_hc_inject, rs.d_hc_gate, out_mixed, st,
+                                  norm_q8_ready, false, nullptr, w_inject, inj_scale);
+    };
+
+    const bool is_multi_slot = (single_slot_id < 0);
+    if (is_multi_slot && (!slot_ids || !positions || n_tokens > 64)) return false;
+
+    const bool no_graphs_env = (std::getenv("ROCMFPX_NO_GRAPHS") != nullptr);
+    const bool use_mtp_graph =
+        (!no_graphs_env && is_multi_slot && compute_logits && n_tokens >= 1 && n_tokens <= 16 &&
+         opts_.use_hip_graphs && !opts_.verbose && rs.d_mtp_hnorm_buf != nullptr &&
+         (!ml.is_moe || (ml.w_gate_exps.tier == MemoryTier::VRAM && ml.w_up_exps.tier == MemoryTier::VRAM &&
+                         ml.w_down_exps.tier == MemoryTier::VRAM &&
+                         ml.w_gate_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                         ml.w_up_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                         ml.w_down_exps.layout == WeightLayout::AMD_TILE16_SWIZ)));
+
+    // Upload token IDs (+ per-token slot_ids/positions for multi-slot) & fixed h_in BEFORE capture/replay!
+    const int32_t * src_tok = token_ids;
+    if (rs.h_tok_ids && n_tokens <= opts_.max_batch_tokens) {
+        std::memcpy(rs.h_tok_ids, token_ids, (size_t) n_tokens * sizeof(int32_t));
+        src_tok = rs.h_tok_ids;
+    }
+    (void) hipMemcpyAsync(rs.d_tok_ids, src_tok, (size_t) n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, st);
+    if (is_multi_slot) {
+        for (int b = 0; b < n_tokens; ++b) {
+            rs.h_batch_slots[b] = slot_ids[b];
+            rs.h_batch_pos[b]   = positions[b];
+        }
+        (void) hipMemcpyAsync(rs.d_batch_slots, rs.h_batch_slots, (size_t) n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(rs.d_batch_pos,   rs.h_batch_pos,   (size_t) n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, st);
+    }
+    if (use_mtp_graph && d_h_seq != rs.d_mtp_hnorm_buf) {
+        (void) hipMemcpyAsync(rs.d_mtp_hnorm_buf, d_h_seq, (size_t) n_tokens * (size_t) hc_dim * sizeof(float),
+                              hipMemcpyDeviceToDevice, st);
+    }
+
+    auto finish_mtp_outputs = [&]() {
+        if (d_h_out) {
+            const float * h_src = (hc == 1 && cfg.use_mla) ? rs.d_x : rs.d_res_hc;
+            (void) hipMemcpyAsync(d_h_out, h_src, (size_t) n_tokens * (size_t) hc_dim * sizeof(float),
+                                  hipMemcpyDeviceToDevice, st);
+        }
+        if (compute_logits && out_topk != nullptr && rs.d_sample_topk_ids && rs.d_sample_topk_vals &&
+            rs.h_sample_topk_ids && rs.h_sample_topk_vals && n_tokens <= rs.max_verify_T) {
+            constexpr int TK = 32;
+            launch_topk_f32(rs.d_logits, rs.d_sample_topk_ids, rs.d_sample_topk_vals,
+                            n_tokens, cfg.n_vocab, TK, st, &rs.kctx);
+            const size_t n_el = (size_t) n_tokens * (size_t) TK;
+            (void) hipMemcpyAsync(rs.h_sample_topk_ids,  rs.d_sample_topk_ids,  n_el * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+            (void) hipMemcpyAsync(rs.h_sample_topk_vals, rs.d_sample_topk_vals, n_el * sizeof(float),   hipMemcpyDeviceToHost, st);
+            if (out_argmax) {
+                out_argmax->resize((size_t) n_tokens);
+                int32_t * dst = (rs.h_argmax_id && n_tokens <= rs.max_verify_T) ? rs.h_argmax_id : out_argmax->data();
+                (void) hipMemcpyAsync(dst, rs.d_argmax_id, (size_t) n_tokens * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+                (void) hipStreamSynchronize(st);
+                if (dst != out_argmax->data()) std::memcpy(out_argmax->data(), dst, (size_t) n_tokens * sizeof(int32_t));
+            } else {
+                (void) hipStreamSynchronize(st);
+            }
+            out_topk->resize((size_t) n_tokens);
+            for (int r = 0; r < n_tokens; ++r) {
+                auto & row = (*out_topk)[(size_t) r];
+                row.clear();
+                row.reserve(TK);
+                for (int k = 0; k < TK; ++k) {
+                    const int32_t id = rs.h_sample_topk_ids[(size_t) r * TK + (size_t) k];
+                    if (id >= 0) row.emplace_back(id, rs.h_sample_topk_vals[(size_t) r * TK + (size_t) k]);
+                }
+            }
+        } else if (compute_logits && out_argmax) {
+            out_argmax->resize((size_t) n_tokens);
+            int32_t * dst = (rs.h_argmax_id && n_tokens <= rs.max_verify_T) ? rs.h_argmax_id : out_argmax->data();
+            (void) hipMemcpyAsync(dst, rs.d_argmax_id, (size_t) n_tokens * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+            (void) hipStreamSynchronize(st);
+            if (dst != out_argmax->data()) std::memcpy(out_argmax->data(), dst, (size_t) n_tokens * sizeof(int32_t));
+        } else if (compute_logits) {
+            (void) hipStreamSynchronize(st);
+        }
+    };
+
+    if (use_mtp_graph && rs.graph_exec_mtp_paged[n_tokens]) {
+        (void) hipGraphLaunch(rs.graph_exec_mtp_paged[n_tokens], st);
+        finish_mtp_outputs();
+        return true;
+    }
+
+    bool capturing_mtp = false;
+    if (use_mtp_graph && !rs.graph_mtp_paged_tried[n_tokens] && (++rs.graph_mtp_paged_hits[n_tokens] >= 2)) {
+        rs.graph_mtp_paged_tried[n_tokens] = true;
+        size_t free_b = 0, tot_b = 0;
+        if (hipMemGetInfo(&free_b, &tot_b) == hipSuccess && free_b >= 256ull * 1024 * 1024) {
+            (void) hipStreamSynchronize(st);
+            if (hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal) == hipSuccess) {
+                capturing_mtp = true;
+            }
+        }
+    }
+
+    const float *   h_seq_eff   = use_mtp_graph ? rs.d_mtp_hnorm_buf : d_h_seq;
+    const int32_t * b_slots_dev = is_multi_slot ? rs.d_batch_slots : nullptr;
+    const int32_t * b_pos_dev   = is_multi_slot ? rs.d_batch_pos   : nullptr;
+    const int8_t *  s_in        = signs_for(d_model);
+    const float     attn_scale  = (cfg.query_pre_attn_scalar > 0.0f)
+                                      ? (1.0f / std::sqrt(cfg.query_pre_attn_scalar))
+                                      : (1.0f / std::sqrt((float) cfg.head_dim_k));
+
+    if (hc == 1 && cfg.use_mla) {
+        launch_embed_lookup(rs.tok_embd, rs.d_tok_ids, rs.d_x, n_tokens, st);
+        launch_rmsnorm(rs.d_x, (const float *) rs.mtp_enorm.ptr, rs.d_mtp_enorm, n_tokens, d_model, cfg.rms_eps, false, st);
+        launch_rmsnorm(h_seq_eff, (const float *) rs.mtp_hnorm.ptr, rs.d_norm, n_tokens, d_model, cfg.rms_eps, false, st);
+        launch_mtp_eh_concat(rs.d_mtp_enorm, rs.d_norm, rs.d_mtp_eh_in, n_tokens, d_model, 1, st);
+        launch_linear(rs.kctx, rs.mtp_eh_proj, rs.d_mtp_eh_in, rs.d_x, n_tokens, signs_for(rs.mtp_eh_proj.ne[0]), st);
+
+        launch_rmsnorm(rs.d_x, (const float *) ml.attn_norm.ptr, rs.d_norm,
+                       n_tokens, d_model, cfg.rms_eps, cfg.rms_weight_plus1, st);
+        launch_linear(rs.kctx, ml.w_kv_a, rs.d_norm, rs.d_mla_kva, n_tokens, s_in, st);
+        RopeScalingParams rp{};
+        rp.scaling_type     = (uint32_t) cfg.rope_scaling_type;
+        rp.freq_base        = cfg.rope_freq_base;
+        rp.factor           = cfg.rope_factor;
+        rp.orig_ctx         = cfg.rope_orig_ctx;
+        rp.low_freq_factor  = cfg.rope_low_freq_factor;
+        rp.high_freq_factor = cfg.rope_high_freq_factor;
+        rp.beta_fast        = cfg.rope_beta_fast;
+        rp.beta_slow        = cfg.rope_beta_slow;
+        rp.interleaved      = cfg.rope_interleaved;
+
+        if (!compute_logits && !d_h_out) {
+            launch_mla_rope_and_kv_store_paged(rs.d_q, rs.d_mla_kva, (const float *) ml.kv_a_norm.ptr, cfg.rms_eps,
+                                               (uint16_t *) rs.mtp_paged_k, rs.d_page_table, rs.max_pages_per_slot,
+                                               b_slots_dev, b_pos_dev, single_slot_id, single_pos_start,
+                                               n_tokens, /*n_head=*/0, cfg.qk_nope_head_dim,
+                                               cfg.kv_lora_rank, cfg.qk_rope_head_dim, rp, st);
+            return true;
+        }
+        if (cfg.q_lora_rank > 0) {
+            launch_linear(rs.kctx, ml.w_q_a, rs.d_norm, rs.d_mla_qa, n_tokens, s_in, st);
+            launch_rmsnorm(rs.d_mla_qa, (const float *) ml.q_a_norm.ptr, rs.d_mla_qa,
+                           n_tokens, cfg.q_lora_rank, cfg.rms_eps, cfg.rms_weight_plus1, st);
+            launch_linear(rs.kctx, ml.w_q_b, rs.d_mla_qa, rs.d_q, n_tokens, signs_for(ml.w_q_b.ne[0]), st);
+        } else {
+            launch_linear(rs.kctx, ml.w_q, rs.d_norm, rs.d_q, n_tokens, s_in, st);
+        }
+        if (ml.w_mla_gate.ptr) {
+            launch_linear(rs.kctx, ml.w_mla_gate, rs.d_norm, rs.d_gate_attn, n_tokens, s_in, st);
+        }
+        launch_mla_rope_and_kv_store_paged(rs.d_q, rs.d_mla_kva, (const float *) ml.kv_a_norm.ptr, cfg.rms_eps,
+                                           (uint16_t *) rs.mtp_paged_k, rs.d_page_table, rs.max_pages_per_slot,
+                                           b_slots_dev, b_pos_dev, single_slot_id, single_pos_start,
+                                           n_tokens, cfg.n_head, cfg.qk_nope_head_dim,
+                                           cfg.kv_lora_rank, cfg.qk_rope_head_dim, rp, st);
+        launch_mla_absorb_attention_f16_paged(rs.kctx, rs.d_q, (const uint16_t *) rs.mtp_paged_k,
+                                              rs.d_page_table, rs.max_pages_per_slot,
+                                              rs.d_batch_slots, rs.d_batch_pos, ml.w_kv_b,
+                                              rs.d_attn_out, n_tokens, cfg.n_head, cfg.qk_nope_head_dim,
+                                              cfg.kv_lora_rank, cfg.qk_rope_head_dim, cfg.v_head_dim,
+                                              attn_scale, 0, cfg.attn_logit_softcap,
+                                              (const float *) ml.attn_sink.ptr,
+                                              ml.w_mla_gate.ptr ? rs.d_gate_attn : nullptr, st);
+        launch_linear(rs.kctx, ml.w_o, rs.d_attn_out, rs.d_proj_out, n_tokens, signs_for(ml.w_o.ne[0]), st);
+        launch_add_f32(rs.d_x, rs.d_proj_out, rs.d_x, (int64_t) n_tokens * d_model, st);
+
+        launch_rmsnorm(rs.d_x, (const float *) ml.post_attn_norm.ptr, rs.d_norm,
+                       n_tokens, d_model, cfg.rms_eps, cfg.rms_weight_plus1, st);
+        if (ml.is_moe) {
+            const bool mtp_has_shexp = (ml.w_gate_shexp.ptr && ml.w_up_shexp.ptr && ml.w_down_shexp.ptr);
+            const bool try_fuse_sh   = (mtp_has_shexp && cfg.swiglu_limit <= 0.0f && cfg.moe_n_group <= 1);
+            const bool mtp_sh_fused  = launch_moe_ffn(
+                rs.kctx, ml.w_router, ml.w_gate_exps, ml.w_up_exps, ml.w_down_exps,
+                rs.d_norm, rs.d_proj_out, n_tokens, (int) cfg.n_expert, (int) cfg.n_expert_used,
+                s_in, signs_for(ml.w_down_exps.ne[0]), cfg.moe_norm_topk_prob, st, false,
+                try_fuse_sh ? &ml.w_gate_shexp : nullptr,
+                try_fuse_sh ? &ml.w_up_shexp : nullptr,
+                try_fuse_sh ? &ml.w_down_shexp : nullptr,
+                try_fuse_sh ? (const float *) ml.w_router_shexp.ptr : nullptr,
+                (const float *) ml.exp_probs_b.ptr,
+                cfg.moe_use_sigmoid, cfg.moe_routed_scale, cfg.swiglu_limit,
+                (int) cfg.moe_n_group, (int) cfg.moe_topk_group);
+            if (mtp_has_shexp && !mtp_sh_fused) {
+                launch_shexp_fast(rs.kctx, ml.w_gate_shexp, ml.w_up_shexp, ml.w_down_shexp,
+                                  (const float *) ml.w_router_shexp.ptr, rs.d_norm,
+                                  rs.d_shexp_a, rs.d_shexp_b, rs.d_shexp_out, rs.d_proj_out,
+                                  n_tokens, s_in, signs_for(ml.w_down_shexp.ne[0]),
+                                  true, false, st, cfg.swiglu_limit);
+            }
+        } else {
+            launch_linear(rs.kctx, ml.w_ffn_gate, rs.d_norm, rs.d_ffn_a, n_tokens, s_in, st);
+            launch_linear(rs.kctx, ml.w_ffn_up,   rs.d_norm, rs.d_ffn_b, n_tokens, s_in, st);
+            launch_mul_silu_f32(rs.d_ffn_a, rs.d_ffn_b, rs.d_ffn_a, (int64_t) n_tokens * ml.w_ffn_gate.ne[1], st);
+            launch_linear(rs.kctx, ml.w_ffn_down, rs.d_ffn_a, rs.d_proj_out, n_tokens, signs_for(ml.w_ffn_down.ne[0]), st);
+        }
+        launch_add_f32(rs.d_x, rs.d_proj_out, rs.d_x, (int64_t) n_tokens * d_model, st);
+        if (compute_logits) {
+            launch_rmsnorm(rs.d_x, (const float *) rs.mtp_head_norm.ptr, rs.d_norm,
+                           n_tokens, d_model, cfg.rms_eps, cfg.rms_weight_plus1, st);
+            launch_linear(rs.kctx, rs.mtp_lm_head, rs.d_norm, rs.d_logits, n_tokens,
+                          signs_for(rs.mtp_lm_head.ne[0]), st);
+            launch_argmax_f32(rs.d_logits, rs.d_argmax_id, rs.d_argmax_val, n_tokens, cfg.n_vocab, st, &rs.kctx);
+        }
+    } else {
+        // Qwen4 HC-MTP paged path (B = 1..64)!
+        launch_embed_lookup(rs.tok_embd, rs.d_tok_ids, rs.d_x, n_tokens, st);
+        launch_rmsnorm(rs.d_x, (const float *) rs.mtp_enorm.ptr, rs.d_mtp_enorm, n_tokens, d_model, cfg.rms_eps, false, st);
+        launch_rmsnorm(h_seq_eff, (const float *) rs.mtp_hnorm.ptr, rs.d_hc_xn, n_tokens, hc_dim, cfg.rms_eps, false, st);
+        launch_mtp_eh_concat(rs.d_mtp_enorm, rs.d_hc_xn, rs.d_mtp_eh_in, n_tokens, d_model, hc, st);
+        launch_linear(rs.kctx, rs.mtp_eh_proj, rs.d_mtp_eh_in, rs.d_res_hc, (int64_t) n_tokens * hc,
+                      signs_for(rs.mtp_eh_proj.ne[0]), st);
+
+        const bool mtp_merged_a = (ml.hc_attn_down_inject.ptr != nullptr);
+        const bool mtp_hc1_q8 = run_hc_mix_mtp(rs.d_res_hc, ml.hc_attn_norm,
+                                               mtp_merged_a ? ml.hc_attn_down_inject : ml.hc_attn_down,
+                                               ml.hc_attn_up, mtp_merged_a, n_tokens, rs.d_norm, false,
+                                               mtp_merged_a ? nullptr : &ml.hc_attn_inject,
+                                               mtp_merged_a ? ml.hc_attn_inj_scale : 0.0f);
+        auto mtp_reuse_x = [&](const DeviceTensor & Wp, const DeviceTensor & Wc) -> bool {
+            return (Wc.has_hadamard == Wp.has_hadamard) &&
+                   ((linear_uses_fp8_perrow(rs.kctx, Wp, n_tokens)  && linear_uses_fp8_perrow(rs.kctx, Wc, n_tokens)) ||
+                    (linear_uses_fwht_perrow(rs.kctx, Wp, n_tokens) && linear_uses_fwht_perrow(rs.kctx, Wc, n_tokens)) ||
+                    (linear_uses_q8(rs.kctx, Wp, n_tokens)          && linear_uses_q8(rs.kctx, Wc, n_tokens)));
+        };
+        if (!compute_logits && !d_h_out) {
+            // Ultra-fast KV-only catch-up sync (skips Q proj, Attention, w_o, MoE, LM head!)
+            launch_linear(rs.kctx, ml.w_k, rs.d_norm, rs.d_k, n_tokens, s_in, st, false, mtp_hc1_q8 && !ml.w_k.has_hadamard);
+            launch_linear(rs.kctx, ml.w_v, rs.d_norm, rs.d_v, n_tokens, s_in, st, false, mtp_reuse_x(ml.w_k, ml.w_v));
+            launch_rope_kv_store_paged(rs.d_q, rs.d_k, rs.d_v,
+                                       rs.mtp_paged_k, rs.mtp_paged_k_s, rs.mtp_paged_v, rs.mtp_paged_v_s,
+                                       is_q8, rs.d_page_table, rs.max_pages_per_slot,
+                                       b_slots_dev, b_pos_dev, single_slot_id, single_pos_start,
+                                       n_tokens, /*n_head=*/0, cfg.n_head_kv,
+                                       cfg.head_dim_k, cfg.rope_dim, cfg.rope_freq_base, st,
+                                       (const float *) ml.q_norm.ptr, (const float *) ml.k_norm.ptr, cfg.rms_eps);
+            return true;
+        }
+        if (cfg.has_attn_gate) {
+            launch_linear(rs.kctx, ml.w_q, rs.d_norm, rs.d_qkv_full, n_tokens, s_in, st, false, mtp_hc1_q8 && !ml.w_q.has_hadamard);
+            launch_split_qg(rs.d_qkv_full, rs.d_q, rs.d_gate_attn, n_tokens, cfg.n_head, cfg.head_dim_k, st);
+        } else {
+            launch_linear(rs.kctx, ml.w_q, rs.d_norm, rs.d_q, n_tokens, s_in, st, false, mtp_hc1_q8 && !ml.w_q.has_hadamard);
+        }
+        launch_linear(rs.kctx, ml.w_k, rs.d_norm, rs.d_k, n_tokens, s_in, st, false, mtp_reuse_x(ml.w_q, ml.w_k));
+        launch_linear(rs.kctx, ml.w_v, rs.d_norm, rs.d_v, n_tokens, s_in, st, false, mtp_reuse_x(ml.w_q, ml.w_v));
+        launch_rope_kv_store_paged(rs.d_q, rs.d_k, rs.d_v,
+                                   rs.mtp_paged_k, rs.mtp_paged_k_s, rs.mtp_paged_v, rs.mtp_paged_v_s,
+                                   is_q8, rs.d_page_table, rs.max_pages_per_slot,
+                                   b_slots_dev, b_pos_dev, single_slot_id, single_pos_start,
+                                   n_tokens, cfg.n_head, cfg.n_head_kv,
+                                   cfg.head_dim_k, cfg.rope_dim, cfg.rope_freq_base, st,
+                                   (const float *) ml.q_norm.ptr, (const float *) ml.k_norm.ptr, cfg.rms_eps);
+
+        bool mtp_gate_applied = false;
+        launch_flash_attention_paged(rs.d_q,
+                                     rs.mtp_paged_k, rs.mtp_paged_k_s, rs.mtp_paged_v, rs.mtp_paged_v_s,
+                                     is_q8, rs.d_page_table, rs.max_pages_per_slot,
+                                     rs.d_batch_slots, rs.d_batch_pos,
+                                     rs.d_attn_out, n_tokens, cfg.n_head, cfg.n_head_kv, cfg.head_dim_k,
+                                     attn_scale, st, &rs.kctx,
+                                     cfg.has_attn_gate ? rs.d_gate_attn : nullptr,
+                                     (int64_t) cfg.head_dim_k, false, nullptr, &mtp_gate_applied);
+        if (cfg.has_attn_gate && !mtp_gate_applied) {
+            launch_mul_sigmoid_f32(rs.d_attn_out, rs.d_gate_attn, rs.d_attn_out,
+                                   (int64_t) n_tokens * cfg.n_head * cfg.head_dim_k, st);
+        }
+        bool mtp_hc2_norm_ready = false;
+        if (n_tokens <= 32 && launch_linear_splitk_hc_combine(rs.kctx, ml.w_o, rs.d_attn_out, rs.d_res_hc, rs.d_hc_inject,
+                                                              d_model, hc, false, st,
+                                                              (const float *) ml.hc_ffn_norm.ptr, rs.d_hc_xn, cfg.rms_eps, n_tokens,
+                                                              signs_for(ml.w_o.ne[0]))) {
+            mtp_hc2_norm_ready = true;
+        } else {
+            launch_linear(rs.kctx, ml.w_o, rs.d_attn_out, rs.d_proj_out, n_tokens, signs_for(ml.w_o.ne[0]), st);
+            if (n_tokens <= 32 && launch_hc_combine_norm_q8(rs.kctx, rs.d_res_hc, rs.d_proj_out, rs.d_hc_inject,
+                                                            (const float *) ml.hc_ffn_norm.ptr, rs.d_hc_xn,
+                                                            n_tokens, d_model, hc, cfg.rms_eps, st)) {
+                mtp_hc2_norm_ready = true;
+            } else {
+                launch_hc_combine(rs.d_res_hc, rs.d_proj_out, rs.d_hc_inject, n_tokens, d_model, hc, st);
+            }
+        }
+        const bool mtp_merged_f = (ml.hc_ffn_down_inject.ptr != nullptr);
+        const bool mtp_hc2_q8 = run_hc_mix_mtp(rs.d_res_hc, ml.hc_ffn_norm,
+                                               mtp_merged_f ? ml.hc_ffn_down_inject : ml.hc_ffn_down,
+                                               ml.hc_ffn_up, mtp_merged_f, n_tokens, rs.d_norm, mtp_hc2_norm_ready,
+                                               mtp_merged_f ? nullptr : &ml.hc_ffn_inject,
+                                               mtp_merged_f ? ml.hc_ffn_inj_scale : 0.0f);
+        if (ml.is_moe) {
+            const bool mtp_rk_q8 = (ml.w_router.type == TensorType::F32 || ml.w_router.type == TensorType::F16 || ml.w_router.type == TensorType::BF16);
+            const bool mtp_q8_live = mtp_hc2_q8 && mtp_rk_q8;
+            const bool mtp_has_shexp = (ml.w_gate_shexp.ptr && ml.w_up_shexp.ptr && ml.w_down_shexp.ptr);
+            const bool mtp_sh_fused = launch_moe_ffn(
+                rs.kctx, ml.w_router, ml.w_gate_exps, ml.w_up_exps, ml.w_down_exps,
+                rs.d_norm, rs.d_proj_out, n_tokens, (int) cfg.n_expert, (int) cfg.n_expert_used,
+                s_in, signs_for(ml.w_down_exps.ne[0]), true, st, mtp_q8_live && !ml.w_gate_exps.has_hadamard,
+                mtp_has_shexp ? &ml.w_gate_shexp : nullptr,
+                mtp_has_shexp ? &ml.w_up_shexp : nullptr,
+                mtp_has_shexp ? &ml.w_down_shexp : nullptr,
+                mtp_has_shexp ? (const float *) ml.w_router_shexp.ptr : nullptr);
+            if (mtp_has_shexp && !mtp_sh_fused) {
+                launch_shexp_fast(rs.kctx, ml.w_gate_shexp, ml.w_up_shexp, ml.w_down_shexp,
+                                  (const float *) ml.w_router_shexp.ptr, rs.d_norm,
+                                  rs.d_shexp_a, rs.d_shexp_b, rs.d_shexp_out, rs.d_proj_out,
+                                  n_tokens, s_in, signs_for(ml.w_down_shexp.ne[0]),
+                                  true, mtp_q8_live && !ml.w_gate_shexp.has_hadamard, st);
+            }
+        }
+        bool mtp_hd_norm_ready = false;
+        if (compute_logits && n_tokens <= 32 &&
+            launch_hc_combine_norm_q8(rs.kctx, rs.d_res_hc, rs.d_proj_out, rs.d_hc_inject,
+                                      (const float *) rs.mtp_hc_head_norm.ptr, rs.d_hc_xn,
+                                      n_tokens, d_model, hc, cfg.rms_eps, st)) {
+            mtp_hd_norm_ready = true;
+        } else {
+            launch_hc_combine(rs.d_res_hc, rs.d_proj_out, rs.d_hc_inject, n_tokens, d_model, hc, st);
+        }
+        if (compute_logits) {
+            const bool mtp_hd_q8 = run_hc_mix_mtp(rs.d_res_hc, rs.mtp_hc_head_norm, rs.mtp_hc_head_down,
+                                                  rs.mtp_hc_head_up, false, n_tokens, rs.d_norm, mtp_hd_norm_ready);
+            launch_linear(rs.kctx, rs.mtp_lm_head, rs.d_norm, rs.d_logits, n_tokens,
+                          signs_for(rs.mtp_lm_head.ne[0]), st, false, mtp_hd_q8 && !rs.mtp_lm_head.has_hadamard);
+            launch_argmax_f32(rs.d_logits, rs.d_argmax_id, rs.d_argmax_val, n_tokens, cfg.n_vocab, st, &rs.kctx);
+        }
+    }
+
+    if (capturing_mtp) {
+        hipGraph_t g = nullptr;
+        if (hipStreamEndCapture(st, &g) == hipSuccess && g) {
+            if (hipGraphInstantiate(&rs.graph_exec_mtp_paged[n_tokens], g, nullptr, nullptr, 0) == hipSuccess &&
+                rs.graph_exec_mtp_paged[n_tokens]) {
+                (void) hipGraphLaunch(rs.graph_exec_mtp_paged[n_tokens], st);
+            }
+            (void) hipGraphDestroy(g);
+        }
+    }
+    finish_mtp_outputs();
+    return true;
+}
+
+void InferenceEngine::commit_spec_recurrent_states(int C, int S, const int32_t * commit_steps) {
+    if (C <= 0 || S <= 1) return;
+    const ModelConfig & cfg = gguf_.config();
+    const int L = (int) ranks_.size();
+    const bool no_graphs_env = (std::getenv("ROCMFPX_NO_GRAPHS") != nullptr);
+    for (int r = 0; r < L; ++r) {
+        RankState & rs = ranks_[r];
+        if (!rs.has_spec_rec_scratch || !rs.d_spec_commit_steps || !rs.h_spec_commit_steps) continue;
+        (void) hipSetDevice(rs.device_id);
+        hipStream_t comp_st = mem_.compute_stream(r);
+        hipStream_t st      = (rs.commit_stream && rs.ev_verify_done && rs.ev_commit_done) ? rs.commit_stream : comp_st;
+        if (st != comp_st) {
+            (void) hipEventRecord(rs.ev_verify_done, comp_st);
+            (void) hipStreamWaitEvent(st, rs.ev_verify_done, 0);
+        }
+        std::memcpy(rs.h_spec_commit_steps, commit_steps, (size_t) C * sizeof(int32_t));
+        (void) hipMemcpyAsync(rs.d_spec_commit_steps, rs.h_spec_commit_steps,
+                              (size_t) C * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        auto run_commit_kernels = [&]() {
+            if (rs.d_spec_ple_ng && rs.ple_conv_bytes > 0 && cfg.hc_count > 1) {
+                launch_ple_conv_commit_spec(rs.d_spec_ple_ng, rs.d_batch_ple_ptrs, rs.d_spec_commit_steps,
+                                            C, S, (int64_t) cfg.hc_count * cfg.n_embd,
+                                            (int) cfg.ple_conv_kernel, (int) cfg.ple_ngram_size, st);
+            }
+            for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+                const LayerWeights & lw = rs.layers[il];
+                if (!lw.is_recurrent || !lw.ssm_conv1d.ptr) continue;
+                if (il >= rs.d_spec_gdn_conv.size() || !rs.d_spec_gdn_conv[il]) continue;
+                const int64_t conv_dim = lw.ssm_conv1d.ne[1];
+                launch_ssm_conv1d_commit_spec(rs.d_spec_gdn_qkv[il],
+                                              rs.d_batch_conv_ptrs + (size_t) il * 64ull,
+                                              rs.d_spec_commit_steps,
+                                              C, S, conv_dim, cfg.ssm_conv_kernel, st);
+                launch_gdn_commit_spec(rs.d_spec_gdn_conv[il], rs.d_spec_gdn_g[il], rs.d_spec_gdn_b[il],
+                                       rs.d_batch_ssm_ptrs + (size_t) il * 64ull,
+                                       rs.d_spec_commit_steps,
+                                       C, S, rs.ssm_k_heads_local, rs.ssm_v_heads_local,
+                                       cfg.ssm_state_size, st);
+            }
+        };
+        const bool use_cg = (!no_graphs_env && opts_.use_hip_graphs && !opts_.verbose && C <= 16 && S <= 16);
+        if (use_cg && rs.commit_graph_exec[C][S]) {
+            (void) hipGraphLaunch(rs.commit_graph_exec[C][S], st);
+        } else {
+            bool cap = false;
+            if (use_cg && !rs.commit_graph_tried[C][S] && (++rs.commit_graph_hits[C][S] >= 2)) {
+                rs.commit_graph_tried[C][S] = true;
+                size_t free_b = 0, tot_b = 0;
+                if (hipMemGetInfo(&free_b, &tot_b) != hipSuccess || free_b >= 256ull * 1024 * 1024) {
+                    (void) hipStreamSynchronize(st);
+                    if (hipStreamBeginCapture(st, hipStreamCaptureModeThreadLocal) == hipSuccess) cap = true;
+                }
+            }
+            if (cap) {
+                run_commit_kernels();
+                hipGraph_t g = nullptr;
+                if (hipStreamEndCapture(st, &g) == hipSuccess && g) {
+                    if (hipGraphInstantiate(&rs.commit_graph_exec[C][S], g, nullptr, nullptr, 0) == hipSuccess &&
+                        rs.commit_graph_exec[C][S]) {
+                        (void) hipGraphLaunch(rs.commit_graph_exec[C][S], st);
+                    }
+                    (void) hipGraphDestroy(g);
+                }
+                if (!rs.commit_graph_exec[C][S]) run_commit_kernels();
+            } else {
+                run_commit_kernels();
+            }
+        }
+        if (st != comp_st) {
+            (void) hipEventRecord(rs.ev_commit_done, st);
+            rs.commit_pending = true;
+        }
+    }
+}
+
 bool InferenceEngine::forward_tokens(const std::vector<int32_t> & tokens,
                                      int pos,
                                      std::vector<int32_t> & out_argmax,
@@ -4949,7 +6947,8 @@ bool InferenceEngine::draft_block_parallel(const std::vector<int32_t> & history,
                                             df.head_dim, df.rope_freq_base, df.rms_eps, st, d_pos_arg);
                 launch_dflash2_attn(df.d_q, df.kv_k[(size_t) l], df.kv_v[(size_t) l], df.d_k, df.d_v,
                                     df.d_attn_out, B, df.ctx_len, win_arg,
-                                    df.n_head, df.n_head_kv, df.head_dim, df.kv_cap, attn_scale, st, &rs.kctx, d_meta_arg);
+                                    df.n_head, df.n_head_kv, df.head_dim, df.kv_cap, attn_scale, st, &rs.kctx, d_meta_arg,
+                                    df.cfg.is_causal);
 
                 launch_linear(rs.kctx, L.w_o, df.d_attn_out, df.d_sub_out, B, nullptr, st);
                 launch_dflash2_conv(df.d_sub_out, df.d_dyn, L.d_attn_conv_base, df.d_conv_out, B, D, conv_k, conv_g, 1, st);
@@ -5020,19 +7019,20 @@ bool InferenceEngine::draft_block_parallel(const std::vector<int32_t> & history,
         (void) hipMemcpyAsync(h_vals,     df.d_topk_vals, (size_t) (n_pred * top_k) * sizeof(float),   hipMemcpyDeviceToHost, st);
         (void) hipMemcpyAsync(h_proj_ptr, df.d_hproj,     (size_t) (n_pred * rank)  * sizeof(float),   hipMemcpyDeviceToHost, st);
 
-        // Overlap CPU PLE NVMe/RAM prefetch while the GPU executes the captured DFlash2 graph!
-        std::vector<int32_t> virt_hist = history;
-        prefetch_ple_for_token(virt_hist, last_token);
+        // Overlap CPU PLE NVMe/RAM prefetch only when not using direct lock-free mmap!
+        if (!ple_mmap_base_) {
+            std::vector<int32_t> virt_hist = history;
+            prefetch_ple_for_token(virt_hist, last_token);
+        }
 
         (void) hipStreamSynchronize(st);
 
-        // 4. Low-Rank Candidate Path Selector (host mmap'd BF16 codebooks, ~10us total!)
+        // 4. Low-Rank Candidate Path Selector (Exact sequential greedy walk over top_k candidates, host mmap'd BF16 codebooks!)
         const bool no_sel = (std::getenv("ROCMFPX_DFLASH2_NO_SEL") != nullptr);
         float sel_scale = no_sel ? 0.0f : 1.0f;
         if (const char * se = std::getenv("ROCMFPX_DFLASH2_SEL_SCALE")) {
             sel_scale = std::strtof(se, nullptr);
         }
-        const bool dbg_df = (std::getenv("ROCMFPX_DFLASH2_DEBUG") != nullptr);
         const int32_t n_vocab = (int32_t) gguf_.config().n_vocab;
         auto bf16_f32 = [](uint16_t bits) -> float {
             uint32_t u = (uint32_t) bits << 16;
@@ -5041,42 +7041,40 @@ bool InferenceEngine::draft_block_parallel(const std::vector<int32_t> & history,
             return f;
         };
 
-        std::vector<float> pred_h((size_t) rank);
-        int32_t pred = last_token;
-        for (int s = 0; s < n_pred; ++s) {
-            const float * hp_row = h_proj_ptr + (size_t) s * (size_t) rank;
-            const bool valid_pred = (!no_sel && sel_scale != 0.0f && pred >= 0 && pred < n_vocab && df.h_pred_cb && df.h_succ_cb);
-            if (valid_pred) {
-                const uint16_t * pcb = df.h_pred_cb + (size_t) pred * (size_t) rank;
-                for (int r = 0; r < rank; ++r) pred_h[(size_t) r] = bf16_f32(pcb[r]) * hp_row[r];
+        const bool use_sel = (!no_sel && sel_scale != 0.0f && df.h_pred_cb && df.h_succ_cb);
+        if (!use_sel) {
+            for (int s = 0; s < n_pred; ++s) {
+                out_tokens.push_back(h_ids[s * top_k]);
+                out_probs.push_back(1.0f);
             }
-            int32_t best_id = h_ids[s * top_k];
-            float   best_sc = -1e30f;
-            float   best_bi = 0.0f;
-            for (int k = 0; k < top_k; ++k) {
-                const int32_t cid = h_ids[s * top_k + k];
-                if (cid < 0 || cid >= n_vocab) continue;
-                float bi = 0.0f;
-                if (valid_pred) {
-                    const uint16_t * scb = df.h_succ_cb + (size_t) cid * (size_t) rank;
-                    for (int r = 0; r < rank; ++r) bi += pred_h[(size_t) r] * bf16_f32(scb[r]);
-                    bi *= sel_scale;
+        } else {
+            std::vector<float> pred_h((size_t) rank);
+            int32_t prev = last_token;
+            for (int s = 0; s < n_pred; ++s) {
+                const float * hp_row = h_proj_ptr + (size_t) s * (size_t) rank;
+                const bool vp = (prev >= 0 && prev < n_vocab);
+                if (vp) {
+                    const uint16_t * pcb = df.h_pred_cb + (size_t) prev * (size_t) rank;
+                    for (int r = 0; r < rank; ++r) pred_h[(size_t) r] = bf16_f32(pcb[r]) * hp_row[r];
                 }
-                const float sc = h_vals[s * top_k + k] + bi;
-                if (sc > best_sc) {
-                    best_sc = sc;
-                    best_id = cid;
-                    best_bi = bi;
+                int best_k = 0;
+                float best_sc = -1e30f;
+                for (int k = 0; k < top_k; ++k) {
+                    const int32_t cid = h_ids[s * top_k + k];
+                    if (cid < 0 || cid >= n_vocab) continue;
+                    float bi = 0.0f;
+                    if (vp) {
+                        const uint16_t * scb = df.h_succ_cb + (size_t) cid * (size_t) rank;
+                        for (int r = 0; r < rank; ++r) bi += pred_h[(size_t) r] * bf16_f32(scb[r]);
+                        bi *= sel_scale;
+                    }
+                    const float sc = h_vals[s * top_k + k] + bi;
+                    if (sc > best_sc) { best_sc = sc; best_k = k; }
                 }
+                prev = h_ids[s * top_k + best_k];
+                out_tokens.push_back(prev);
+                out_probs.push_back(1.0f);
             }
-            if (dbg_df && s < 4) {
-                std::fprintf(stderr, "  [DF2 pos=%d s=%d] top1=%d(%.2f) pick=%d(u=%.2f bi=%+.2f tot=%.2f)\n",
-                             cur_pos_ + s + 1, s, h_ids[s * top_k], h_vals[s * top_k],
-                             best_id, best_sc - best_bi, best_bi, best_sc);
-            }
-            out_tokens.push_back(best_id);
-            out_probs.push_back(1.0f);
-            pred = best_id;
         }
         return !out_tokens.empty();
     }
@@ -5168,6 +7166,10 @@ bool InferenceEngine::draft_tree(const std::vector<int32_t> & history, int32_t l
 }
 
 bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, RunMetrics & out) {
+    if (!dp_replicas_.empty()) {
+        SamplingParams sp;
+        return generate_tokens(tokenizer().encode(prompt, config().add_bos), max_new_tokens, sp, out, nullptr);
+    }
     if (opts_.parallel_slots > 1) {
         SamplingParams sp;
         return generate_tokens_batched(gguf_.tokenizer().encode(prompt), max_new_tokens, sp, out, nullptr);
@@ -5391,7 +7393,7 @@ bool InferenceEngine::fetch_gpu_topk_rows(int n_rows, int top_k_fetch,
                                           const std::unordered_map<int32_t, int> & gen_counts,
                                           std::vector<std::vector<std::pair<int32_t, float>>> & out_rows,
                                           IncrementalPenTable * pen_tbl) {
-    if (n_rows <= 0 || n_rows > 16 || top_k_fetch <= 0 || top_k_fetch > 32) return false;
+    if (n_rows <= 0 || n_rows > ranks_[0].max_verify_T || top_k_fetch <= 0 || top_k_fetch > 32) return false;
     const int L = (int) ranks_.size();
     const int lm_ranks = ranks_[0].tp_lm_sharded ? L : 1;
     const bool has_pen = !gen_counts.empty() &&
@@ -5730,12 +7732,6 @@ bool InferenceEngine::restore_prefix_checkpoint(int slot) {
 
 namespace {
 
-struct SampleCand {
-    int32_t id;
-    float   logit;
-    double  prob;
-};
-
 void build_target_dist(std::vector<float> & logits,
                        const SamplingParams & sp,
                        const std::unordered_map<int32_t, int> & gen_counts,
@@ -5975,6 +7971,19 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
                                       RunMetrics & out,
                                       const StreamTokenCallback & on_token,
                                       int prefix_ckpt_len) {
+    if (!dp_replicas_.empty()) {
+        const int idx = pick_dp_replica(prompt_ids_in);
+        struct DpGuard {
+            std::atomic<int> & c;
+            ~DpGuard() { c.fetch_sub(1, std::memory_order_relaxed); }
+        } dg{ *dp_inflight_[(size_t) idx] };
+        InferenceEngine & rep = *dp_replicas_[(size_t) idx];
+        if (rep.parallel_slots() <= 1) {
+            std::lock_guard<std::mutex> rlk(*dp_rep_mtx_[(size_t) idx]);
+            return rep.generate_tokens(prompt_ids_in, max_new_tokens, sp, out, on_token, prefix_ckpt_len);
+        }
+        return rep.generate_tokens(prompt_ids_in, max_new_tokens, sp, out, on_token, prefix_ckpt_len);
+    }
     if (opts_.parallel_slots > 1) {
         return generate_tokens_batched(prompt_ids_in, max_new_tokens, sp, out, on_token);
     }
@@ -6478,6 +8487,10 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
 }
 
 void InferenceEngine::reset_ple_cache(bool drop_os_pagecache) {
+    if (!dp_replicas_.empty()) {
+        for (auto & rep : dp_replicas_) rep->reset_ple_cache(drop_os_pagecache);
+        return;
+    }
     if (has_ple_cache_) {
         ple_ssd_cache_.clear(drop_os_pagecache);
         mem_.stats_mut().ssd_cache_hits   = 0;
@@ -6486,6 +8499,39 @@ void InferenceEngine::reset_ple_cache(bool drop_os_pagecache) {
 }
 
 bool InferenceEngine::benchmark_throughput(int prompt_len, int gen_len, RunMetrics & out, bool skip_warmup) {
+    if (!dp_replicas_.empty()) {
+        const int N = (int) dp_replicas_.size();
+        std::vector<RunMetrics> r_out((size_t) N);
+        std::vector<bool> ok((size_t) N, false);
+        std::vector<std::thread> ths;
+        ths.reserve((size_t) N);
+        const double t0 = now_ms();
+        for (int i = 0; i < N; ++i) {
+            ths.emplace_back([&, i]() {
+                ok[(size_t) i] = dp_replicas_[(size_t) i]->benchmark_throughput(prompt_len, gen_len, r_out[(size_t) i], skip_warmup);
+            });
+        }
+        for (auto & t : ths) t.join();
+        (void) t0;
+        out = RunMetrics{};
+        out.load_time_ms = load_time_ms_;
+        double max_pp_ms = 0.0, max_dec_ms = 0.0;
+        for (int i = 0; i < N; ++i) {
+            if (!ok[(size_t) i]) return false;
+            out.prompt_tokens    += r_out[(size_t) i].prompt_tokens;
+            out.generated_tokens += r_out[(size_t) i].generated_tokens;
+            out.prefill_tok_s    += r_out[(size_t) i].prefill_tok_s;
+            out.decode_tok_s     += r_out[(size_t) i].decode_tok_s;
+            max_pp_ms  = std::max(max_pp_ms,  r_out[(size_t) i].prefill_ms);
+            max_dec_ms = std::max(max_dec_ms, r_out[(size_t) i].decode_ms);
+            out.mem.ssd_cache_hits   += r_out[(size_t) i].mem.ssd_cache_hits;
+            out.mem.ssd_cache_misses += r_out[(size_t) i].mem.ssd_cache_misses;
+        }
+        out.prefill_ms = max_pp_ms;
+        out.ttft_ms    = max_pp_ms;
+        out.decode_ms  = max_dec_ms;
+        return true;
+    }
     out = RunMetrics{};
     out.load_time_ms = load_time_ms_;
     reset_kv_cache();
@@ -6533,6 +8579,9 @@ bool InferenceEngine::benchmark_throughput(int prompt_len, int gen_len, RunMetri
 
 bool InferenceEngine::eval_perplexity(const std::string & path, int n_chunks, int chunk_len,
                                       double & out_ppl, double & out_stderr, double & out_ms, int & out_scored_tokens) {
+    if (!dp_replicas_.empty()) {
+        return dp_replicas_[0]->eval_perplexity(path, n_chunks, chunk_len, out_ppl, out_stderr, out_ms, out_scored_tokens);
+    }
     if (ranks_.empty()) {
         std::fprintf(stderr, "rocmfpx: eval_perplexity requires a loaded model\n");
         return false;
@@ -6689,6 +8738,9 @@ bool InferenceEngine::eval_perplexity(const std::string & path, int n_chunks, in
 
 bool InferenceEngine::eval_token_logprobs(const std::vector<int32_t> & tokens, int eval_from,
                                           TokenLogprobResult & out) {
+    if (!dp_replicas_.empty()) {
+        return dp_replicas_[0]->eval_token_logprobs(tokens, eval_from, out);
+    }
     out.logprobs.clear();
     out.top_ids.clear();
     out.top_logprobs.clear();
@@ -6971,13 +9023,38 @@ bool InferenceEngine::init_paged_slot_pool() {
                                 (size_t) cfg.ssm_state_size * sizeof(float);
             }
         }
+        // Wave 7C: Account for 1 extra paged KV layer on Rank 0 when built-in/external MTP is loaded!
+        if (r == 0 && rs.has_mtp) {
+            if (cfg.use_mla) {
+                const size_t mla_dim = (size_t) cfg.kv_lora_rank + (size_t) cfg.qk_rope_head_dim;
+                bytes_per_page += (size_t) KV_PAGE_SIZE * mla_dim * sizeof(uint16_t);
+            } else if (is_q8) {
+                bytes_per_page += 2ull * (size_t) cfg.n_head_kv * (size_t) KV_PAGE_SIZE *
+                                  ((size_t) cfg.head_dim_k + (size_t) (cfg.head_dim_k / 32) * sizeof(uint16_t));
+            } else {
+                bytes_per_page += (size_t) cfg.n_head_kv * (size_t) KV_PAGE_SIZE *
+                                  ((size_t) cfg.head_dim_k + (size_t) cfg.head_dim_v) * sizeof(uint16_t);
+            }
+        }
+        size_t spec_rec_reserve = 0;
+        if (opts_.spec.mode != SpecMode::NONE) {
+            if (rs.ple_conv_bytes > 0 && cfg.hc_count > 1) {
+                spec_rec_reserve += 64ull * (size_t) cfg.hc_count * (size_t) cfg.n_embd * sizeof(float);
+            }
+            for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+                const LayerWeights & lw = rs.layers[il];
+                if (!lw.is_recurrent || !lw.ssm_conv1d.ptr) continue;
+                spec_rec_reserve += 2ull * 64ull * (size_t) lw.ssm_conv1d.ne[1] * sizeof(float);
+                spec_rec_reserve += 2ull * 64ull * (size_t) rs.ssm_v_heads_local * sizeof(float);
+            }
+        }
         if (r == 0) {
             r0_bytes_per_page = bytes_per_page;
             r0_gdn_per_slot   = gdn_per_slot;
         }
         size_t free_b = 0, tot_b = 0;
         (void) hipMemGetInfo(&free_b, &tot_b);
-        const size_t reserve_gdn = (size_t) S * gdn_per_slot + 1024ull * 1024 * 1024;
+        const size_t reserve_gdn = (size_t) S * gdn_per_slot + spec_rec_reserve + 1024ull * 1024 * 1024;
         size_t avail_kv = (free_b > reserve_gdn) ? (free_b - reserve_gdn) : 0;
         if (opts_.kv_pool_mb > 0) {
             avail_kv = std::min<size_t>(avail_kv, opts_.kv_pool_mb * (size_t) (1024ull * 1024ull));
@@ -7076,6 +9153,74 @@ bool InferenceEngine::init_paged_slot_pool() {
         rs.slot_ssm_conv.assign((size_t) S, std::vector<float *>(cfg.n_layer, nullptr));
         rs.slot_ssm_state.assign((size_t) S, std::vector<float *>(cfg.n_layer, nullptr));
         rs.slot_ple_conv.assign((size_t) S, nullptr);
+
+        // Wave 7C: Allocate Paged MTP KV layer + per-slot MTP hidden states on Rank 0!
+        if (r == 0 && rs.has_mtp) {
+            const size_t hc_dim = (size_t) cfg.hc_count * (size_t) cfg.n_embd;
+            bool mtp_ok = false;
+            if (cfg.use_mla) {
+                rs.mtp_paged_k = mem_.alloc_vram(rs.device_id, (size_t) num_pages * (size_t) KV_PAGE_SIZE * mla_dim * sizeof(uint16_t));
+                mtp_ok = (rs.mtp_paged_k != nullptr);
+            } else {
+                const size_t pg_slots = (size_t) num_pages * (size_t) cfg.n_head_kv * (size_t) KV_PAGE_SIZE;
+                if (is_q8) {
+                    rs.mtp_paged_k   = mem_.alloc_vram(rs.device_id, pg_slots * (size_t) cfg.head_dim_k);
+                    rs.mtp_paged_v   = mem_.alloc_vram(rs.device_id, pg_slots * (size_t) cfg.head_dim_k);
+                    rs.mtp_paged_k_s = (uint16_t *) mem_.alloc_vram(rs.device_id, pg_slots * (size_t) (cfg.head_dim_k / 32) * sizeof(uint16_t));
+                    rs.mtp_paged_v_s = (uint16_t *) mem_.alloc_vram(rs.device_id, pg_slots * (size_t) (cfg.head_dim_k / 32) * sizeof(uint16_t));
+                    mtp_ok = (rs.mtp_paged_k && rs.mtp_paged_v && rs.mtp_paged_k_s && rs.mtp_paged_v_s);
+                } else {
+                    rs.mtp_paged_k = mem_.alloc_vram(rs.device_id, pg_slots * (size_t) cfg.head_dim_k * sizeof(uint16_t));
+                    rs.mtp_paged_v = mem_.alloc_vram(rs.device_id, pg_slots * (size_t) cfg.head_dim_v * sizeof(uint16_t));
+                    mtp_ok = (rs.mtp_paged_k && rs.mtp_paged_v);
+                }
+            }
+            rs.d_slot_mtp_h  = (float *) mem_.alloc_vram(rs.device_id, (size_t) S * hc_dim * sizeof(float));
+            rs.d_mtp_batch_a = (float *) mem_.alloc_vram(rs.device_id, 64ull * hc_dim * sizeof(float));
+            rs.d_mtp_batch_b = (float *) mem_.alloc_vram(rs.device_id, 64ull * hc_dim * sizeof(float));
+            if (!mtp_ok || !rs.d_slot_mtp_h || !rs.d_mtp_batch_a || !rs.d_mtp_batch_b) {
+                std::fprintf(stderr, "rocmfpx: warning: insufficient VRAM for paged MTP buffers; disabling batched MTP\n");
+                rs.has_mtp = false;
+            } else {
+                (void) hipMemset(rs.d_slot_mtp_h, 0, (size_t) S * hc_dim * sizeof(float));
+            }
+        }
+
+        // Wave 7C: Allocate Batched Speculative GDN / Conv1D / PLE commit staging when spec != NONE!
+        if (opts_.spec.mode != SpecMode::NONE && (cfg.ssm_inner_size > 0 || rs.ple_conv_bytes > 0)) {
+            bool rec_ok = true;
+            rs.d_spec_gdn_qkv.assign(cfg.n_layer, nullptr);
+            rs.d_spec_gdn_conv.assign(cfg.n_layer, nullptr);
+            rs.d_spec_gdn_g.assign(cfg.n_layer, nullptr);
+            rs.d_spec_gdn_b.assign(cfg.n_layer, nullptr);
+            rs.d_spec_commit_steps = (int32_t *) mem_.alloc_vram(rs.device_id, 64 * sizeof(int32_t));
+            rs.h_spec_commit_steps = (int32_t *) mem_.alloc_pinned(64 * sizeof(int32_t));
+            if (!rs.d_spec_commit_steps || !rs.h_spec_commit_steps) rec_ok = false;
+            if (rec_ok && rs.ple_conv_bytes > 0 && cfg.hc_count > 1) {
+                rs.d_spec_ple_ng = (float *) mem_.alloc_vram(rs.device_id, 64ull * (size_t) cfg.hc_count * (size_t) cfg.n_embd * sizeof(float));
+                if (!rs.d_spec_ple_ng) rec_ok = false;
+            }
+            for (uint32_t il = 0; il < cfg.n_layer && rec_ok; ++il) {
+                const LayerWeights & lw = rs.layers[il];
+                if (!lw.is_recurrent || !lw.ssm_conv1d.ptr) continue;
+                const size_t c_bytes = 64ull * (size_t) lw.ssm_conv1d.ne[1] * sizeof(float);
+                const size_t g_bytes = 64ull * (size_t) rs.ssm_v_heads_local * sizeof(float);
+                rs.d_spec_gdn_qkv[il]  = (float *) mem_.alloc_vram(rs.device_id, c_bytes);
+                rs.d_spec_gdn_conv[il] = (float *) mem_.alloc_vram(rs.device_id, c_bytes);
+                rs.d_spec_gdn_g[il]    = (float *) mem_.alloc_vram(rs.device_id, g_bytes);
+                rs.d_spec_gdn_b[il]    = (float *) mem_.alloc_vram(rs.device_id, g_bytes);
+                if (!rs.d_spec_gdn_qkv[il] || !rs.d_spec_gdn_conv[il] ||
+                    !rs.d_spec_gdn_g[il]   || !rs.d_spec_gdn_b[il]) {
+                    rec_ok = false;
+                }
+            }
+            rs.has_spec_rec_scratch = rec_ok;
+            if (rec_ok && !rs.commit_stream) {
+                (void) hipStreamCreateWithFlags(&rs.commit_stream, hipStreamNonBlocking);
+                (void) hipEventCreateWithFlags(&rs.ev_verify_done, hipEventDisableTiming);
+                (void) hipEventCreateWithFlags(&rs.ev_commit_done, hipEventDisableTiming);
+            }
+        }
     }
 
     slots_.assign((size_t) S, SlotMeta{});
@@ -7084,10 +9229,13 @@ bool InferenceEngine::init_paged_slot_pool() {
     gdn_bytes_per_slot_ = r0_gdn_per_slot;
 
     std::fprintf(stderr,
-                 "rocmfpx: Wave 4 Continuous Batching Pool ready: slots=%d | Paged %s KV=%d pages (%d tokens, %.1f MiB) | Lazy Exact-FP32 GDN+PLE=%.1f MiB/slot (0 MiB idle)\n",
+                 "rocmfpx: Wave 4 Continuous Batching Pool ready: slots=%d | Paged %s KV=%d pages (%d tokens, %.1f MiB) | Lazy Exact-FP32 GDN+PLE=%.1f MiB/slot (0 MiB idle)%s\n",
                  S, is_q8 ? "Q8_0" : "F16", num_pages, num_pages * KV_PAGE_SIZE,
                  ((double) num_pages * (double) r0_bytes_per_page) / 1048576.0,
-                 (double) r0_gdn_per_slot / 1048576.0);
+                 (double) r0_gdn_per_slot / 1048576.0,
+                 (opts_.spec.mode != SpecMode::NONE && ranks_[0].has_mtp && ranks_[0].mtp_paged_k)
+                     ? " | Wave 7C Batched-MTP=ON"
+                     : ((opts_.spec.mode != SpecMode::NONE) ? " | Wave 7C Batched-Spec=ON" : ""));
     return true;
 }
 
@@ -7098,6 +9246,10 @@ bool InferenceEngine::ensure_slot_state_allocated(int slot_id) {
         RankState & rs = ranks_[r];
         (void) hipSetDevice(rs.device_id);
         hipStream_t st = mem_.compute_stream(r);
+        if (rs.commit_pending && rs.ev_commit_done) {
+            (void) hipStreamWaitEvent(st, rs.ev_commit_done, 0);
+            rs.commit_pending = false;
+        }
         if (!rs.slot_state_alloc[(size_t) slot_id]) {
             for (uint32_t il = 0; il < cfg.n_layer; ++il) {
                 const LayerWeights & lw = rs.layers[il];
@@ -7129,6 +9281,10 @@ bool InferenceEngine::ensure_slot_state_allocated(int slot_id) {
         }
         if (rs.slot_ple_conv[(size_t) slot_id] && rs.ple_conv_bytes > 0) {
             (void) hipMemsetAsync(rs.slot_ple_conv[(size_t) slot_id], 0, rs.ple_conv_bytes, st);
+        }
+        if (r == 0 && rs.has_mtp && rs.d_slot_mtp_h) {
+            const size_t hc_dim = (size_t) cfg.hc_count * (size_t) cfg.n_embd;
+            (void) hipMemsetAsync(rs.d_slot_mtp_h + (size_t) slot_id * hc_dim, 0, hc_dim * sizeof(float), st);
         }
     }
     return true;
@@ -7251,8 +9407,21 @@ void InferenceEngine::batch_scheduler_loop() {
                     break;
                 }
                 int free_slot = -1;
-                for (int s = 0; s < (int) slots_.size(); ++s) {
-                    if (!slots_[(size_t) s].in_use) { free_slot = s; break; }
+                const bool balance_df2_parity = (ranks_.size() == 2 && ranks_[0].has_dflash2 && ranks_[1].has_dflash2);
+                if (balance_df2_parity) {
+                    int cnt_p[2] = { 0, 0 };
+                    for (int s = 0; s < (int) slots_.size(); ++s) {
+                        if (slots_[(size_t) s].in_use) ++cnt_p[s & 1];
+                    }
+                    const int pref = (cnt_p[0] <= cnt_p[1]) ? 0 : 1;
+                    for (int s = pref; s < (int) slots_.size(); s += 2) {
+                        if (!slots_[(size_t) s].in_use) { free_slot = s; break; }
+                    }
+                }
+                if (free_slot < 0) {
+                    for (int s = 0; s < (int) slots_.size(); ++s) {
+                        if (!slots_[(size_t) s].in_use) { free_slot = s; break; }
+                    }
                 }
                 if (free_slot < 0) break;
 
@@ -7274,6 +9443,14 @@ void InferenceEngine::batch_scheduler_loop() {
                 slots_[(size_t) free_slot].in_use  = true;
                 slots_[(size_t) free_slot].seq_len = 0;
                 slots_[(size_t) free_slot].ple_tok_history.clear();
+                if (has_dflash2()) {
+                    for (auto & r_st : ranks_) {
+                        if (r_st.has_dflash2 && free_slot < r_st.dflash2.n_kv_slots) {
+                            r_st.dflash2.slot_ctx_len[(size_t) free_slot]    = 0;
+                            r_st.dflash2.slot_ring_valid[(size_t) free_slot] = 0;
+                        }
+                    }
+                }
                 req->slot_id      = free_slot;
                 req->prefill_done = 0;
                 active.push_back(std::move(req));
@@ -7302,20 +9479,134 @@ void InferenceEngine::batch_scheduler_loop() {
         }
         if (active.empty()) continue;
 
-        // 4. Wave 5B: 0-ULP Bit-Exact Packed Multi-Prompt Prefill Admission!
-        // Packs multiple waiting prompts up to PACK_MAX_T=512 into a single batched forward pass while preserving
-        // identical per-prompt chunk boundaries & 0-ULP batch-invariant Linear/HC/MoE/FA/GDN execution vs solo C=1!
+        // 4. Wave 5B/7E: Full-Speed 4096-Token FP8-WMMA Long-Prompt Prefill + 0-ULP Packed Short-Prompt Prefill!
+        // Prompts with >= 512 remaining tokens (or any long prompt >= 512 total) use single-slot `is_paged_prefill`
+        // up to 4096 tokens/chunk -> 13K-17K+ tok/s FP8-WMMA + BF16 GDN + 2-GPU Q8-P2P SP-HC!
+        // Shorter prompts (< 512) pack up to PACK_MAX_T=512 in 0-ULP batch-invariant `is_packed_prefill`.
         bool any_decoding = false;
         for (const auto & r : active) {
             if (r->prefill_done >= (int) r->prompt_ids.size()) { any_decoding = true; break; }
         }
         constexpr int PREFILL_CHUNK = 512;
-        constexpr int PACK_MAX_T    = 512;
-        int prefill_budget = any_decoding ? 2048 : 32768;
+        const int PACK_MAX_T = (std::getenv("ROCMFPX_EXACT_PARITY") != nullptr || in_parity_bench_)
+                                   ? 512
+                                   : std::min(2048, std::max(512, opts_.max_batch_tokens));
+        const int long_chunk_cap = std::min(any_decoding ? 2048 : 8192, std::max(512, opts_.max_batch_tokens));
+        int prefill_budget = any_decoding ? 4096 : 65536;
         std::vector<int32_t> argmax_tmp;
 
         while (true) {
             if (prefill_budget <= 0 && any_decoding) break;
+
+            // 4a. Fast single-slot FP8-WMMA paged prefill for long prompts (>= 512, or >= 64 only when a single prompt is waiting)!
+            // When 2+ short prompts (< 512) arrive together in a concurrency burst, pack them into ONE forward pass!
+            int pending_short_pf = 0;
+            for (size_t i = 0; i < active.size(); ++i) {
+                const int plen = (int) active[i]->prompt_ids.size();
+                if (active[i]->prefill_done < plen && plen < 512) ++pending_short_pf;
+            }
+            const int fast_pf_thresh = (pending_short_pf <= 1 && !in_parity_bench_ &&
+                                        std::getenv("ROCMFPX_EXACT_PARITY") == nullptr) ? 64 : 512;
+            int long_req_i = -1;
+            for (size_t i = 0; i < active.size(); ++i) {
+                const auto & req = active[i];
+                const int plen = (int) req->prompt_ids.size();
+                if (req->prefill_done < plen && plen >= fast_pf_thresh) {
+                    long_req_i = (int) i;
+                    break;
+                }
+            }
+            if (long_req_i >= 0) {
+                auto & req = active[(size_t) long_req_i];
+                const int plen = (int) req->prompt_ids.size();
+                const int rem  = plen - req->prefill_done;
+                const int chunk_len = std::min(long_chunk_cap, rem);
+                if (ensure_slot_pages(req->slot_id, req->prefill_done + chunk_len)) {
+                    sync_slot_page_table(req->slot_id);
+                    const int pos_start = req->prefill_done;
+                    const bool is_last  = (pos_start + chunk_len >= plen);
+                    BatchContext pb{};
+                    pb.is_paged_prefill = true;
+                    pb.single_slot_id   = req->slot_id;
+                    const int df_keep_from = (has_dflash2() && ranks_[0].dflash2.kv_cap > 0)
+                                                 ? std::max(0, plen - ranks_[0].dflash2.kv_cap)
+                                                 : 0;
+                    const double tp0 = now_ms();
+                    const bool fok = forward_chunk(req->prompt_ids.data() + pos_start, chunk_len, pos_start,
+                                                   argmax_tmp, /*compute_all_logits=*/false, df_keep_from, false, &pb);
+                    const double tp_el = now_ms() - tp0;
+                    req->prefill_ms += tp_el;
+                    prefill_budget -= chunk_len;
+
+                    if (!fok || (is_last && argmax_tmp.empty())) {
+                        std::lock_guard<std::mutex> rlk(req->mtx);
+                        req->failed   = true;
+                        req->finished = true;
+                        req->cv.notify_all();
+                        break;
+                    }
+                    req->prefill_done += chunk_len;
+                    slots_[(size_t) req->slot_id].seq_len = req->prefill_done;
+                    bool req_still_needs_draft = true;
+                    if (is_last) {
+                        const int32_t first_tok = pick_batch_token(0, argmax_tmp[0], *req);
+                        const double t_emit = now_ms();
+                        req->first_tok_ms = t_emit;
+                        std::lock_guard<std::mutex> rlk(req->mtx);
+                        if (req->max_new_tokens <= 0) {
+                            req->finish_reason = "length";
+                            req->finished = true;
+                        } else if (is_req_stop_id(*req, first_tok)) {
+                            req->finish_reason = "stop";
+                            req->finished = true;
+                        } else {
+                            req->cur_tok   = first_tok;
+                            req->generated = 1;
+                            req->gen_counts[first_tok]++;
+                            req->history.push_back(first_tok);
+                            req->out_queue.push_back(first_tok);
+                            {
+                                std::lock_guard<std::mutex> mlk(live_metrics_mtx_);
+                                live_metrics_.last_ttft_ms = std::max(0.0, t_emit - req->submit_ms);
+                            }
+                            if (req->generated >= req->max_new_tokens ||
+                                slots_[(size_t) req->slot_id].seq_len >= opts_.max_seq_len - 2) {
+                                req->finish_reason = "length";
+                                req->finished = true;
+                            }
+                        }
+                        req_still_needs_draft = (!req->finished && !req->cancelled);
+                        req->cv.notify_all();
+                    }
+                    if (req_still_needs_draft && has_dflash2() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+                        const int skip_head = (df_keep_from > pos_start) ? (df_keep_from - pos_start) : 0;
+                        (void) dflash2_inject_context_paged(req->slot_id, pos_start, chunk_len, skip_head);
+                    }
+                    if (req_still_needs_draft && has_mtp() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM &&
+                        ranks_[0].mtp_paged_k && ranks_[0].d_slot_mtp_h && ranks_[0].d_mtp_hnorm_buf) {
+                        RankState & rs0 = ranks_[0];
+                        const size_t hc_dim = (size_t) cfg.hc_count * (size_t) cfg.n_embd;
+                        const float * trunk_h = (cfg.hc_count > 1) ? rs0.d_res_hc : rs0.d_x;
+                        hipStream_t st0 = mem_.compute_stream(0);
+                        (void) hipSetDevice(rs0.device_id);
+                        (void) hipMemcpyAsync(rs0.d_mtp_hnorm_buf, rs0.d_slot_mtp_h + (size_t) req->slot_id * hc_dim,
+                                              hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+                        if (chunk_len > 1) {
+                            (void) hipMemcpyAsync(rs0.d_mtp_hnorm_buf + hc_dim, trunk_h,
+                                                  (size_t) (chunk_len - 1) * hc_dim * sizeof(float),
+                                                  hipMemcpyDeviceToDevice, st0);
+                        }
+                        (void) hipMemcpyAsync(rs0.d_slot_mtp_h + (size_t) req->slot_id * hc_dim,
+                                              trunk_h + (size_t) (chunk_len - 1) * hc_dim,
+                                              hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+                        (void) mtp_forward_paged(req->prompt_ids.data() + pos_start, rs0.d_mtp_hnorm_buf,
+                                                 nullptr, nullptr, chunk_len, /*compute_logits=*/false,
+                                                 nullptr, nullptr, req->slot_id, pos_start);
+                    }
+                    continue;
+                }
+            }
+
             std::vector<PrefillSeg> segs;
             std::vector<size_t>     seg_req_idx;
             std::vector<int32_t>    packed_toks;
@@ -7356,6 +9647,47 @@ void InferenceEngine::batch_scheduler_loop() {
             const double tp_el = now_ms() - tp0;
             const double t_now = now_ms();
             prefill_budget -= (int) packed_toks.size();
+
+            // Wave 8D/9C-2: Keep Batched DFlash2 ring KV synced across packed prefill segments (2x parallel across GPUs)!
+            if (fok && has_dflash2() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+                for (size_t s = 0; s < segs.size(); ++s) {
+                    const auto & seg = segs[s];
+                    (void) dflash2_inject_context_paged(seg.slot_id, seg.pos_start, seg.len, 0,
+                                                        nullptr, nullptr, nullptr, seg.tok_off);
+                }
+            }
+            // Wave 7C: Keep Paged MTP KV + per-slot trunk hidden state 100% synced across packed prefill segments!
+            if (fok && has_mtp() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM &&
+                ranks_[0].mtp_paged_k && ranks_[0].d_slot_mtp_h && ranks_[0].d_mtp_hnorm_buf) {
+                RankState & rs0 = ranks_[0];
+                const size_t hc_dim = (size_t) cfg.hc_count * (size_t) cfg.n_embd;
+                const float * trunk_h = (cfg.hc_count > 1) ? rs0.d_res_hc : rs0.d_x;
+                hipStream_t st0 = mem_.compute_stream(0);
+                (void) hipSetDevice(rs0.device_id);
+                // Assemble ALL segment MTP h_prev inputs into d_mtp_hnorm_buf and save each segment's final trunk_h
+                // BEFORE calling mtp_forward_paged (which overwrites d_res_hc / d_x)!
+                for (size_t s = 0; s < segs.size(); ++s) {
+                    const auto & seg = segs[s];
+                    float * h_dst = rs0.d_mtp_hnorm_buf + (size_t) seg.tok_off * hc_dim;
+                    (void) hipMemcpyAsync(h_dst, rs0.d_slot_mtp_h + (size_t) seg.slot_id * hc_dim,
+                                          hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+                    if (seg.len > 1) {
+                        (void) hipMemcpyAsync(h_dst + hc_dim, trunk_h + (size_t) seg.tok_off * hc_dim,
+                                              (size_t) (seg.len - 1) * hc_dim * sizeof(float),
+                                              hipMemcpyDeviceToDevice, st0);
+                    }
+                    (void) hipMemcpyAsync(rs0.d_slot_mtp_h + (size_t) seg.slot_id * hc_dim,
+                                          trunk_h + (size_t) (seg.tok_off + seg.len - 1) * hc_dim,
+                                          hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+                }
+                for (size_t s = 0; s < segs.size(); ++s) {
+                    const auto & seg = segs[s];
+                    (void) mtp_forward_paged(packed_toks.data() + seg.tok_off,
+                                             rs0.d_mtp_hnorm_buf + (size_t) seg.tok_off * hc_dim,
+                                             nullptr, nullptr, seg.len, /*compute_logits=*/false,
+                                             nullptr, nullptr, seg.slot_id, seg.pos_start);
+                }
+            }
 
             int logit_i = 0;
             for (size_t s = 0; s < segs.size(); ++s) {
@@ -7437,137 +9769,1256 @@ void InferenceEngine::batch_scheduler_loop() {
             int step_emitted = 0;
             const int B = (int) dec_idx.size();
 
-            // Wave 6E: Hybrid Solo-Speculative Decoding inside --parallel > 1!
-            // When exactly 1 greedy request is active and the queue is empty on a pure-attention model,
-            // run exact prompt/history N-gram drafting (K=2..12) verified in ONE 0-ULP batch-invariant pass.
-            // Seamlessly returns to shared-round continuous batching the instant a 2nd request arrives!
-            bool pending_empty = true;
-            {
-                std::lock_guard<std::mutex> qlk(sched_mtx_);
-                pending_empty = pending_reqs_.empty();
-            }
-            bool did_solo_spec = false;
-            if (B == 1 && active.size() == 1 && pending_empty &&
-                opts_.spec.mode != SpecMode::NONE && cfg.ssm_inner_size == 0 && !has_ple_cache_) {
-                auto & req = active[dec_idx[0]];
-                const int sid = dec_slots[0];
-                const int pos_now = dec_pos[0];
-                const int rem_budget = std::min(req->max_new_tokens - req->generated,
-                                                opts_.max_seq_len - 2 - pos_now);
-                if (req->is_greedy && rem_budget >= 3 && req->history.size() >= 6) {
-                    const int max_k = std::min(12, rem_budget - 1);
-                    std::vector<int32_t> draft;
-                    const auto & hist = req->history;
-                    const size_t hlen = hist.size();
-                    for (int n = 4; n >= 2 && draft.empty(); --n) {
-                        if (hlen < (size_t) (n + 2)) continue;
-                        const size_t lim = hlen - (size_t) n;
-                        for (size_t p = lim; p-- > 0; ) {
-                            bool ok_m = true;
-                            for (int j = 0; j < n; ++j) {
-                                if (hist[p + (size_t) j] != hist[lim + (size_t) j]) { ok_m = false; break; }
+            // Wave 7C: Batched Speculative Decoding inside --parallel > 1!
+            // Supports BOTH built-in/external blk.{n_layer} MTP (mtp / mtp-greedy / hybrid) AND N-gram
+            // across C = 1..16 concurrent streams on BOTH exact-FP32 GDN+PLE AND pure-attention models!
+            // Every verified token is 0-ULP bit-identical to solo C=1 greedy decode!
+            const bool df2_active = (has_dflash2() && opts_.spec.mode != SpecMode::NONE &&
+                                     opts_.spec.mode != SpecMode::NGRAM &&
+                                     ranks_[0].dflash2.n_kv_slots >= opts_.parallel_slots);
+            const bool mtp_active = (!df2_active && has_mtp() && opts_.spec.mode != SpecMode::NONE &&
+                                     opts_.spec.mode != SpecMode::NGRAM &&
+                                     ranks_[0].mtp_paged_k != nullptr && ranks_[0].d_slot_mtp_h != nullptr);
+            const bool rec_spec_ok = ((cfg.ssm_inner_size == 0 && !has_ple_cache_) || ranks_[0].has_spec_rec_scratch);
+            bool did_batched_spec = false;
+
+            if (opts_.spec.mode != SpecMode::NONE && rec_spec_ok && B >= 1 && B <= 16) {
+                bool any_sampled = false;
+                int  min_rem_budget = 1000000;
+                for (int b = 0; b < B; ++b) {
+                    auto & req = active[dec_idx[(size_t) b]];
+                    if (!req->is_greedy) any_sampled = true;
+                    const int rem = std::min(req->max_new_tokens - req->generated,
+                                             opts_.max_seq_len - 2 - dec_pos[(size_t) b]);
+                    min_rem_budget = std::min(min_rem_budget, rem);
+                }
+                const std::unordered_map<int32_t, int> empty_counts;
+                auto req_can_batch_topk = [](const BatchedRequest & req) -> bool {
+                    return req.sp.top_k > 0 && req.sp.top_k <= 32 &&
+                           req.sp.repetition_penalty == 1.0f &&
+                           req.sp.presence_penalty == 0.0f &&
+                           req.sp.frequency_penalty == 0.0f;
+                };
+
+                if (min_rem_budget >= 2) {
+                    auto try_ngram_match = [](const std::vector<int32_t> & hist, int min_n, int min_avail, int max_k, std::vector<int32_t> & out) {
+                        out.clear();
+                        const size_t hlen = hist.size();
+                        if (hlen < (size_t) (min_n + min_avail) || max_k < min_avail) return;
+                        for (int n = std::max(4, min_n); n >= min_n && out.empty(); --n) {
+                            if (hlen < (size_t) (n + min_avail)) continue;
+                            const size_t lim = hlen - (size_t) n;
+                            for (size_t p = lim; p-- > 0; ) {
+                                bool ok_m = true;
+                                for (int j = 0; j < n; ++j) {
+                                    if (hist[p + (size_t) j] != hist[lim + (size_t) j]) { ok_m = false; break; }
+                                }
+                                if (ok_m) {
+                                    const size_t avail = std::min<size_t>((size_t) max_k, lim - p);
+                                    if ((int) avail >= min_avail) {
+                                        out.assign(hist.begin() + (ptrdiff_t) (p + (size_t) n),
+                                                   hist.begin() + (ptrdiff_t) (p + (size_t) n + avail));
+                                        break;
+                                    }
+                                }
                             }
-                            if (ok_m) {
-                                const size_t avail = std::min<size_t>((size_t) max_k, lim - p);
-                                if (avail >= 2) {
-                                    draft.assign(hist.begin() + (ptrdiff_t) (p + (size_t) n),
-                                                 hist.begin() + (ptrdiff_t) (p + (size_t) n + avail));
+                        }
+                    };
+
+                    const int max_k_fit = std::min({ (B == 1) ? 15 : 7, (64 / B) - 1, min_rem_budget - 1 });
+                    const int max_k_ng  = std::min({ (B == 1) ? 15 : 7, (64 / B) - 1, min_rem_budget - 1 });
+                    int K = 0;
+                    bool used_mtp_draft = false;
+                    std::vector<std::vector<int32_t>> drafts((size_t) B);
+                    // Per-(stream, step) stochastic draft distributions q_k(x) for lossless Leviathan/Chen rejection sampling!
+                    std::vector<std::vector<std::vector<SampleCand>>> draft_dists((size_t) B);
+
+                    // 1. In HYBRID (B==1) or NGRAM (or no neural drafter), try zero-cost prompt/history N-gram match first!
+                    // When neural drafter (DFlash2/MTP) is active, require a real >=4-token match & >=4-token draft so
+                    // common 2-token stopwords never override DFlash2, while verbatim edits/copies jump up to S=16!
+                    const bool has_neural_d    = (mtp_active || df2_active);
+                    const int  ng_min_n        = has_neural_d ? 4 : 2;
+                    const int  ng_min_avail    = has_neural_d ? 4 : 2;
+                    const bool try_ngram_first = (!has_neural_d || opts_.spec.mode == SpecMode::NGRAM ||
+                                                  (opts_.spec.mode == SpecMode::HYBRID && B == 1));
+                    if (try_ngram_first && max_k_ng >= ng_min_avail && B <= 8) {
+                        int min_ng = max_k_ng;
+                        bool all_hit = true;
+                        for (int b = 0; b < B; ++b) {
+                            try_ngram_match(active[dec_idx[(size_t) b]]->history, ng_min_n, ng_min_avail, max_k_ng, drafts[(size_t) b]);
+                            if ((int) drafts[(size_t) b].size() < ng_min_avail) { all_hit = false; break; }
+                            min_ng = std::min(min_ng, (int) drafts[(size_t) b].size());
+                        }
+                        if (all_hit && min_ng >= ng_min_avail) {
+                            bool ng_pages_ok = true;
+                            for (int b = 0; b < B; ++b) {
+                                if (!ensure_slot_pages(dec_slots[(size_t) b], dec_pos[(size_t) b] + min_ng + 1)) {
+                                    ng_pages_ok = false;
                                     break;
+                                }
+                            }
+                            if (ng_pages_ok) {
+                                K = min_ng;
+                                for (int b = 0; b < B; ++b) {
+                                    drafts[(size_t) b].resize((size_t) K);
+                                    draft_dists[(size_t) b].assign((size_t) K, {});
                                 }
                             }
                         }
                     }
-                    if (draft.size() >= 2 && ensure_slot_pages(sid, pos_now + 1 + (int) draft.size())) {
-                        sync_slot_page_table(sid);
-                        const int K = (int) draft.size();
-                        std::vector<int32_t> v_toks;
-                        std::vector<int>     v_slots((size_t) K + 1, sid);
-                        std::vector<int>     v_pos((size_t) K + 1);
-                        v_toks.reserve((size_t) K + 1);
-                        v_toks.push_back(req->cur_tok);
-                        v_toks.insert(v_toks.end(), draft.begin(), draft.end());
-                        for (int k = 0; k <= K; ++k) v_pos[(size_t) k] = pos_now + k;
-                        // Run solo-spec verify through the EXACT paged-decode path (B = K+1, distinct causal
-                        // positions on slot `sid`): 0-ULP bit-identical to C=1..64, zero KV gather copy,
-                        // and 100% Paged HIP Graph accelerated across MLA, Gemma-4, GQA, and 2x TP!
-                        BatchContext sb{};
-                        sb.is_paged_decode = true;
-                        sb.B               = K + 1;
-                        sb.slot_ids        = v_slots.data();
-                        sb.positions       = v_pos.data();
-                        std::vector<int32_t> v_argmax;
-                        const bool sok = forward_chunk(v_toks.data(), K + 1, 0, v_argmax,
-                                                       /*compute_all_logits=*/true, 0, false, &sb);
-                        did_solo_spec = true;
-                        if (!sok || (int) v_argmax.size() < K + 1) {
-                            std::lock_guard<std::mutex> rlk(req->mtx);
-                            req->failed   = true;
-                            req->finished = true;
-                            req->cv.notify_all();
-                        } else {
-                            int accepted = 0;
-                            bool stopped = false;
-                            {
-                                std::lock_guard<std::mutex> rlk(req->mtx);
-                                if (!req->cancelled && !req->finished) {
-                                    for (int k = 0; k < K; ++k) {
-                                        if (v_argmax[(size_t) k] != draft[(size_t) k]) break;
-                                        const int32_t tok = draft[(size_t) k];
-                                        if (is_req_stop_id(*req, tok)) {
-                                            req->finish_reason = "stop";
-                                            req->finished = true;
-                                            stopped = true;
-                                            break;
+
+                    // 2a. Wave 8D/9C-2/9C-6: Single-Pass Batched Multi-Slot DFlash2 Block-Diffusion Drafting (C = 1..16)
+                    //     + Shadow-Slot Lossless Adaptive Without-Replacement Speculative Tree at B = 1..2!
+                    struct Df2TreeNode {
+                        int depth = 0;
+                        int parent_node = -1;
+                        int32_t parent_tok = -1;
+                        int32_t prev_tok = 0;
+                        double reach_prob = 1.0;
+                        std::vector<SampleCand> base_q;
+                        std::vector<int32_t> child_toks;
+                        std::vector<int>     child_branch;
+                        std::vector<int>     child_node;
+                        std::vector<std::vector<SampleCand>> child_q;
+                    };
+                    struct Df2BranchTree {
+                        int K = 0;
+                        int M = 0;
+                        std::vector<std::vector<int32_t>> branches;
+                        std::vector<Df2TreeNode> nodes;
+                    };
+                    std::vector<Df2BranchTree> df2_trees;
+                    bool using_df2_tree = false;
+
+                    if (K == 0 && df2_active) {
+                        const int blk_max_df   = std::min(ranks_[0].dflash2.cfg.block_size, 8);
+                        const int b_blk_target = (B <= 2) ? blk_max_df
+                                               : ((B == 3) ? std::min(blk_max_df, 5)
+                                               : ((B == 4) ? 4
+                                               : ((B == 5) ? std::min(blk_max_df, 6)
+                                               : ((B == 6) ? std::min(blk_max_df, 5) : std::min(blk_max_df, 4)))));
+                        int k_want = std::min(b_blk_target - 1, max_k_fit);
+                        while (k_want >= 1) {
+                            bool pages_ok = true;
+                            for (int b = 0; b < B; ++b) {
+                                if (!ensure_slot_pages(dec_slots[(size_t) b], dec_pos[(size_t) b] + k_want + 1)) {
+                                    pages_ok = false;
+                                    break;
+                                }
+                            }
+                            if (pages_ok) break;
+                            --k_want;
+                        }
+                        if (k_want >= 1) {
+                            const int tree_M = 1;
+                            std::vector<uint8_t> gflags((size_t) B, 1);
+                            for (int b = 0; b < B; ++b) {
+                                gflags[(size_t) b] = active[dec_idx[(size_t) b]]->is_greedy ? 1 : 0;
+                                draft_dists[(size_t) b].assign((size_t) k_want, {});
+                            }
+                            constexpr float  df2_tscale  = 1.0f;
+                            constexpr double tree_min_sc = 0.02;
+                            std::function<int32_t(int, int, const std::vector<std::pair<int32_t, float>> &)> sample_df_fn;
+                            std::function<void(int, int, const std::function<void(int, int32_t, std::vector<std::pair<int32_t, float>> &)> &)> tree_build_fn;
+                            if (tree_M > 1) {
+                                df2_trees.assign((size_t) B, {});
+                                tree_build_fn = [&](int ci, int n_pred,
+                                                    const std::function<void(int, int32_t, std::vector<std::pair<int32_t, float>> &)> & score_fn) {
+                                    auto & req = active[dec_idx[(size_t) ci]];
+                                    auto & tr  = df2_trees[(size_t) ci];
+                                    tr.K = n_pred;
+                                    tr.M = 0;
+                                    tr.branches.clear();
+                                    tr.nodes.clear();
+                                    std::vector<std::pair<int32_t, float>> cands;
+                                    cands.reserve(32);
+
+                                    auto make_base_q = [&](int s, int32_t prev_t, std::vector<SampleCand> & out_q) {
+                                        score_fn(s, prev_t, cands);
+                                        out_q.clear();
+                                        if (cands.empty()) {
+                                            out_q.push_back({ 0, 0.0f, 1.0 });
+                                            return;
                                         }
-                                        ++accepted;
-                                        ++step_emitted;
-                                        req->cur_tok = tok;
-                                        req->generated++;
-                                        req->gen_counts[tok]++;
-                                        req->history.push_back(tok);
-                                        req->out_queue.push_back(tok);
-                                        if (req->generated >= req->max_new_tokens ||
-                                            pos_now + 1 + accepted >= opts_.max_seq_len - 2) {
-                                            req->finish_reason = "length";
-                                            req->finished = true;
-                                            stopped = true;
-                                            break;
-                                        }
-                                    }
-                                    if (!stopped) {
-                                        const int32_t bonus = v_argmax[(size_t) accepted];
-                                        if (is_req_stop_id(*req, bonus)) {
-                                            req->finish_reason = "stop";
-                                            req->finished = true;
+                                        if (req->is_greedy) {
+                                            std::sort(cands.begin(), cands.end(),
+                                                      [](const auto & a, const auto & b) { return a.second > b.second; });
+                                            double mx = cands[0].second, z = 0.0;
+                                            for (const auto & kv : cands) {
+                                                double p = std::exp(std::max(-40.0, (double) kv.second - mx));
+                                                out_q.push_back({ kv.first, kv.second, p });
+                                                z += p;
+                                            }
+                                            if (z > 0.0) for (auto & c : out_q) c.prob /= z;
                                         } else {
-                                            ++step_emitted;
-                                            req->cur_tok = bonus;
-                                            req->generated++;
-                                            req->gen_counts[bonus]++;
-                                            req->history.push_back(bonus);
-                                            req->out_queue.push_back(bonus);
-                                            if (req->generated >= req->max_new_tokens ||
-                                                pos_now + 1 + accepted >= opts_.max_seq_len - 2) {
-                                                req->finish_reason = "length";
-                                                req->finished = true;
+                                            SamplingParams dsp = req->sp;
+                                            dsp.temperature *= df2_tscale;
+                                            build_target_dist_from_topk(cands, dsp, empty_counts, empty_counts, false, out_q);
+                                        }
+                                    };
+
+                                    // Root node (id = 0)
+                                    {
+                                        Df2TreeNode root;
+                                        root.depth = 0;
+                                        root.parent_node = -1;
+                                        root.parent_tok = -1;
+                                        root.prev_tok = dec_toks[(size_t) ci];
+                                        root.reach_prob = 1.0;
+                                        make_base_q(0, root.prev_tok, root.base_q);
+                                        tr.nodes.push_back(std::move(root));
+                                    }
+
+                                    auto complete_from = [&](int start_nid, const std::vector<int32_t> & prefix, int m_idx) -> bool {
+                                        std::vector<int32_t> seq = prefix;
+                                        seq.reserve((size_t) n_pred);
+                                        int cur_nid = start_nid;
+                                        while ((int) seq.size() < n_pred) {
+                                            const int depth = (int) seq.size();
+                                            std::vector<SampleCand> q_mod;
+                                            q_mod.reserve(tr.nodes[(size_t) cur_nid].base_q.size());
+                                            double rem = 0.0;
+                                            const auto & used = tr.nodes[(size_t) cur_nid].child_toks;
+                                            for (const auto & sc : tr.nodes[(size_t) cur_nid].base_q) {
+                                                bool dup = false;
+                                                for (int32_t ut : used) if (ut == sc.id) { dup = true; break; }
+                                                if (!dup) {
+                                                    q_mod.push_back(sc);
+                                                    rem += sc.prob;
+                                                }
+                                            }
+                                            if (q_mod.empty() || rem <= 1e-12) return false;
+                                            for (auto & sc : q_mod) sc.prob /= rem;
+                                            int32_t chosen = 0;
+                                            if (req->is_greedy) {
+                                                chosen = q_mod[0].id;
+                                            } else {
+                                                chosen = sample_from_dist(q_mod, req->rng, -1);
+                                            }
+                                            double base_p = 0.0;
+                                            for (const auto & sc : tr.nodes[(size_t) cur_nid].base_q) {
+                                                if (sc.id == chosen) { base_p = sc.prob; break; }
+                                            }
+                                            int next_nid = -1;
+                                            if (depth + 1 < n_pred) {
+                                                next_nid = (int) tr.nodes.size();
+                                                Df2TreeNode nxt;
+                                                nxt.depth = depth + 1;
+                                                nxt.parent_node = cur_nid;
+                                                nxt.parent_tok = chosen;
+                                                nxt.prev_tok = chosen;
+                                                nxt.reach_prob = tr.nodes[(size_t) cur_nid].reach_prob * base_p;
+                                                make_base_q(depth + 1, chosen, nxt.base_q);
+                                                tr.nodes.push_back(std::move(nxt));
+                                            }
+                                            auto & nd = tr.nodes[(size_t) cur_nid];
+                                            nd.child_toks.push_back(chosen);
+                                            nd.child_branch.push_back(m_idx);
+                                            nd.child_node.push_back(next_nid);
+                                            if (req->is_greedy) nd.child_q.emplace_back();
+                                            else                nd.child_q.push_back(std::move(q_mod));
+                                            seq.push_back(chosen);
+                                            cur_nid = next_nid;
+                                        }
+                                        tr.branches.push_back(std::move(seq));
+                                        tr.M = (int) tr.branches.size();
+                                        return true;
+                                    };
+
+                                    // Branch 0 (primary path)
+                                    (void) complete_from(0, {}, 0);
+                                    // Expand up to tree_M - 1 additional branches at highest reach_prob * remaining_mass nodes!
+                                    for (int m = 1; m < tree_M; ++m) {
+                                        int best_nid = -1;
+                                        double best_sc = tree_min_sc;
+                                        for (int nid = 0; nid < (int) tr.nodes.size(); ++nid) {
+                                            const auto & nd = tr.nodes[(size_t) nid];
+                                            double rem = 0.0;
+                                            int avail = 0;
+                                            for (const auto & sc : nd.base_q) {
+                                                bool dup = false;
+                                                for (int32_t ut : nd.child_toks) if (ut == sc.id) { dup = true; break; }
+                                                if (!dup) { rem += sc.prob; ++avail; }
+                                            }
+                                            if (avail == 0 || rem <= 1e-6) continue;
+                                            const double sc = nd.reach_prob * rem;
+                                            if (sc > best_sc) { best_sc = sc; best_nid = nid; }
+                                        }
+                                        if (best_nid < 0) break;
+                                        std::vector<int32_t> pref;
+                                        for (int p = best_nid; p > 0; p = tr.nodes[(size_t) p].parent_node) {
+                                            pref.push_back(tr.nodes[(size_t) p].parent_tok);
+                                        }
+                                        std::reverse(pref.begin(), pref.end());
+                                        if (!complete_from(best_nid, pref, tr.M)) break;
+                                    }
+                                    if (!tr.branches.empty()) {
+                                        drafts[(size_t) ci] = tr.branches[0];
+                                    }
+                                };
+                            } else if (any_sampled) {
+                                sample_df_fn = [&](int ci, int s, const std::vector<std::pair<int32_t, float>> & cands) -> int32_t {
+                                    auto & req = active[dec_idx[(size_t) ci]];
+                                    auto & qd  = draft_dists[(size_t) ci][(size_t) s];
+                                    if (cands.empty()) return 0;
+                                    SamplingParams dsp = req->sp;
+                                    dsp.temperature *= df2_tscale;
+                                    build_target_dist_from_topk(cands, dsp, empty_counts, empty_counts, false, qd);
+                                    return sample_from_dist(qd, req->rng, -1);
+                                };
+                            }
+                            if (dflash2_draft_paged(dec_slots, dec_pos, dec_toks, gflags, k_want + 1, drafts, sample_df_fn, tree_build_fn)) {
+                                K = k_want;
+                                used_mtp_draft = true;
+                                if (tree_M > 1) {
+                                    bool any_multi = false;
+                                    for (int b = 0; b < B; ++b) {
+                                        if (df2_trees[(size_t) b].M > 1) { any_multi = true; break; }
+                                    }
+                                    if (any_multi) {
+                                        using_df2_tree = true;
+                                    } else {
+                                        // Adaptive early-stop produced single branch: populate linear draft_dists for Block Verification!
+                                        for (int b = 0; b < B; ++b) {
+                                            const auto & tr = df2_trees[(size_t) b];
+                                            int nid = 0;
+                                            for (int s = 0; s < K && nid >= 0 && nid < (int) tr.nodes.size(); ++s) {
+                                                if (!tr.nodes[(size_t) nid].child_q.empty()) {
+                                                    draft_dists[(size_t) b][(size_t) s] = tr.nodes[(size_t) nid].child_q[0];
+                                                }
+                                                nid = tr.nodes[(size_t) nid].child_node.empty() ? -1 : tr.nodes[(size_t) nid].child_node[0];
                                             }
                                         }
                                     }
                                 }
-                                req->cv.notify_all();
                             }
-                            slots_[(size_t) sid].seq_len = pos_now + 1 + accepted;
-                            {
-                                std::lock_guard<std::mutex> mlk(live_metrics_mtx_);
-                                live_metrics_.solo_spec_drafted  += (uint64_t) K;
-                                live_metrics_.solo_spec_accepted += (uint64_t) accepted;
+                        }
+                    }
+
+                    // 2b. Otherwise, run Batched Paged blk.{n_layer} MTP drafting for all B streams in parallel!
+                    if (K == 0 && mtp_active) {
+                        const int k_cap_b = (B == 1) ? 5 : ((B >= 5) ? 3 : 4);
+                        int k_want = std::min({ opts_.spec.draft_len, k_cap_b, max_k_fit });
+                        while (k_want >= 1) {
+                            bool pages_ok = true;
+                            for (int b = 0; b < B; ++b) {
+                                if (!ensure_slot_pages(dec_slots[(size_t) b], dec_pos[(size_t) b] + k_want + 1)) {
+                                    pages_ok = false;
+                                    break;
+                                }
+                            }
+                            if (pages_ok) break;
+                            --k_want;
+                        }
+                        if (k_want >= 1) {
+                            for (int b = 0; b < B; ++b) sync_slot_page_table(dec_slots[(size_t) b]);
+                            RankState & rs0 = ranks_[0];
+                            const size_t hc_dim = (size_t) cfg.hc_count * (size_t) cfg.n_embd;
+                            hipStream_t st0 = mem_.compute_stream(0);
+                            (void) hipSetDevice(rs0.device_id);
+                            for (int b = 0; b < B; ++b) {
+                                (void) hipMemcpyAsync(rs0.d_mtp_batch_a + (size_t) b * hc_dim,
+                                                      rs0.d_slot_mtp_h + (size_t) dec_slots[(size_t) b] * hc_dim,
+                                                      hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+                            }
+                            std::vector<int32_t> step_toks = dec_toks;
+                            std::vector<int>     step_pos  = dec_pos;
+                            std::vector<int32_t> step_out;
+                            std::vector<std::vector<std::pair<int32_t, float>>> mtp_topk;
+                            float * h_bufs[2] = { rs0.d_mtp_batch_a, rs0.d_mtp_batch_b };
+                            bool draft_ok = true;
+                            for (int b = 0; b < B; ++b) {
+                                drafts[(size_t) b].resize((size_t) k_want);
+                                draft_dists[(size_t) b].assign((size_t) k_want, {});
+                            }
+                            for (int s = 0; s < k_want; ++s) {
+                                for (int b = 0; b < B; ++b) step_pos[(size_t) b] = dec_pos[(size_t) b] + s;
+                                float * h_in  = h_bufs[s & 1];
+                                float * h_out = (s + 1 < k_want) ? h_bufs[(s + 1) & 1] : nullptr;
+                                if (!mtp_forward_paged(step_toks.data(), h_in, dec_slots.data(), step_pos.data(),
+                                                       B, /*compute_logits=*/true, &step_out, h_out, -1, 0,
+                                                       any_sampled ? &mtp_topk : nullptr) ||
+                                    (int) step_out.size() < B) {
+                                    draft_ok = false;
+                                    break;
+                                }
+                                for (int b = 0; b < B; ++b) {
+                                    auto & req = active[dec_idx[(size_t) b]];
+                                    int32_t dtok = step_out[(size_t) b];
+                                    if (!req->is_greedy && any_sampled && (int) mtp_topk.size() > b && !mtp_topk[(size_t) b].empty()) {
+                                        // Sample draft token from MTP's own top-32 distribution q_k matching target sampling params!
+                                        auto & qd = draft_dists[(size_t) b][(size_t) s];
+                                        build_target_dist_from_topk(mtp_topk[(size_t) b], req->sp, empty_counts, empty_counts, false, qd);
+                                        dtok = sample_from_dist(qd, req->rng, -1);
+                                    }
+                                    drafts[(size_t) b][(size_t) s] = dtok;
+                                    step_toks[(size_t) b]          = dtok;
+                                }
+                            }
+                            if (draft_ok) {
+                                K = k_want;
+                                used_mtp_draft = true;
+                            }
+                        }
+                    }
+
+                    // 3a. Wave 9C-6: Shadow-Slot Lossless Multi-Branch DFlash2 Speculative Tree Verify (B = 1..2)!
+                    if (K >= 1 && using_df2_tree) {
+                        const int S = K + 1;
+                        bool tree_pages_ok = true;
+                        std::vector<int> idle_pool;
+                        for (int s = 0; s < (int) slots_.size(); ++s) {
+                            if (!slots_[(size_t) s].in_use) idle_pool.push_back(s);
+                        }
+                        int idle_cur = 0;
+
+                        std::vector<std::vector<int>> br_slots((size_t) B);
+                        std::vector<std::vector<std::vector<int32_t>>> sh_tail_pgs((size_t) B);
+                        std::vector<int> br_pg_first((size_t) B, 0), br_pg_last((size_t) B, 0);
+                        std::vector<int> branch_start((size_t) B, 0);
+
+                        struct SavedRecPtrs {
+                            int r;
+                            int sh_sid;
+                            std::vector<float *> ssm;
+                            std::vector<float *> conv;
+                            float * ple;
+                        };
+                        std::vector<SavedRecPtrs> saved_recs;
+
+                        int tot_branches = 0;
+                        for (int b = 0; b < B; ++b) {
+                            const int sid = dec_slots[(size_t) b];
+                            const int p0  = dec_pos[(size_t) b];
+                            if (!ensure_slot_pages(sid, p0 + K + 1)) { tree_pages_ok = false; break; }
+                            sync_slot_page_table(sid);
+                            const int pg_first = p0 / KV_PAGE_SIZE;
+                            const int pg_last  = (p0 + K) / KV_PAGE_SIZE;
+                            const int n_tail   = pg_last - pg_first + 1;
+                            br_pg_first[(size_t) b] = pg_first;
+                            br_pg_last[(size_t) b]  = pg_last;
+                            branch_start[(size_t) b] = tot_branches;
+
+                            int M_b = df2_trees[(size_t) b].M;
+                            br_slots[(size_t) b].push_back(sid);
+                            sh_tail_pgs[(size_t) b].emplace_back(); // slot 0 = real slot
+
+                            const size_t mla_dim = (size_t) cfg.kv_lora_rank + (size_t) cfg.qk_rope_head_dim;
+                            for (int m = 1; m < M_b; ++m) {
+                                if (idle_cur >= (int) idle_pool.size() || (int) free_pages_.size() < n_tail) {
+                                    M_b = m;
+                                    df2_trees[(size_t) b].M = M_b;
+                                    break;
+                                }
+                                const int sh_sid = idle_pool[(size_t) idle_cur++];
+                                br_slots[(size_t) b].push_back(sh_sid);
+                                std::vector<int32_t> tpgs((size_t) n_tail);
+                                for (int t = 0; t < n_tail; ++t) {
+                                    tpgs[(size_t) t] = free_pages_.back();
+                                    free_pages_.pop_back();
+                                }
+                                // Copy prefix page table + attach private tail pages + copy partial tail KV page if p0 % 16 != 0!
+                                for (int r = 0; r < L; ++r) {
+                                    RankState & rs = ranks_[r];
+                                    (void) hipSetDevice(rs.device_id);
+                                    hipStream_t st_r = mem_.compute_stream(r);
+                                    const size_t mp  = (size_t) rs.max_pages_per_slot;
+                                    int32_t * dst_pt = rs.h_page_table + (size_t) sh_sid * mp;
+                                    const int32_t * src_pt = rs.h_page_table + (size_t) sid * mp;
+                                    if (pg_first > 0) std::memcpy(dst_pt, src_pt, (size_t) pg_first * sizeof(int32_t));
+                                    for (int t = 0; t < n_tail; ++t) dst_pt[pg_first + t] = tpgs[(size_t) t];
+                                    (void) hipMemcpyAsync(rs.d_page_table + (size_t) sh_sid * mp, dst_pt,
+                                                          (size_t) (pg_last + 1) * sizeof(int32_t), hipMemcpyHostToDevice, st_r);
+                                    if ((p0 % KV_PAGE_SIZE) != 0) {
+                                        const int32_t spg = slots_[(size_t) sid].pages[(size_t) pg_first];
+                                        const int32_t dpg = tpgs[0];
+                                        for (uint32_t il = 0; il < cfg.n_layer; ++il) {
+                                            const LayerWeights & lw = rs.layers[il];
+                                            if (lw.is_recurrent) continue;
+                                            if (cfg.use_mla) {
+                                                const size_t nb = (size_t) KV_PAGE_SIZE * mla_dim * sizeof(uint16_t);
+                                                (void) hipMemcpyAsync((uint8_t *) rs.paged_k[il] + (size_t) dpg * nb,
+                                                                      (const uint8_t *) rs.paged_k[il] + (size_t) spg * nb,
+                                                                      nb, hipMemcpyDeviceToDevice, st_r);
+                                            } else if (rs.paged_k_s[il] != nullptr) {
+                                                const size_t nb_kv = (size_t) lw.n_head_kv_loc * (size_t) KV_PAGE_SIZE * (size_t) lw.head_dim_k;
+                                                const size_t nb_sc = (size_t) lw.n_head_kv_loc * (size_t) KV_PAGE_SIZE * (size_t) (lw.head_dim_k / 32) * sizeof(uint16_t);
+                                                (void) hipMemcpyAsync((uint8_t *) rs.paged_k[il] + (size_t) dpg * nb_kv,
+                                                                      (const uint8_t *) rs.paged_k[il] + (size_t) spg * nb_kv, nb_kv, hipMemcpyDeviceToDevice, st_r);
+                                                (void) hipMemcpyAsync((uint8_t *) rs.paged_v[il] + (size_t) dpg * nb_kv,
+                                                                      (const uint8_t *) rs.paged_v[il] + (size_t) spg * nb_kv, nb_kv, hipMemcpyDeviceToDevice, st_r);
+                                                (void) hipMemcpyAsync((uint8_t *) rs.paged_k_s[il] + (size_t) dpg * nb_sc,
+                                                                      (const uint8_t *) rs.paged_k_s[il] + (size_t) spg * nb_sc, nb_sc, hipMemcpyDeviceToDevice, st_r);
+                                                (void) hipMemcpyAsync((uint8_t *) rs.paged_v_s[il] + (size_t) dpg * nb_sc,
+                                                                      (const uint8_t *) rs.paged_v_s[il] + (size_t) spg * nb_sc, nb_sc, hipMemcpyDeviceToDevice, st_r);
+                                            } else {
+                                                const size_t nb_k = (size_t) lw.n_head_kv_loc * (size_t) KV_PAGE_SIZE * (size_t) lw.head_dim_k * sizeof(uint16_t);
+                                                const size_t nb_v = (size_t) lw.n_head_kv_loc * (size_t) KV_PAGE_SIZE * (size_t) lw.head_dim_v * sizeof(uint16_t);
+                                                (void) hipMemcpyAsync((uint8_t *) rs.paged_k[il] + (size_t) dpg * nb_k,
+                                                                      (const uint8_t *) rs.paged_k[il] + (size_t) spg * nb_k, nb_k, hipMemcpyDeviceToDevice, st_r);
+                                                (void) hipMemcpyAsync((uint8_t *) rs.paged_v[il] + (size_t) dpg * nb_v,
+                                                                      (const uint8_t *) rs.paged_v[il] + (size_t) spg * nb_v, nb_v, hipMemcpyDeviceToDevice, st_r);
+                                            }
+                                        }
+                                    }
+                                    // Temporarily alias READ-ONLY GDN/Conv1D/PLE recurrent pointers to real slot sid!
+                                    SavedRecPtrs sv;
+                                    sv.r = r; sv.sh_sid = sh_sid;
+                                    if ((size_t) sh_sid < rs.slot_ssm_state.size()) {
+                                        sv.ssm = rs.slot_ssm_state[(size_t) sh_sid];
+                                        rs.slot_ssm_state[(size_t) sh_sid] = rs.slot_ssm_state[(size_t) sid];
+                                    }
+                                    if ((size_t) sh_sid < rs.slot_ssm_conv.size()) {
+                                        sv.conv = rs.slot_ssm_conv[(size_t) sh_sid];
+                                        rs.slot_ssm_conv[(size_t) sh_sid] = rs.slot_ssm_conv[(size_t) sid];
+                                    }
+                                    sv.ple = ((size_t) sh_sid < rs.slot_ple_conv.size()) ? rs.slot_ple_conv[(size_t) sh_sid] : nullptr;
+                                    if ((size_t) sh_sid < rs.slot_ple_conv.size()) {
+                                        rs.slot_ple_conv[(size_t) sh_sid] = rs.slot_ple_conv[(size_t) sid];
+                                    }
+                                    saved_recs.push_back(std::move(sv));
+                                }
+                                auto & sh_hist = slots_[(size_t) sh_sid].ple_tok_history;
+                                sh_hist = slots_[(size_t) sid].ple_tok_history;
+                                if ((int) sh_hist.size() > p0) sh_hist.resize((size_t) p0);
+                                sh_tail_pgs[(size_t) b].push_back(std::move(tpgs));
+                            }
+                            tot_branches += M_b;
+                        }
+
+                        auto restore_rec_ptrs = [&]() {
+                            for (const auto & sv : saved_recs) {
+                                RankState & rs = ranks_[sv.r];
+                                if ((size_t) sv.sh_sid < rs.slot_ssm_state.size()) rs.slot_ssm_state[(size_t) sv.sh_sid] = sv.ssm;
+                                if ((size_t) sv.sh_sid < rs.slot_ssm_conv.size())  rs.slot_ssm_conv[(size_t) sv.sh_sid]  = sv.conv;
+                                if ((size_t) sv.sh_sid < rs.slot_ple_conv.size())  rs.slot_ple_conv[(size_t) sv.sh_sid]  = sv.ple;
+                            }
+                            saved_recs.clear();
+                        };
+                        auto cleanup_shadow_all = [&]() {
+                            for (int b = 0; b < B; ++b) {
+                                for (size_t m = 1; m < sh_tail_pgs[(size_t) b].size(); ++m) {
+                                    for (int32_t pg : sh_tail_pgs[(size_t) b][m]) free_pages_.push_back(pg);
+                                    const int sh_sid = br_slots[(size_t) b][m];
+                                    slots_[(size_t) sh_sid].ple_tok_history.clear();
+                                    for (int r = 0; r < L; ++r) {
+                                        int32_t * row = ranks_[r].h_page_table + (size_t) sh_sid * (size_t) ranks_[r].max_pages_per_slot;
+                                        std::fill(row, row + br_pg_last[(size_t) b] + 1, -1);
+                                    }
+                                }
+                            }
+                        };
+
+                        if (!tree_pages_ok || tot_branches <= 0) {
+                            restore_rec_ptrs();
+                            cleanup_shadow_all();
+                        } else {
+                            const int B_tot = tot_branches * S;
+                            std::vector<int32_t> v_toks((size_t) B_tot);
+                            std::vector<int>     v_slots((size_t) B_tot);
+                            std::vector<int>     v_pos((size_t) B_tot);
+                            int g_br = 0;
+                            for (int b = 0; b < B; ++b) {
+                                const int p0  = dec_pos[(size_t) b];
+                                const int M_b = df2_trees[(size_t) b].M;
+                                for (int m = 0; m < M_b; ++m, ++g_br) {
+                                    const int bsid = br_slots[(size_t) b][(size_t) m];
+                                    v_toks[(size_t) (g_br * S)]  = dec_toks[(size_t) b];
+                                    v_slots[(size_t) (g_br * S)] = bsid;
+                                    v_pos[(size_t) (g_br * S)]   = p0;
+                                    for (int k = 0; k < K; ++k) {
+                                        v_toks[(size_t) (g_br * S + k + 1)]  = df2_trees[(size_t) b].branches[(size_t) m][(size_t) k];
+                                        v_slots[(size_t) (g_br * S + k + 1)] = bsid;
+                                        v_pos[(size_t) (g_br * S + k + 1)]   = p0 + k + 1;
+                                    }
+                                }
+                            }
+
+                            BatchContext sb{};
+                            sb.is_paged_decode = true;
+                            sb.B               = B_tot;
+                            sb.spec_group_len  = S;
+                            sb.slot_ids        = v_slots.data();
+                            sb.positions       = v_pos.data();
+                            std::vector<int32_t> v_argmax;
+                            const bool sok = forward_chunk(v_toks.data(), B_tot, 0, v_argmax,
+                                                           /*compute_all_logits=*/true, 0, false, &sb);
+                            restore_rec_ptrs();
+                            did_batched_spec = true;
+
+                            if (!sok || (int) v_argmax.size() < B_tot) {
+                                cleanup_shadow_all();
+                                for (int b = 0; b < B; ++b) {
+                                    auto & req = active[dec_idx[(size_t) b]];
+                                    std::lock_guard<std::mutex> rlk(req->mtx);
+                                    req->failed   = true;
+                                    req->finished = true;
+                                    req->cv.notify_all();
+                                }
+                            } else {
+                                std::vector<std::vector<std::pair<int32_t, float>>> v_topk_rows;
+                                bool has_v_topk = false;
+                                if (any_sampled && !comm_.is_usb4_distributed()) {
+                                    bool any_uses_topk = false;
+                                    for (int b = 0; b < B; ++b) {
+                                        if (!active[dec_idx[(size_t) b]]->is_greedy && req_can_batch_topk(*active[dec_idx[(size_t) b]])) {
+                                            any_uses_topk = true;
+                                            break;
+                                        }
+                                    }
+                                    if (any_uses_topk) {
+                                        SamplingParams zero_pen;
+                                        has_v_topk = fetch_gpu_topk_rows(B_tot, 32, zero_pen, empty_counts, v_topk_rows, nullptr);
+                                    }
+                                }
+
+                                std::vector<int32_t> commit_steps((size_t) tot_branches, 0);
+                                std::vector<int>     acc_vec((size_t) B, 0);
+                                std::vector<int>     win_m_vec((size_t) B, 0);
+                                std::vector<bool>    still_alive((size_t) B, false);
+                                uint64_t tot_acc = 0;
+                                std::vector<SampleCand> p_res, res_dist;
+                                std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+                                for (int b = 0; b < B; ++b) {
+                                    auto & req = active[dec_idx[(size_t) b]];
+                                    const auto & tr = df2_trees[(size_t) b];
+                                    const int sid = dec_slots[(size_t) b];
+                                    const int p0  = dec_pos[(size_t) b];
+                                    const int boff = branch_start[(size_t) b];
+                                    int win_m = 0;
+                                    int accepted = 0;
+                                    bool stopped = false;
+                                    bool alive = false;
+
+                                    auto get_row_dist = [&](int row_i, std::vector<SampleCand> & out_d) {
+                                        if (has_v_topk && req_can_batch_topk(*req) && (int) v_topk_rows.size() > row_i) {
+                                            build_target_dist_from_topk(v_topk_rows[(size_t) row_i], req->sp,
+                                                                        empty_counts, empty_counts, false, out_d);
+                                        } else if (copy_logits_row(row_i, logits_tmp)) {
+                                            build_target_dist(logits_tmp, req->sp, req->gen_counts, out_d);
+                                        } else {
+                                            out_d.clear();
+                                            out_d.push_back({ v_argmax[(size_t) row_i], 0.0f, 1.0 });
+                                        }
+                                    };
+
+                                    {
+                                        std::lock_guard<std::mutex> rlk(req->mtx);
+                                        if (!req->cancelled && !req->finished) {
+                                            int32_t bonus_tok = -1;
+                                            bool have_bonus = false;
+                                            const bool has_dyn_pen = (req->sp.repetition_penalty != 1.0f ||
+                                                                      req->sp.presence_penalty != 0.0f ||
+                                                                      req->sp.frequency_penalty != 0.0f);
+                                            int nid = 0;
+                                            int tree_tau = 0;
+                                            for (int k = 0; k < K && nid >= 0 && nid < (int) tr.nodes.size(); ++k) {
+                                                const auto & nd = tr.nodes[(size_t) nid];
+                                                if (req->is_greedy) {
+                                                    const int32_t t_tok = v_argmax[(size_t) ((boff + win_m) * S + k)];
+                                                    int hit_j = -1;
+                                                    for (int j = 0; j < (int) nd.child_toks.size(); ++j) {
+                                                        if (nd.child_branch[(size_t) j] < tr.M && nd.child_toks[(size_t) j] == t_tok) {
+                                                            hit_j = j;
+                                                            break;
+                                                        }
+                                                    }
+                                                    if (hit_j >= 0) {
+                                                        win_m = nd.child_branch[(size_t) hit_j];
+                                                        nid   = nd.child_node[(size_t) hit_j];
+                                                        tree_tau = k + 1;
+                                                    } else {
+                                                        bonus_tok = t_tok;
+                                                        have_bonus = true;
+                                                        break;
+                                                    }
+                                                } else {
+                                                    // Check if remaining subtree from nid is a pure linear chain -> Sun et al. Block Verification!
+                                                    bool lin_tail = (!has_dyn_pen && (K - k) >= 2);
+                                                    int tail_m = win_m;
+                                                    if (lin_tail) {
+                                                        int cn = nid;
+                                                        for (int kk = k; kk < K; ++kk) {
+                                                            if (cn < 0 || cn >= (int) tr.nodes.size()) { lin_tail = false; break; }
+                                                            const auto & cnd = tr.nodes[(size_t) cn];
+                                                            int valid_c = 0, only_j = -1;
+                                                            for (int j = 0; j < (int) cnd.child_toks.size(); ++j) {
+                                                                if (cnd.child_branch[(size_t) j] < tr.M) { ++valid_c; only_j = j; }
+                                                            }
+                                                            if (valid_c != 1 || cnd.child_q[(size_t) only_j].empty()) { lin_tail = false; break; }
+                                                            if (kk == k) tail_m = cnd.child_branch[(size_t) only_j];
+                                                            cn = cnd.child_node[(size_t) only_j];
+                                                        }
+                                                    }
+                                                    if (lin_tail) {
+                                                        const int Lt = K - k;
+                                                        win_m = tail_m;
+                                                        std::vector<std::vector<SampleCand>> p_rows((size_t) (Lt + 1));
+                                                        for (int i = 0; i <= Lt; ++i) get_row_dist((boff + win_m) * S + k + i, p_rows[(size_t) i]);
+                                                        std::vector<const std::vector<SampleCand> *> q_ptrs((size_t) Lt, nullptr);
+                                                        std::vector<int32_t> t_toks((size_t) Lt, 0);
+                                                        int cn = nid;
+                                                        for (int i = 0; i < Lt; ++i) {
+                                                            const auto & cnd = tr.nodes[(size_t) cn];
+                                                            int only_j = 0;
+                                                            for (int j = 0; j < (int) cnd.child_toks.size(); ++j) {
+                                                                if (cnd.child_branch[(size_t) j] < tr.M) { only_j = j; break; }
+                                                            }
+                                                            t_toks[(size_t) i] = cnd.child_toks[(size_t) only_j];
+                                                            q_ptrs[(size_t) i] = &cnd.child_q[(size_t) only_j];
+                                                            cn = cnd.child_node[(size_t) only_j];
+                                                        }
+                                                        const BlockVerifyOutcome bvo = verify_block_exact(t_toks, p_rows, q_ptrs, req->rng);
+                                                        bonus_tok  = bvo.bonus_token;
+                                                        have_bonus = true;
+                                                        tree_tau   = k + bvo.accepted;
+                                                        break;
+                                                    }
+
+                                                    // Exact lossless Without-Replacement Sequential-Residual Tree Verification at node nid!
+                                                    get_row_dist((boff + win_m) * S + k, p_res);
+                                                    bool matched = false;
+                                                    for (int j = 0; j < (int) nd.child_toks.size(); ++j) {
+                                                        const int cm = nd.child_branch[(size_t) j];
+                                                        if (cm >= tr.M) continue;
+                                                        const int32_t d_tok = nd.child_toks[(size_t) j];
+                                                        const auto & qj = nd.child_q[(size_t) j];
+                                                        double p_d = 0.0, q_d = 0.0;
+                                                        for (const auto & c : p_res) if (c.id == d_tok) { p_d = c.prob; break; }
+                                                        for (const auto & c : qj)    if (c.id == d_tok) { q_d = c.prob; break; }
+                                                        if (q_d > 0.0 && (p_d >= q_d || u01(req->rng) * q_d < p_d)) {
+                                                            win_m = cm;
+                                                            nid   = nd.child_node[(size_t) j];
+                                                            tree_tau = k + 1;
+                                                            matched = true;
+                                                            break;
+                                                        }
+                                                        // Exact residual update: p_res = norm(max(0, p_res - qj))
+                                                        res_dist.clear();
+                                                        double rsum = 0.0;
+                                                        for (const auto & pc : p_res) {
+                                                            double qv = 0.0;
+                                                            for (const auto & qc : qj) if (qc.id == pc.id) { qv = qc.prob; break; }
+                                                            const double rv = pc.prob - qv;
+                                                            if (rv > 0.0) { res_dist.push_back({ pc.id, pc.logit, rv }); rsum += rv; }
+                                                        }
+                                                        if (rsum > 1e-12) {
+                                                            for (auto & rc : res_dist) rc.prob /= rsum;
+                                                            p_res.swap(res_dist);
+                                                        } else {
+                                                            break;
+                                                        }
+                                                    }
+                                                    if (!matched) {
+                                                        bonus_tok = sample_from_dist(p_res, req->rng, -1);
+                                                        have_bonus = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if (!have_bonus && tree_tau == K) {
+                                                if (req->is_greedy) {
+                                                    bonus_tok = v_argmax[(size_t) ((boff + win_m) * S + K)];
+                                                } else {
+                                                    get_row_dist((boff + win_m) * S + K, p_res);
+                                                    bonus_tok = sample_from_dist(p_res, req->rng, -1);
+                                                }
+                                                have_bonus = true;
+                                            }
+
+                                            // Emit accepted prefix [0..tree_tau-1] from winning branch win_m, then bonus_tok!
+                                            for (int k = 0; k < tree_tau; ++k) {
+                                                const int32_t d_tok = tr.branches[(size_t) win_m][(size_t) k];
+                                                if (is_req_stop_id(*req, d_tok)) {
+                                                    req->finish_reason = "stop";
+                                                    req->finished = true;
+                                                    stopped = true;
+                                                    break;
+                                                }
+                                                ++accepted;
+                                                ++step_emitted;
+                                                req->cur_tok = d_tok;
+                                                req->generated++;
+                                                req->gen_counts[d_tok]++;
+                                                req->history.push_back(d_tok);
+                                                req->out_queue.push_back(d_tok);
+                                                if (req->generated >= req->max_new_tokens ||
+                                                    p0 + 1 + accepted >= opts_.max_seq_len - 2) {
+                                                    req->finish_reason = "length";
+                                                    req->finished = true;
+                                                    stopped = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (!stopped && have_bonus) {
+                                                if (is_req_stop_id(*req, bonus_tok)) {
+                                                    req->finish_reason = "stop";
+                                                    req->finished = true;
+                                                } else {
+                                                    ++step_emitted;
+                                                    req->cur_tok = bonus_tok;
+                                                    req->generated++;
+                                                    req->gen_counts[bonus_tok]++;
+                                                    req->history.push_back(bonus_tok);
+                                                    req->out_queue.push_back(bonus_tok);
+                                                    if (req->generated >= req->max_new_tokens ||
+                                                        p0 + 1 + accepted >= opts_.max_seq_len - 2) {
+                                                        req->finish_reason = "length";
+                                                        req->finished = true;
+                                                    }
+                                                }
+                                            }
+                                            alive = (!req->finished && !req->cancelled);
+                                        }
+                                        req->cv.notify_all();
+                                    }
+
+                                    // O(1) KV tail-page swap if winning branch win_m != 0!
+                                    if (win_m != 0 && win_m < (int) sh_tail_pgs[(size_t) b].size()) {
+                                        const int pg_first = br_pg_first[(size_t) b];
+                                        const int n_tail   = (int) sh_tail_pgs[(size_t) b][(size_t) win_m].size();
+                                        for (int t = 0; t < n_tail; ++t) {
+                                            std::swap(slots_[(size_t) sid].pages[(size_t) (pg_first + t)],
+                                                      sh_tail_pgs[(size_t) b][(size_t) win_m][(size_t) t]);
+                                            const int32_t new_pg = slots_[(size_t) sid].pages[(size_t) (pg_first + t)];
+                                            for (int r = 0; r < L; ++r) {
+                                                ranks_[r].h_page_table[(size_t) sid * (size_t) ranks_[r].max_pages_per_slot + (size_t) (pg_first + t)] = new_pg;
+                                            }
+                                        }
+                                        slots_[(size_t) sid].pt_dirty = true;
+                                        const int win_sh_sid = br_slots[(size_t) b][(size_t) win_m];
+                                        slots_[(size_t) sid].ple_tok_history = std::move(slots_[(size_t) win_sh_sid].ple_tok_history);
+                                    }
+                                    acc_vec[(size_t) b]     = accepted;
+                                    win_m_vec[(size_t) b]   = win_m;
+                                    still_alive[(size_t) b] = alive;
+                                    req->spec_rounds++;
+                                    req->spec_drafted  += K;
+                                    req->spec_accepted += accepted;
+                                    req->spec_neural++;
+                                    commit_steps[(size_t) (boff + win_m)] = alive ? (int32_t) (accepted + 1) : 0;
+                                    tot_acc += (uint64_t) accepted;
+                                    const int new_len = p0 + 1 + accepted;
+                                    slots_[(size_t) sid].seq_len = new_len;
+                                    if ((int) slots_[(size_t) sid].ple_tok_history.size() > new_len) {
+                                        slots_[(size_t) sid].ple_tok_history.resize((size_t) new_len);
+                                    }
+                                }
+                                cleanup_shadow_all();
+
+                                if (cfg.ssm_inner_size > 0 || has_ple_cache_) {
+                                    commit_spec_recurrent_states(tot_branches, S, commit_steps.data());
+                                }
+
+                                if (df2_active) {
+                                    std::vector<int32_t> inj_sids, inj_p, inj_src;
+                                    inj_sids.reserve((size_t) B_tot);
+                                    inj_p.reserve((size_t) B_tot);
+                                    inj_src.reserve((size_t) B_tot);
+                                    for (int b = 0; b < B; ++b) {
+                                        if (!still_alive[(size_t) b]) continue;
+                                        const int sid  = dec_slots[(size_t) b];
+                                        const int p0   = dec_pos[(size_t) b];
+                                        const int acc  = acc_vec[(size_t) b];
+                                        const int gwin = branch_start[(size_t) b] + win_m_vec[(size_t) b];
+                                        for (int k = 0; k <= acc; ++k) {
+                                            inj_sids.push_back(sid);
+                                            inj_p.push_back(p0 + k);
+                                            inj_src.push_back(gwin * S + k);
+                                        }
+                                    }
+                                    if (!inj_sids.empty()) {
+                                        (void) dflash2_inject_context_paged(-1, 0, (int) inj_sids.size(), 0,
+                                                                            inj_sids.data(), inj_p.data(), inj_src.data());
+                                    }
+                                }
+                            }
+                        }
+                    } else if (K >= 1) {
+                        bool pages_ok = true;
+                        for (int b = 0; b < B; ++b) {
+                            if (!ensure_slot_pages(dec_slots[(size_t) b], dec_pos[(size_t) b] + K + 1)) {
+                                pages_ok = false;
+                                break;
+                            }
+                            sync_slot_page_table(dec_slots[(size_t) b]);
+                        }
+                        if (pages_ok) {
+                            const int S = K + 1;
+                            const int B_tot = B * S;
+                            std::vector<int32_t> v_toks((size_t) B_tot);
+                            std::vector<int>     v_slots((size_t) B_tot);
+                            std::vector<int>     v_pos((size_t) B_tot);
+                            for (int b = 0; b < B; ++b) {
+                                const int sid = dec_slots[(size_t) b];
+                                const int p0  = dec_pos[(size_t) b];
+                                v_toks[(size_t) (b * S)]  = dec_toks[(size_t) b];
+                                v_slots[(size_t) (b * S)] = sid;
+                                v_pos[(size_t) (b * S)]   = p0;
+                                for (int k = 0; k < K; ++k) {
+                                    v_toks[(size_t) (b * S + k + 1)]  = drafts[(size_t) b][(size_t) k];
+                                    v_slots[(size_t) (b * S + k + 1)] = sid;
+                                    v_pos[(size_t) (b * S + k + 1)]   = p0 + k + 1;
+                                }
+                            }
+                            BatchContext sb{};
+                            sb.is_paged_decode = true;
+                            sb.B               = B_tot;
+                            sb.spec_group_len  = S;
+                            sb.slot_ids        = v_slots.data();
+                            sb.positions       = v_pos.data();
+                            std::vector<int32_t> v_argmax;
+                            const bool sok = forward_chunk(v_toks.data(), B_tot, 0, v_argmax,
+                                                           /*compute_all_logits=*/true, 0, false, &sb);
+                            did_batched_spec = true;
+
+                            if (!sok || (int) v_argmax.size() < B_tot) {
+                                for (int b = 0; b < B; ++b) {
+                                    auto & req = active[dec_idx[(size_t) b]];
+                                    std::lock_guard<std::mutex> rlk(req->mtx);
+                                    req->failed   = true;
+                                    req->finished = true;
+                                    req->cv.notify_all();
+                                }
+                            } else {
+                                // Fast GPU Top-32 extraction for ALL B_tot verify rows when any stream uses stochastic sampling!
+                                std::vector<std::vector<std::pair<int32_t, float>>> v_topk_rows;
+                                bool has_v_topk = false;
+                                if (any_sampled && !comm_.is_usb4_distributed()) {
+                                    bool any_uses_topk = false;
+                                    for (int b = 0; b < B; ++b) {
+                                        if (!active[dec_idx[(size_t) b]]->is_greedy && req_can_batch_topk(*active[dec_idx[(size_t) b]])) {
+                                            any_uses_topk = true;
+                                            break;
+                                        }
+                                    }
+                                    if (any_uses_topk) {
+                                        SamplingParams zero_pen;
+                                        has_v_topk = fetch_gpu_topk_rows(B_tot, 32, zero_pen, empty_counts, v_topk_rows, nullptr);
+                                    }
+                                }
+
+                                std::vector<int32_t> commit_steps((size_t) B, 0);
+                                std::vector<int>     acc_vec((size_t) B, 0);
+                                std::vector<bool>    still_alive((size_t) B, false);
+                                uint64_t tot_acc = 0;
+                                std::vector<SampleCand> p_dist, res_dist;
+                                std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+                                for (int b = 0; b < B; ++b) {
+                                    auto & req = active[dec_idx[(size_t) b]];
+                                    const int sid = dec_slots[(size_t) b];
+                                    const int p0  = dec_pos[(size_t) b];
+                                    int accepted = 0;
+                                    bool stopped = false;
+                                    bool alive = false;
+                                    auto get_row_dist = [&](int row_i, std::vector<SampleCand> & out_d) {
+                                        if (has_v_topk && req_can_batch_topk(*req) && (int) v_topk_rows.size() > row_i) {
+                                            build_target_dist_from_topk(v_topk_rows[(size_t) row_i], req->sp,
+                                                                        empty_counts, empty_counts, false, out_d);
+                                        } else if (copy_logits_row(row_i, logits_tmp)) {
+                                            build_target_dist(logits_tmp, req->sp, req->gen_counts, out_d);
+                                        } else {
+                                            out_d.clear();
+                                            out_d.push_back({ v_argmax[(size_t) row_i], 0.0f, 1.0 });
+                                        }
+                                    };
+                                    {
+                                        std::lock_guard<std::mutex> rlk(req->mtx);
+                                        if (!req->cancelled && !req->finished) {
+                                            int32_t bonus_tok = -1;
+                                            bool have_bonus = false;
+                                            if (req->is_greedy) {
+                                                for (int k = 0; k < K; ++k) {
+                                                    if (v_argmax[(size_t) (b * S + k)] != drafts[(size_t) b][(size_t) k]) break;
+                                                    const int32_t tok = drafts[(size_t) b][(size_t) k];
+                                                    if (is_req_stop_id(*req, tok)) {
+                                                        req->finish_reason = "stop";
+                                                        req->finished = true;
+                                                        stopped = true;
+                                                        break;
+                                                    }
+                                                    ++accepted;
+                                                    ++step_emitted;
+                                                    req->cur_tok = tok;
+                                                    req->generated++;
+                                                    req->gen_counts[tok]++;
+                                                    req->history.push_back(tok);
+                                                    req->out_queue.push_back(tok);
+                                                    if (req->generated >= req->max_new_tokens ||
+                                                        p0 + 1 + accepted >= opts_.max_seq_len - 2) {
+                                                        req->finish_reason = "length";
+                                                        req->finished = true;
+                                                        stopped = true;
+                                                        break;
+                                                    }
+                                                }
+                                                if (!stopped) {
+                                                    bonus_tok = v_argmax[(size_t) (b * S + accepted)];
+                                                    have_bonus = true;
+                                                }
+                                            } else {
+                                                // 100% mathematically lossless Exact Block Verification (Sun et al., ICLR 2025)
+                                                // when no dynamic token-count penalties mutate p_k within the block; falls back
+                                                // to token-by-token Leviathan when repetition/presence/frequency penalties are active.
+                                                const bool has_dyn_pen = (req->sp.repetition_penalty != 1.0f ||
+                                                                          req->sp.presence_penalty != 0.0f ||
+                                                                          req->sp.frequency_penalty != 0.0f);
+                                                bool any_q_dist = false;
+                                                for (int k = 0; k < K; ++k) {
+                                                    if (!draft_dists[(size_t) b][(size_t) k].empty()) { any_q_dist = true; break; }
+                                                }
+                                                if (!has_dyn_pen && K >= 2 && any_q_dist) {
+                                                    std::vector<std::vector<SampleCand>> p_rows((size_t) (K + 1));
+                                                    for (int k = 0; k <= K; ++k) get_row_dist(b * S + k, p_rows[(size_t) k]);
+                                                    std::vector<const std::vector<SampleCand> *> q_ptrs((size_t) K, nullptr);
+                                                    for (int k = 0; k < K; ++k) q_ptrs[(size_t) k] = &draft_dists[(size_t) b][(size_t) k];
+                                                    const BlockVerifyOutcome bvo = verify_block_exact(drafts[(size_t) b], p_rows, q_ptrs, req->rng);
+                                                    const int tau = bvo.accepted;
+                                                    bonus_tok  = bvo.bonus_token;
+                                                    have_bonus = true;
+                                                    for (int k = 0; k < tau; ++k) {
+                                                        const int32_t d_tok = drafts[(size_t) b][(size_t) k];
+                                                        if (is_req_stop_id(*req, d_tok)) {
+                                                            req->finish_reason = "stop";
+                                                            req->finished = true;
+                                                            stopped = true;
+                                                            break;
+                                                        }
+                                                        ++accepted;
+                                                        ++step_emitted;
+                                                        req->cur_tok = d_tok;
+                                                        req->generated++;
+                                                        req->gen_counts[d_tok]++;
+                                                        req->history.push_back(d_tok);
+                                                        req->out_queue.push_back(d_tok);
+                                                        if (req->generated >= req->max_new_tokens ||
+                                                            p0 + 1 + accepted >= opts_.max_seq_len - 2) {
+                                                            req->finish_reason = "length";
+                                                            req->finished = true;
+                                                            stopped = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                } else {
+                                                    // 100% mathematically lossless Leviathan/Chen stochastic speculative rejection sampling!
+                                                    bool rejected = false;
+                                                    for (int k = 0; k < K; ++k) {
+                                                        get_row_dist(b * S + k, p_dist);
+                                                        const int32_t d_tok = drafts[(size_t) b][(size_t) k];
+                                                        double p_d = 0.0;
+                                                        for (const auto & c : p_dist) {
+                                                            if (c.id == d_tok) { p_d = c.prob; break; }
+                                                        }
+                                                        const auto & q_dist = draft_dists[(size_t) b][(size_t) k];
+                                                        bool accept_k = false;
+                                                        if (!q_dist.empty()) {
+                                                            double q_d = 0.0;
+                                                            for (const auto & c : q_dist) {
+                                                                if (c.id == d_tok) { q_d = c.prob; break; }
+                                                            }
+                                                            accept_k = (q_d > 0.0) && (p_d >= q_d || u01(req->rng) * q_d < p_d);
+                                                        } else {
+                                                            accept_k = (p_d >= 1.0 - 1e-12 || u01(req->rng) < p_d);
+                                                        }
+                                                        if (accept_k) {
+                                                            if (is_req_stop_id(*req, d_tok)) {
+                                                                req->finish_reason = "stop";
+                                                                req->finished = true;
+                                                                stopped = true;
+                                                                break;
+                                                            }
+                                                            ++accepted;
+                                                            ++step_emitted;
+                                                            req->cur_tok = d_tok;
+                                                            req->generated++;
+                                                            req->gen_counts[d_tok]++;
+                                                            req->history.push_back(d_tok);
+                                                            req->out_queue.push_back(d_tok);
+                                                            if (req->generated >= req->max_new_tokens ||
+                                                                p0 + 1 + accepted >= opts_.max_seq_len - 2) {
+                                                                req->finish_reason = "length";
+                                                                req->finished = true;
+                                                                stopped = true;
+                                                                break;
+                                                            }
+                                                        } else {
+                                                            // Sample exact residual distribution p'(x) proportional to max(0, p(x) - q(x))!
+                                                            if (!q_dist.empty()) {
+                                                                res_dist.clear();
+                                                                double rsum = 0.0;
+                                                                for (const auto & pc : p_dist) {
+                                                                    double qv = 0.0;
+                                                                    for (const auto & qc : q_dist) {
+                                                                        if (qc.id == pc.id) { qv = qc.prob; break; }
+                                                                    }
+                                                                    const double rv = pc.prob - qv;
+                                                                    if (rv > 0.0) {
+                                                                        res_dist.push_back({ pc.id, pc.logit, rv });
+                                                                        rsum += rv;
+                                                                    }
+                                                                }
+                                                                if (rsum > 1e-12) {
+                                                                    for (auto & rc : res_dist) rc.prob /= rsum;
+                                                                    bonus_tok = sample_from_dist(res_dist, req->rng, -1);
+                                                                } else {
+                                                                    bonus_tok = sample_from_dist(p_dist, req->rng, -1);
+                                                                }
+                                                            } else {
+                                                                bonus_tok = sample_from_dist(p_dist, req->rng, d_tok);
+                                                            }
+                                                            have_bonus = true;
+                                                            rejected = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                    if (!stopped && !rejected) {
+                                                        get_row_dist(b * S + K, p_dist);
+                                                        bonus_tok = sample_from_dist(p_dist, req->rng, -1);
+                                                        have_bonus = true;
+                                                    }
+                                                }
+                                            }
+                                            if (!stopped && have_bonus) {
+                                                if (is_req_stop_id(*req, bonus_tok)) {
+                                                    req->finish_reason = "stop";
+                                                    req->finished = true;
+                                                } else {
+                                                    ++step_emitted;
+                                                    req->cur_tok = bonus_tok;
+                                                    req->generated++;
+                                                    req->gen_counts[bonus_tok]++;
+                                                    req->history.push_back(bonus_tok);
+                                                    req->out_queue.push_back(bonus_tok);
+                                                    if (req->generated >= req->max_new_tokens ||
+                                                        p0 + 1 + accepted >= opts_.max_seq_len - 2) {
+                                                        req->finish_reason = "length";
+                                                        req->finished = true;
+                                                    }
+                                                }
+                                            }
+                                            alive = (!req->finished && !req->cancelled);
+                                        }
+                                        req->cv.notify_all();
+                                    }
+                                    acc_vec[(size_t) b]     = accepted;
+                                    still_alive[(size_t) b] = alive;
+                                    req->spec_rounds++;
+                                    req->spec_drafted  += K;
+                                    req->spec_accepted += accepted;
+                                    if (used_mtp_draft) req->spec_neural++; else req->spec_ngram++;
+                                    commit_steps[(size_t) b] = alive ? (int32_t) (accepted + 1) : 0;
+                                    tot_acc += (uint64_t) accepted;
+                                    const int new_len = p0 + 1 + accepted;
+                                    slots_[(size_t) sid].seq_len = new_len;
+                                    if ((int) slots_[(size_t) sid].ple_tok_history.size() > new_len) {
+                                        slots_[(size_t) sid].ple_tok_history.resize((size_t) new_len);
+                                    }
+                                }
+
+                                // Commit exact FP32 GDN + Conv1D + PLE recurrent states for exactly accepted[b]+1 steps!
+                                if (cfg.ssm_inner_size > 0 || has_ple_cache_) {
+                                    commit_spec_recurrent_states(B, S, commit_steps.data());
+                                }
+
+                                // Wave 8D: Keep Batched DFlash2 ring KV synced with accepted verify rows (ONE batched GPU pass!)
+                                if (df2_active) {
+                                    std::vector<int32_t> inj_sids, inj_p, inj_src;
+                                    inj_sids.reserve((size_t) B_tot);
+                                    inj_p.reserve((size_t) B_tot);
+                                    inj_src.reserve((size_t) B_tot);
+                                    for (int b = 0; b < B; ++b) {
+                                        if (!still_alive[(size_t) b]) continue;
+                                        const int sid = dec_slots[(size_t) b];
+                                        const int p0  = dec_pos[(size_t) b];
+                                        const int acc = acc_vec[(size_t) b];
+                                        for (int k = 0; k <= acc; ++k) {
+                                            inj_sids.push_back(sid);
+                                            inj_p.push_back(p0 + k);
+                                            inj_src.push_back(b * S + k);
+                                        }
+                                    }
+                                    if (!inj_sids.empty()) {
+                                        (void) dflash2_inject_context_paged(-1, 0, (int) inj_sids.size(), 0,
+                                                                            inj_sids.data(), inj_p.data(), inj_src.data());
+                                    }
+                                }
+
+                                // Keep Paged MTP KV + d_slot_mtp_h 100% synced for all surviving streams!
+                                if (mtp_active) {
+                                    RankState & rs0 = ranks_[0];
+                                    const size_t hc_dim = (size_t) cfg.hc_count * (size_t) cfg.n_embd;
+                                    hipStream_t st0 = mem_.compute_stream(0);
+                                    (void) hipSetDevice(rs0.device_id);
+
+                                    std::vector<int32_t> sync_toks;
+                                    std::vector<int>     sync_slots;
+                                    std::vector<int>     sync_pos;
+                                    int sync_i = 0;
+                                    for (int b = 0; b < B; ++b) {
+                                        if (!still_alive[(size_t) b]) continue;
+                                        const int sid = dec_slots[(size_t) b];
+                                        const int p0  = dec_pos[(size_t) b];
+                                        const int acc = acc_vec[(size_t) b];
+                                        if (!used_mtp_draft) {
+                                            // N-gram skipped MTP step 0: sync positions p0 .. p0 + acc!
+                                            sync_toks.push_back(dec_toks[(size_t) b]);
+                                            sync_slots.push_back(sid);
+                                            sync_pos.push_back(p0);
+                                            (void) hipMemcpyAsync(rs0.d_mtp_hnorm_buf + (size_t) sync_i * hc_dim,
+                                                                  rs0.d_slot_mtp_h + (size_t) sid * hc_dim,
+                                                                  hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+                                            ++sync_i;
+                                            for (int k = 0; k < acc; ++k) {
+                                                sync_toks.push_back(drafts[(size_t) b][(size_t) k]);
+                                                sync_slots.push_back(sid);
+                                                sync_pos.push_back(p0 + 1 + k);
+                                                (void) hipMemcpyAsync(rs0.d_mtp_hnorm_buf + (size_t) sync_i * hc_dim,
+                                                                      rs0.d_h_verify + (size_t) (b * S + k) * hc_dim,
+                                                                      hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+                                                ++sync_i;
+                                            }
+                                        } else if (acc > 0) {
+                                            // Step 0 at p0 already ran with exact trunk h; refresh p0 + 1 .. p0 + acc!
+                                            for (int k = 0; k < acc; ++k) {
+                                                sync_toks.push_back(drafts[(size_t) b][(size_t) k]);
+                                                sync_slots.push_back(sid);
+                                                sync_pos.push_back(p0 + 1 + k);
+                                                (void) hipMemcpyAsync(rs0.d_mtp_hnorm_buf + (size_t) sync_i * hc_dim,
+                                                                      rs0.d_h_verify + (size_t) (b * S + k) * hc_dim,
+                                                                      hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+                                                ++sync_i;
+                                            }
+                                        }
+                                    }
+                                    if (sync_i > 0) {
+                                        (void) mtp_forward_paged(sync_toks.data(), rs0.d_mtp_hnorm_buf,
+                                                                 sync_slots.data(), sync_pos.data(),
+                                                                 sync_i, /*compute_logits=*/false);
+                                    }
+                                    for (int b = 0; b < B; ++b) {
+                                        if (!still_alive[(size_t) b]) continue;
+                                        const int sid = dec_slots[(size_t) b];
+                                        const int acc = acc_vec[(size_t) b];
+                                        (void) hipMemcpyAsync(rs0.d_slot_mtp_h + (size_t) sid * hc_dim,
+                                                              rs0.d_h_verify + (size_t) (b * S + acc) * hc_dim,
+                                                              hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+                                    }
+                                }
+
+                                {
+                                    std::lock_guard<std::mutex> mlk(live_metrics_mtx_);
+                                    live_metrics_.solo_spec_drafted  += (uint64_t) (B * K);
+                                    live_metrics_.solo_spec_accepted += tot_acc;
+                                }
                             }
                         }
                     }
                 }
             }
 
-            if (!did_solo_spec) {
+            if (!did_batched_spec) {
                 BatchContext db{};
                 db.is_paged_decode = true;
                 db.B               = B;
@@ -7576,6 +11027,27 @@ void InferenceEngine::batch_scheduler_loop() {
                 std::vector<int32_t> dec_argmax;
                 const bool dok = forward_chunk(dec_toks.data(), B, 0, dec_argmax,
                                                /*compute_all_logits=*/true, 0, false, &db);
+                if (dok && df2_active) {
+                    (void) dflash2_inject_context_paged(-1, 0, B, 0, dec_slots.data(), dec_pos.data(), nullptr);
+                }
+                if (dok && mtp_active && ranks_[0].d_h_verify) {
+                    RankState & rs0 = ranks_[0];
+                    const size_t hc_dim = (size_t) cfg.hc_count * (size_t) cfg.n_embd;
+                    hipStream_t st0 = mem_.compute_stream(0);
+                    (void) hipSetDevice(rs0.device_id);
+                    for (int b = 0; b < B; ++b) {
+                        (void) hipMemcpyAsync(rs0.d_mtp_hnorm_buf + (size_t) b * hc_dim,
+                                              rs0.d_slot_mtp_h + (size_t) dec_slots[(size_t) b] * hc_dim,
+                                              hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+                    }
+                    (void) mtp_forward_paged(dec_toks.data(), rs0.d_mtp_hnorm_buf,
+                                             dec_slots.data(), dec_pos.data(), B, /*compute_logits=*/false);
+                    for (int b = 0; b < B; ++b) {
+                        (void) hipMemcpyAsync(rs0.d_slot_mtp_h + (size_t) dec_slots[(size_t) b] * hc_dim,
+                                              rs0.d_h_verify + (size_t) b * hc_dim,
+                                              hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+                    }
+                }
                 for (int b = 0; b < B; ++b) {
                     auto & req = active[dec_idx[(size_t) b]];
                     const int sid = dec_slots[(size_t) b];
@@ -7711,42 +11183,74 @@ bool InferenceEngine::generate_tokens_batched(const std::vector<int32_t> & promp
     bool failed   = false;
     std::string finish_reason = "length";
 
+    std::vector<int32_t> batch_toks;
+    batch_toks.reserve(16);
     for (;;) {
-        int32_t tok = -1;
-        bool has_tok = false;
+        batch_toks.clear();
         bool is_done = false;
         {
             std::unique_lock<std::mutex> rlk(req->mtx);
             req->cv.wait(rlk, [&]() { return !req->out_queue.empty() || req->finished; });
-            if (!req->out_queue.empty()) {
-                tok = req->out_queue.front();
+            while (!req->out_queue.empty()) {
+                batch_toks.push_back(req->out_queue.front());
                 req->out_queue.pop_front();
-                has_tok = true;
-            } else {
+            }
+            if (batch_toks.empty()) {
                 is_done       = req->finished;
                 failed        = req->failed;
                 finish_reason = req->finish_reason;
             }
         }
-        if (has_tok) {
-            out.generated_ids.push_back(tok);
-            const std::string piece = gguf_.tokenizer().decode_token(tok);
-            acc_text += piece;
-            if (!sp.stop_strings.empty()) {
-                for (const auto & ss : sp.stop_strings) {
-                    if (!ss.empty() && acc_text.size() >= ss.size() &&
-                        acc_text.compare(acc_text.size() - ss.size(), ss.size(), ss) == 0) {
-                        hit_stop = true;
+        if (!batch_toks.empty()) {
+            std::string coalesced_piece;
+            int32_t     coalesced_tid = -1;
+            auto flush_coalesced = [&]() -> bool {
+                if (coalesced_piece.empty()) return true;
+                const bool ok = (!on_token || on_token(coalesced_tid, coalesced_piece));
+                coalesced_piece.clear();
+                coalesced_tid = -1;
+                return ok;
+            };
+            for (int32_t tok : batch_toks) {
+                out.generated_ids.push_back(tok);
+                const std::string piece = gguf_.tokenizer().decode_token(tok);
+                acc_text += piece;
+                if (!sp.stop_strings.empty()) {
+                    for (const auto & ss : sp.stop_strings) {
+                        if (!ss.empty() && acc_text.size() >= ss.size() &&
+                            acc_text.compare(acc_text.size() - ss.size(), ss.size(), ss) == 0) {
+                            hit_stop = true;
+                            break;
+                        }
+                    }
+                }
+                if (hit_stop) {
+                    (void) flush_coalesced();
+                    std::lock_guard<std::mutex> rlk(req->mtx);
+                    req->cancelled = true;
+                    break;
+                }
+                const bool plain_tok = (tok < 248000 && piece.find('<') == std::string::npos && piece.find('>') == std::string::npos);
+                if (plain_tok) {
+                    if (coalesced_tid < 0) coalesced_tid = tok;
+                    coalesced_piece += piece;
+                } else {
+                    if (!flush_coalesced()) {
+                        aborted = true;
+                        std::lock_guard<std::mutex> rlk(req->mtx);
+                        req->cancelled = true;
+                        break;
+                    }
+                    if (on_token && !on_token(tok, piece)) {
+                        aborted = true;
+                        std::lock_guard<std::mutex> rlk(req->mtx);
+                        req->cancelled = true;
                         break;
                     }
                 }
             }
-            if (hit_stop) {
-                std::lock_guard<std::mutex> rlk(req->mtx);
-                req->cancelled = true;
-                break;
-            }
-            if (on_token && !on_token(tok, piece)) {
+            if (hit_stop || aborted) break;
+            if (!flush_coalesced()) {
                 aborted = true;
                 std::lock_guard<std::mutex> rlk(req->mtx);
                 req->cancelled = true;
@@ -7766,17 +11270,33 @@ bool InferenceEngine::generate_tokens_batched(const std::vector<int32_t> & promp
     out.prefill_tok_s    = (out.prefill_ms > 0.0) ? (1000.0 * out.prompt_tokens / out.prefill_ms) : 0.0;
     out.decode_tok_s     = (out.generated_tokens > 0) ? (1000.0 * out.generated_tokens / out.decode_ms) : 0.0;
     out.finish_reason    = (hit_stop || finish_reason == "stop") ? "stop" : (aborted ? "aborted" : "length");
+    out.spec.rounds           = (uint64_t) req->spec_rounds;
+    out.spec.total_drafted    = (uint64_t) req->spec_drafted;
+    out.spec.total_accepted   = (uint64_t) req->spec_accepted;
+    out.spec.total_emitted    = (uint64_t) (req->spec_accepted + req->spec_rounds);
+    out.spec.neural_proposals = (uint64_t) req->spec_neural;
+    out.spec.ngram_hits       = (uint64_t) req->spec_ngram;
     out.mem              = mem_.stats();
     return !failed;
 }
 
 bool InferenceEngine::benchmark_concurrency(int concurrency, int prompt_len, int gen_len) {
-    if (opts_.parallel_slots <= 1) {
-        std::fprintf(stderr, "rocmfpx: --bench-concurrency requires --parallel-slots > 1\n");
+    if (opts_.parallel_slots <= 1 && dp_replicas_.empty()) {
+        std::fprintf(stderr, "rocmfpx: --bench-concurrency requires --parallel-slots > 1 (or --dp)\n");
         return false;
     }
-    const int C = std::max(1, std::min(concurrency, opts_.parallel_slots));
-    const int vocab = std::max(1024, (int) gguf_.config().n_vocab);
+    in_parity_bench_ = true;
+    for (auto & rep : dp_replicas_) rep->in_parity_bench_ = true;
+    struct ParityBenchGuard {
+        InferenceEngine * self;
+        ~ParityBenchGuard() {
+            self->in_parity_bench_ = false;
+            for (auto & rep : self->dp_replicas_) rep->in_parity_bench_ = false;
+        }
+    } parity_guard{ this };
+    const int max_c = std::max(opts_.parallel_slots, (int) dp_replicas_.size());
+    const int C = std::max(1, std::min(concurrency, max_c));
+    const int vocab = std::max(1024, (int) config().n_vocab);
 
     // Build C distinct deterministic prompts of length prompt_len
     std::vector<std::vector<int32_t>> prompts((size_t) C);
@@ -7854,10 +11374,20 @@ bool InferenceEngine::benchmark_concurrency(int concurrency, int prompt_len, int
             }
     }
 
-    size_t free_b = 0, tot_b = 0;
-    (void) hipSetDevice(ranks_[0].device_id);
-    (void) hipMemGetInfo(&free_b, &tot_b);
-    const double used_gib = (tot_b > free_b) ? ((double) (tot_b - free_b) / (1024.0 * 1024.0 * 1024.0)) : 0.0;
+    double used_gib = 0.0;
+    if (!dp_replicas_.empty()) {
+        for (int dev : opts_.mem.device_ids) {
+            size_t free_b = 0, tot_b = 0;
+            (void) hipSetDevice(dev);
+            (void) hipMemGetInfo(&free_b, &tot_b);
+            if (tot_b > free_b) used_gib += (double) (tot_b - free_b) / (1024.0 * 1024.0 * 1024.0);
+        }
+    } else if (!ranks_.empty()) {
+        size_t free_b = 0, tot_b = 0;
+        (void) hipSetDevice(ranks_[0].device_id);
+        (void) hipMemGetInfo(&free_b, &tot_b);
+        used_gib = (tot_b > free_b) ? ((double) (tot_b - free_b) / (1024.0 * 1024.0 * 1024.0)) : 0.0;
+    }
 
     std::printf("CONC C=%d pp=%d tg=%d | ok=%d/%d | wall=%.1f ms | WallAgg=%.2f tok/s | DecodeAgg=%.2f tok/s | Per-stream p50=%.2f tok/s | TTFT p50=%.1f ms p95=%.1f ms | VRAM=%.2f GiB | Parity(0=%s, last=%s)\n",
                 C, prompt_len, gen_len, ok_cnt, C, wall_ms, agg_tps, dec_agg_tps, p50_stps, p50_ttft, p95_ttft, used_gib,

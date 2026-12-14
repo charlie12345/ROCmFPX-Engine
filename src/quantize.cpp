@@ -65,6 +65,32 @@ const Ue4m3Table & ue4m3_lut() {
     return t;
 }
 
+// Precomputed 256-entry 8D spherical/E8 magnitude table for exact Q2_0_ROCME8 quantization.
+struct RocmE8Table {
+    float mag[256][8];
+    float norm2[256];
+    float inv_norm[256];
+    RocmE8Table() {
+        static const uint64_t raw[256] = ROCME8_TABLE_U64_INIT;
+        for (int j = 0; j < 256; ++j) {
+            const uint64_t v = raw[j];
+            float n2 = 0.0f;
+            for (int i = 0; i < 8; ++i) {
+                const float m = (float) ((v >> (8 * i)) & 0xFFu);
+                mag[j][i] = m;
+                n2 += m * m;
+            }
+            norm2[j]    = n2;
+            inv_norm[j] = 1.0f / std::sqrt(n2);
+        }
+    }
+};
+
+const RocmE8Table & rocme8_lut() {
+    static const RocmE8Table t;
+    return t;
+}
+
 // Exact ROCmTrellis 14-bit codebook LUT.
 const std::array<int8_t, 16384> & trellis_lut() {
     static const std::array<int8_t, 16384> lut = []() {
@@ -176,6 +202,95 @@ void quantize_row_rocmi4(const float * x, uint8_t * dst, int64_t K) {
             out[i] = (uint8_t) ((q0 & 0x0F) | ((q1 & 0x0F) << 4));
         }
         out[16] = sc_u8;
+    }
+}
+
+// Quantize a single FP32 row (length K % 32 == 0) -> Q2_0_ROCME8 (9B per 32 weights, 2.25 bpw).
+// Exact globally optimal 8D spherical/E8 lattice search across all 256 codebook vectors x 5-point UE4M3 refinement!
+void quantize_row_rocme8(const float * x, uint8_t * dst, int64_t K) {
+    const auto & u_lut = ue4m3_lut();
+    const auto & e8    = rocme8_lut();
+    const int64_t nb   = K / 32;
+    float dots[4][256];
+    for (int64_t b = 0; b < nb; ++b) {
+        const float * xb = x + b * 32;
+        uint8_t * out    = dst + (size_t) b * 9;
+        uint8_t signs[4] = {};
+        uint8_t init_idx[4] = {};
+        float   num = 0.0f, den = 0.0f;
+        for (int g = 0; g < 4; ++g) {
+            const float * xg = xb + g * 8;
+            float ax[8];
+            uint8_t sb = 0;
+            for (int i = 0; i < 8; ++i) {
+                if (xg[i] < 0.0f) {
+                    sb |= (uint8_t) (1u << i);
+                    ax[i] = -xg[i];
+                } else {
+                    ax[i] = xg[i];
+                }
+            }
+            signs[g] = sb;
+            float best_cos = -1.0f;
+            int   best_j   = 0;
+            float * dg = dots[g];
+            for (int j = 0; j < 256; ++j) {
+                const float * m = e8.mag[j];
+                const float d = ax[0] * m[0] + ax[1] * m[1] + ax[2] * m[2] + ax[3] * m[3] +
+                                ax[4] * m[4] + ax[5] * m[5] + ax[6] * m[6] + ax[7] * m[7];
+                dg[j] = d;
+                const float cs = d * e8.inv_norm[j];
+                if (cs > best_cos) {
+                    best_cos = cs;
+                    best_j   = j;
+                }
+            }
+            init_idx[g] = (uint8_t) best_j;
+            num += dg[best_j];
+            den += e8.norm2[best_j];
+        }
+        const float d_opt = (den > 0.0f) ? (num / den) : 0.0f;
+        if (d_opt <= 0.0f) {
+            std::memset(out, 0, 9);
+            continue;
+        }
+        const uint8_t u0 = u_lut.encode(d_opt / ROCME8_SCALE_SHIFT);
+        uint8_t best_u = u0;
+        uint8_t best_idx[4] = { init_idx[0], init_idx[1], init_idx[2], init_idx[3] };
+        float   best_obj = 1e30f;
+        for (int du = -2; du <= 2; ++du) {
+            const int cand = (int) u0 + du;
+            if (cand < 1 || cand > 126) continue;
+            const float cd  = ue4m3_to_f32_host((uint8_t) cand) * ROCME8_SCALE_SHIFT;
+            const float cd2 = cd * cd;
+            const float two_cd = 2.0f * cd;
+            float tot_obj = 0.0f;
+            uint8_t cidx[4];
+            for (int g = 0; g < 4; ++g) {
+                const float * dg = dots[g];
+                float g_best = 1e30f;
+                int   g_j    = 0;
+                for (int j = 0; j < 256; ++j) {
+                    const float obj = cd2 * e8.norm2[j] - two_cd * dg[j];
+                    if (obj < g_best) {
+                        g_best = obj;
+                        g_j    = j;
+                    }
+                }
+                cidx[g] = (uint8_t) g_j;
+                tot_obj += g_best;
+            }
+            if (tot_obj < best_obj) {
+                best_obj = tot_obj;
+                best_u   = (uint8_t) cand;
+                for (int g = 0; g < 4; ++g) best_idx[g] = cidx[g];
+            }
+        }
+        for (int g = 0; g < 4; ++g) {
+            out[g]     = signs[g];
+            out[4 + g] = best_idx[g];
+        }
+        out[8] = best_u;
     }
 }
 
@@ -436,12 +551,22 @@ bool should_preswizzle_tensor(const std::string & name, TensorType type, uint32_
     return ((n_dims == 2 && ne[1] >= 16) || (n_dims == 3 && (ne[1] % 16 == 0)));
 }
 
-TensorType parse_quant_type(const std::string & s, bool & is_copy) {
+TensorType parse_quant_type(const std::string & s, bool & is_copy, int & hybrid_mode) {
     is_copy = false;
+    hybrid_mode = 0;
     std::string u = s;
     for (char & c : u) c = (char) std::toupper((unsigned char) c);
     if (u == "COPY" || u == "REPACK" || u == "AUTO") { is_copy = true; return TensorType::UNKNOWN; }
+    if (u == "HYBRID_I4_E8" || u == "HYBRID-I4-E8" || u == "HYBRID_E8_I4" || u == "I4_E8") {
+        hybrid_mode = 1;
+        return TensorType::Q4_0_ROCMI4;
+    }
+    if (u == "ROCME8_MOE" || u == "ROCME8-MOE" || u == "HYBRID_E8_ALL" || u == "E8_MOE") {
+        hybrid_mode = 2;
+        return TensorType::Q4_0_ROCMI4;
+    }
     if (u == "Q4_0_ROCMI4" || u == "ROCMI4" || u == "Q4_I4") return TensorType::Q4_0_ROCMI4;
+    if (u == "Q2_0_ROCME8" || u == "ROCME8" || u == "Q2_E8") return TensorType::Q2_0_ROCME8;
     if (u == "Q6_0_ROCMFPX" || u == "ROCMFP6" || u == "Q6_FP6") return TensorType::Q6_0_ROCMFPX;
     if (u == "Q4_T_ROCMFPX" || u == "Q4_T" || u == "TRELLIS4") return TensorType::Q4_T_ROCMFPX;
     if (u == "Q3_T_ROCMFPX" || u == "Q3_T" || u == "TRELLIS3") return TensorType::Q3_T_ROCMFPX;
@@ -484,7 +609,7 @@ void print_usage() {
         "Options:\n"
         "  -i, --input <path>      Input GGUF, .safetensors file, or Hugging Face model directory\n"
         "  -o, --output <path>     Output pre-swizzled ROCmFPX .safetensors file\n"
-        "  -t, --type <fmt>        copy (zero-loss repack) | Q4_0_ROCMI4 | Q6_0_ROCMFPX | Q4_T_ROCMFPX | Q3_T_ROCMFPX | Q2_T_ROCMFPX | Q8_0\n"
+        "  -t, --type <fmt>        copy | HYBRID_I4_E8 | Q4_0_ROCMI4 | Q2_0_ROCME8 | Q6_0_ROCMFPX | Q4_T_ROCMFPX | Q3_T_ROCMFPX | Q2_T_ROCMFPX | Q8_0\n"
         "  --hadamard <0|256>      Enable Prism Hadamard-256 weight rotation when quantizing (default 0)\n"
         "  --trellis-beam <N>      Viterbi beam width for Q2_T/Q3_T/Q4_T (default 8, higher = better PPL)\n"
         "  --no-preswizzle         Store weights row-major instead of AMD_TILE16_SWIZ\n"
@@ -528,7 +653,8 @@ int main(int argc, char ** argv) {
     }
 
     bool copy_mode = false;
-    TensorType req_type = parse_quant_type(type_str, copy_mode);
+    int hybrid_mode = 0;
+    TensorType req_type = parse_quant_type(type_str, copy_mode, hybrid_mode);
     if (!copy_mode && req_type == TensorType::UNKNOWN) {
         std::fprintf(stderr, "rocmfpx-quantize: unknown target type '%s'\n", type_str.c_str());
         return 1;
@@ -577,13 +703,40 @@ int main(int argc, char ** argv) {
         for (int d = 0; d < 4; ++d) item.ne[d] = ti.ne[d];
 
         const bool is_float_src = (ti.type == TensorType::F32 || ti.type == TensorType::F16 || ti.type == TensorType::BF16);
+        const bool is_ple_table = (ti.name.find("per_layer_token_embd") != std::string::npos);
         const bool lm_q4_repack = (lm_head_q4 && ti.name == "output.weight" &&
                                    ti.type == TensorType::Q8_0 && !ti.is_preswizzled && ti.n_dims == 2 && ti.ne[1] >= 16);
+        const bool can_quant_ple = (!copy_mode && is_float_src && is_ple_table && ti.n_dims == 2 && (ti.ne[0] % 32 == 0));
         const bool can_quant_2d3d = (((!copy_mode && is_float_src) || lm_q4_repack) && !is_sensitive_tensor(ti.name) &&
                                      (ti.n_dims == 2 || ti.n_dims == 3) && ti.ne[1] >= 16);
 
-        if (can_quant_2d3d) {
+        if (can_quant_ple) {
+            // Compress disk-lazy BF16/F16 PLE table -> Q8_0 (~2x smaller NVMe footprint & I/O, 0 B GPU VRAM!)
+            item.out_type      = TensorType::Q8_0;
+            item.will_quantize = true;
+        } else if (can_quant_2d3d) {
             TensorType tgt = req_type;
+            if (hybrid_mode == 1) {
+                // Wave 7D HYBRID_I4_E8 (~3.0 bpw mixed precision):
+                // - Routed MoE gate+up (or dense FFN gate+up) -> Q2_0_ROCME8 (2.25 bpw, native 8D E8 lattice!)
+                // - MoE down_exps, shared experts, GDN, HC, dense down/attn -> Q4_0_ROCMI4 (4.25 bpw)
+                // - Sensitive core (embeddings, MoE attn, dense L0, MTP eh_proj) -> Q8_0 (or Q4_0_ROCMI4 LM head with --lm-head-q4)
+                const bool is_moe_gu = (ti.name.find("ffn_gate_exps.weight") != std::string::npos ||
+                                        ti.name.find("ffn_up_exps.weight") != std::string::npos);
+                const bool is_dense_gu = (out_cfg.n_expert == 0 &&
+                                          (ti.name.find("ffn_gate.weight") != std::string::npos ||
+                                           ti.name.find("ffn_up.weight") != std::string::npos));
+                tgt = (is_moe_gu || is_dense_gu) ? TensorType::Q2_0_ROCME8 : TensorType::Q4_0_ROCMI4;
+            } else if (hybrid_mode == 2) {
+                // Wave 9C ROCME8_MOE (~2.5 bpw all-routed-MoE E8 lattice):
+                // - ALL routed MoE experts (gate+up+down_exps) -> Q2_0_ROCME8 (2.25 bpw, native 8D E8 lattice!)
+                // - Shared experts, GDN, HC, dense FFN -> Q4_0_ROCMI4 (4.25 bpw)
+                // - Sensitive core (embeddings, MoE attn, dense L0, MTP eh_proj) -> Q8_0 (or Q4_0_ROCMI4 LM head with --lm-head-q4)
+                const bool is_moe_all = (ti.name.find("ffn_gate_exps.weight") != std::string::npos ||
+                                         ti.name.find("ffn_up_exps.weight") != std::string::npos ||
+                                         ti.name.find("ffn_down_exps.weight") != std::string::npos);
+                tgt = is_moe_all ? TensorType::Q2_0_ROCME8 : TensorType::Q4_0_ROCMI4;
+            }
             if (ti.name == "output.weight" && lm_head_q4) {
                 tgt = (ti.ne[0] % 32 == 0) ? TensorType::Q4_0_ROCMI4 : ti.type;
             } else if (ti.name == "token_embd.weight" || ti.name == "output.weight" ||
@@ -641,7 +794,9 @@ int main(int argc, char ** argv) {
         }
         item.rel_end = out_nbytes; // temporary store size
         const bool need_scale = item.will_quantize &&
-                                (item.out_type == TensorType::Q4_0_ROCMI4 || item.out_type == TensorType::Q6_0_ROCMFPX) &&
+                                (item.out_type == TensorType::Q4_0_ROCMI4 ||
+                                 item.out_type == TensorType::Q6_0_ROCMFPX ||
+                                 item.out_type == TensorType::Q2_0_ROCME8) &&
                                 item.name.size() > 7 &&
                                 item.name.compare(item.name.size() - 7, 7, ".weight") == 0;
         item.has_companion_scale = need_scale;
@@ -776,17 +931,18 @@ int main(int argc, char ** argv) {
     }
 
     auto t_start = std::chrono::steady_clock::now();
+    const char * mode_lbl = copy_mode ? "repack" : (hybrid_mode == 1 ? "HYBRID_I4_E8" : (hybrid_mode == 2 ? "ROCME8_MOE" : get_type_traits(req_type).name));
     if (json_progress) {
         std::printf("{\"event\":\"start\",\"total_tensors\":%zu,\"total_bytes\":%llu,\"mode\":\"%s\",\"preswizzle\":%s,\"hadamard\":%d}\n",
                     plan.size(), (unsigned long long) total_payload,
-                    copy_mode ? "repack" : get_type_traits(req_type).name,
+                    mode_lbl,
                     do_preswizzle ? "true" : "false", hadamard_blk);
         std::fflush(stdout);
     } else {
         std::printf("rocmfpx-quantize: %s -> %s (%zu tensors, %.2f GiB payload, mode=%s, preswizzle=%s, hadamard=%d, threads=%d)\n",
                     in_path.c_str(), out_path.c_str(), plan.size(),
                     (double) total_payload / (1024.0 * 1024.0 * 1024.0),
-                    copy_mode ? "repack" : get_type_traits(req_type).name,
+                    mode_lbl,
                     do_preswizzle ? "ON" : "OFF", hadamard_blk, n_threads);
     }
 
@@ -837,7 +993,9 @@ int main(int argc, char ** argv) {
                 std::vector<float> plane_scales((size_t) n_planes, 1.0f);
                 std::vector<float> plane_inv_scales((size_t) n_planes, 1.0f);
                 if (item.has_companion_scale) {
-                    const float qmax = (item.out_type == TensorType::Q6_0_ROCMFPX) ? 31.5f : 7.5f;
+                    const float qmax = (item.out_type == TensorType::Q6_0_ROCMFPX) ? 31.5f
+                                     : (item.out_type == TensorType::Q2_0_ROCME8)  ? 1.875f
+                                                                                    : 7.5f;
                     std::vector<float> plane_amax((size_t) n_planes, 0.0f);
                     const int sthr = (int) std::min<int64_t>(n_threads, std::max<int64_t>(1, n_rows / 16));
                     std::vector<std::vector<float>> local_amax((size_t) sthr, std::vector<float>((size_t) n_planes, 0.0f));
@@ -895,6 +1053,7 @@ int main(int argc, char ** argv) {
                             uint8_t * dst_r = q_rowmajor.data() + (size_t) r * out_rb;
                             switch (item.out_type) {
                                 case TensorType::Q4_0_ROCMI4:  quantize_row_rocmi4(frow.data(), dst_r, K); break;
+                                case TensorType::Q2_0_ROCME8:  quantize_row_rocme8(frow.data(), dst_r, K); break;
                                 case TensorType::Q6_0_ROCMFPX: quantize_row_rocmfp6(frow.data(), dst_r, K); break;
                                 case TensorType::Q8_0:         quantize_row_q8_0(frow.data(), dst_r, K); break;
                                 case TensorType::Q2_T_ROCMFPX: quantize_row_trellis<2u>(frow.data(), dst_r, K, trellis_beam); break;

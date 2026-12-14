@@ -409,4 +409,138 @@ SpecVerifyResult SpeculativeEngine::verify(const DraftProposal & prop,
     return res;
 }
 
+namespace {
+
+int32_t sample_cand_vec(const std::vector<SampleCand> & cands,
+                        std::mt19937_64 & rng,
+                        int32_t exclude_id = -1) {
+    if (cands.empty()) return 0;
+    double total = 0.0;
+    int32_t fallback = cands[0].id;
+    for (const auto & c : cands) {
+        if (c.id == exclude_id) continue;
+        total += c.prob;
+        fallback = c.id;
+    }
+    if (total <= 0.0) return fallback;
+    std::uniform_real_distribution<double> u01(0.0, total);
+    const double r = u01(rng);
+    double acc = 0.0;
+    for (const auto & c : cands) {
+        if (c.id == exclude_id) continue;
+        acc += c.prob;
+        if (r <= acc) return c.id;
+    }
+    return fallback;
+}
+
+} // namespace
+
+BlockVerifyOutcome verify_block_exact(const std::vector<int32_t> & drafts,
+                                      const std::vector<std::vector<SampleCand>> & p_rows,
+                                      const std::vector<const std::vector<SampleCand> *> & q_rows,
+                                      std::mt19937_64 & rng) {
+    BlockVerifyOutcome out{};
+    const int K = (int) drafts.size();
+    if (K <= 0 || (int) p_rows.size() <= K) {
+        out.accepted = 0;
+        out.bonus_token = p_rows.empty() ? 0 : sample_cand_vec(p_rows[0], rng, -1);
+        return out;
+    }
+
+    // Forward cumulative ratio: gam[0] = 1, gam[i] = min(1, gam[i-1] * p_{i-1}(x_{i-1}) / q_{i-1}(x_{i-1}))
+    std::vector<double> gam((size_t) (K + 1), 1.0);
+    for (int i = 1; i <= K; ++i) {
+        const int32_t d_tok = drafts[(size_t) (i - 1)];
+        double p_d = 0.0;
+        for (const auto & c : p_rows[(size_t) (i - 1)]) {
+            if (c.id == d_tok) { p_d = c.prob; break; }
+        }
+        const std::vector<SampleCand> * qd = (i - 1 < (int) q_rows.size()) ? q_rows[(size_t) (i - 1)] : nullptr;
+        double q_d = 1.0;
+        if (qd != nullptr && !qd->empty()) {
+            q_d = 0.0;
+            for (const auto & c : *qd) {
+                if (c.id == d_tok) { q_d = c.prob; break; }
+            }
+        }
+        gam[(size_t) i] = (q_d > 0.0) ? std::min(1.0, gam[(size_t) (i - 1)] * (p_d / q_d)) : 0.0;
+    }
+
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    if (gam[(size_t) K] >= 1.0 - 1e-12 || u01(rng) < gam[(size_t) K]) {
+        out.accepted = K;
+        out.bonus_token = sample_cand_vec(p_rows[(size_t) K], rng, -1);
+        return out;
+    }
+
+    std::vector<SampleCand> res_dist;
+    for (int j = K - 1; j >= 1; --j) {
+        const auto & pj = p_rows[(size_t) j];
+        const std::vector<SampleCand> * qj = (j < (int) q_rows.size()) ? q_rows[(size_t) j] : nullptr;
+        const double gj = gam[(size_t) j];
+        res_dist.clear();
+        double Mj = 0.0;
+        double p_sum = 0.0;
+        for (const auto & pc : pj) {
+            p_sum += pc.prob;
+            double qv = 0.0;
+            if (qj != nullptr && !qj->empty()) {
+                for (const auto & qc : *qj) {
+                    if (qc.id == pc.id) { qv = qc.prob; break; }
+                }
+            } else if (pc.id == drafts[(size_t) j]) {
+                qv = 1.0;
+            }
+            const double rv = gj * pc.prob - qv;
+            if (rv > 0.0) {
+                res_dist.push_back({ pc.id, pc.logit, rv });
+                Mj += rv;
+            }
+        }
+        double q_sum = 1.0;
+        if (qj != nullptr && !qj->empty()) {
+            q_sum = 0.0;
+            for (const auto & qc : *qj) q_sum += qc.prob;
+        }
+        const double Uj = Mj + std::max(0.0, q_sum - gj * p_sum);
+        const bool acc_j = (Uj <= 1e-15) ? (Mj > 1e-15) : (u01(rng) * Uj < Mj);
+        if (acc_j && Mj > 1e-15) {
+            for (auto & rc : res_dist) rc.prob /= Mj;
+            out.accepted = j;
+            out.bonus_token = sample_cand_vec(res_dist, rng, -1);
+            return out;
+        }
+    }
+
+    // Fallback to tau = 0: sample from exact residual (p_0 - q_0)_+
+    out.accepted = 0;
+    const auto & p0d = p_rows[0];
+    const std::vector<SampleCand> * q0d = (!q_rows.empty()) ? q_rows[0] : nullptr;
+    if (q0d != nullptr && !q0d->empty()) {
+        res_dist.clear();
+        double rsum = 0.0;
+        for (const auto & pc : p0d) {
+            double qv = 0.0;
+            for (const auto & qc : *q0d) {
+                if (qc.id == pc.id) { qv = qc.prob; break; }
+            }
+            const double rv = pc.prob - qv;
+            if (rv > 0.0) {
+                res_dist.push_back({ pc.id, pc.logit, rv });
+                rsum += rv;
+            }
+        }
+        if (rsum > 1e-12) {
+            for (auto & rc : res_dist) rc.prob /= rsum;
+            out.bonus_token = sample_cand_vec(res_dist, rng, -1);
+        } else {
+            out.bonus_token = sample_cand_vec(p0d, rng, -1);
+        }
+    } else {
+        out.bonus_token = sample_cand_vec(p0d, rng, drafts[0]);
+    }
+    return out;
+}
+
 } // namespace rocmfpx

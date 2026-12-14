@@ -1656,6 +1656,11 @@ tbody tr:last-child td { border-bottom: none; }
               <div class="desc">Maximum decode &amp; WMMA speed native AMD INT4.</div>
               <div class="fmt-fit"></div>
             </div>
+            <div class="fmt-card" data-fmt="HYBRID_I4_E8" data-bpw="3.05">
+              <div class="title">HYBRID_I4_E8 <span class="badge amd">~3.05 bpw</span></div>
+              <div class="desc">Mixed Q2_0_ROCME8 gate/up + Q4_0_ROCMI4 down/shexp/GDN (DP-ready).</div>
+              <div class="fmt-fit"></div>
+            </div>
             <div class="fmt-card" data-fmt="Q3_T_ROCMFPX" data-bpw="3.30">
               <div class="title">Q3_T_ROCMFPX <span class="badge vio">3.3 bpw</span></div>
               <div class="desc">Compact 3-bit ROCmTrellis (~25% smaller VRAM).</div>
@@ -1794,7 +1799,14 @@ tbody tr:last-child td { border-bottom: none; }
           <input id="ld-kvmb" type="number" min="0" max="65536" step="256" value="0">
         </div>
       </div>
-      <div class="grid grid-2">
+      <div class="grid grid-3">
+        <div>
+          <label class="muted" style="display:block; margin-bottom:4px; font-weight:600;">Multi-GPU Mode</label>
+          <select id="ld-mgpu">
+            <option value="tp">Tensor Parallel (TP)</option>
+            <option value="dp">Data Parallel (DP — Zero AllReduce)</option>
+          </select>
+        </div>
         <div>
           <label class="muted" style="display:block; margin-bottom:4px; font-weight:600;">KV Cache Precision</label>
           <select id="ld-kv">
@@ -1806,9 +1818,9 @@ tbody tr:last-child td { border-bottom: none; }
           <label class="muted" style="display:block; margin-bottom:4px; font-weight:600;">Speculative Mode</label>
           <select id="ld-spec">
             <option value="none">none (Plain Decode)</option>
-            <option value="ngram">ngram (Prompt-Aware Solo-Spec)</option>
+            <option value="ngram">ngram (Prompt-Aware Spec)</option>
             <option value="hybrid">hybrid (MTP + N-gram)</option>
-            <option value="mtp-greedy">mtp-greedy (Native MTP)</option>
+            <option value="mtp-greedy">mtp-greedy (Batched Native MTP)</option>
             <option value="dflash2">dflash2 (Block-Diffusion Draft)</option>
           </select>
         </div>
@@ -2175,7 +2187,8 @@ async function pollStatus() {
 
       const parN = st.parallel_slots || 1;
       const specLbl = (st.spec_mode || 'none').toUpperCase() + (st.draft_mode && st.draft_mode !== 'OFF' ? ' · ' + st.draft_mode : '');
-      $('#kpi-spec').textContent = parN > 1 ? `Batch C=${parN} · ${specLbl}` : specLbl;
+      const dpTag = st.data_parallel ? `DP×${st.dp_replicas || 2} ` : '';
+      $('#kpi-spec').textContent = parN > 1 ? `${dpTag}Batch C=${parN} · ${specLbl}` : `${dpTag}${specLbl}`;
       $('#kpi-spec-sub').textContent = `Ctx ${fmtNum(st.max_seq_len)} · ${st.kv_type || 'F16'} KV · GPU[${(st.devices || [0]).join(',')}]`;
 
       $('#kpi-vram').textContent = `${(usedMb/1024).toFixed(1)} / ${(totMb/1024).toFixed(1)} GiB`;
@@ -2427,6 +2440,7 @@ window.openLoadModal = function(pathOverride = '') {
   $('#ld-par').value = st.parallel_slots || 16;
   $('#ld-kvmb').value = 0;
   $('#ld-kv').value = (st.kv_type === 'Q8_0') ? 'Q8_0' : 'F16';
+  $('#ld-mgpu').value = st.data_parallel ? 'dp' : 'tp';
   $('#ld-spec').value = st.spec_mode || 'ngram';
   $('#ld-err').style.display = 'none';
 
@@ -2465,6 +2479,7 @@ $('#btn-load-confirm').addEventListener('click', async () => {
     parallel_slots: Number($('#ld-par').value) || 16,
     kv_pool_mb: Number($('#ld-kvmb').value) || 0,
     kv_type: $('#ld-kv').value,
+    data_parallel: $('#ld-mgpu').value === 'dp',
     spec_mode: $('#ld-spec').value
   };
   const btn = $('#btn-load-confirm');

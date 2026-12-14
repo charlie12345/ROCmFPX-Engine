@@ -98,12 +98,36 @@ void launch_add_f32_q8_to_bf16(const float * local_f32, const uint8_t * local_q8
 void launch_p2p_q8_push(const float * src_f32, uint8_t * peer_q8,
                         uint32_t * peer_sig, const uint32_t * d_epoch,
                         int slot, int64_t n, hipStream_t stream);
+void launch_p2p_q8_push_bf16(const uint16_t * src_bf16, uint8_t * peer_q8,
+                             uint32_t * peer_sig, const uint32_t * d_epoch,
+                             int slot, int64_t n, hipStream_t stream);
 void launch_p2p_wait_unpack_f32(const uint8_t * local_q8, float * dst_f32,
                                 uint32_t * local_sig, const uint32_t * d_epoch,
                                 int slot, int64_t n, hipStream_t stream);
 void launch_p2p_wait_add_f32_q8_to_bf16(const float * local_f32, const uint8_t * local_q8, uint16_t * dst_bf16,
                                         uint32_t * local_sig, const uint32_t * d_epoch,
                                         int slot, int64_t n, hipStream_t stream);
+void launch_p2p_wait_add_bf16_q8_to_bf16(const uint16_t * local_bf16, const uint8_t * local_q8, uint16_t * dst_bf16,
+                                         uint32_t * local_sig, const uint32_t * d_epoch,
+                                         int slot, int64_t n, hipStream_t stream);
+// Wave 9A: RDNA4 gfx12 Single-Read Per-Row FP8-E4M3 Coalesced uint4 PCIe-Gen5 Posted-Write AllGather & ReduceScatter!
+void launch_p2p_fp8_push(const float * src_f32, uint8_t * peer_fp8,
+                         uint32_t * peer_sig, const uint32_t * d_epoch,
+                         int slot, int64_t n_rows, int64_t d_model, hipStream_t stream,
+                         uint32_t * local_fp8 = nullptr, float * local_sc = nullptr);
+void launch_p2p_fp8_push_bf16(const uint16_t * src_bf16, uint8_t * peer_fp8,
+                              uint32_t * peer_sig, const uint32_t * d_epoch,
+                              int slot, int64_t n_rows, int64_t d_model, hipStream_t stream);
+void launch_p2p_wait_unpack_fp8_f32(const uint8_t * local_fp8, float * dst_f32,
+                                    uint32_t * local_sig, const uint32_t * d_epoch,
+                                    int slot, int64_t n_rows, int64_t d_model, hipStream_t stream,
+                                    uint32_t * cache_fp8 = nullptr, float * cache_sc = nullptr);
+void launch_p2p_wait_add_f32_fp8_to_bf16(const float * local_f32, const uint8_t * local_fp8, uint16_t * dst_bf16,
+                                         uint32_t * local_sig, const uint32_t * d_epoch,
+                                         int slot, int64_t n_rows, int64_t d_model, hipStream_t stream);
+void launch_p2p_wait_add_bf16_fp8_to_bf16(const uint16_t * local_bf16, const uint8_t * local_fp8, uint16_t * dst_bf16,
+                                          uint32_t * local_sig, const uint32_t * d_epoch,
+                                          int slot, int64_t n_rows, int64_t d_model, hipStream_t stream);
 
 // 3. Fused Hadamard-256 FWHT + sign flip (Prism Hadamard-256 input rotation, Wave32 register butterfly).
 void launch_fwht256_f32(const float * x, const int8_t * signs, float * y,
@@ -179,7 +203,9 @@ bool launch_moe_ffn(KernelContext & kctx,
                     float * hc_res_combine = nullptr,
                     const float * hc_inject = nullptr,
                     int hc_count = 0,
-                    bool * out_hc_combined_partsq = nullptr);
+                    bool * out_hc_combined_partsq = nullptr,
+                    bool out_bf16 = false,
+                    bool * out_moe_deferred_reduce = nullptr);
 
 // 7. Embedding lookup (supports Q6_K, Q8_0, Q8_0_ROCMFPX, Q4_0_ROCMI4, Q4_T/Q3_T/Q2_T, F16, BF16, F32).
 void launch_embed_lookup(const DeviceTensor & embd, const int32_t * token_ids_dev,
@@ -337,15 +363,19 @@ bool launch_hc_combine_norm_bf16(float * res_hc, const float * block_out,
                                  const uint16_t * block_out_bf16 = nullptr, bool out_fp8 = false);
 void launch_hc_combine_bf16_in(float * res_hc, const uint16_t * block_out_bf16, const float * inject,
                                int64_t n_tokens, int64_t d_model, int hc, hipStream_t stream);
-// Direct PCIe-P2P 2-GPU Fused AllReduce + HC Combine (+ optional next HC RMSNorm -> xn + Q8) for T=1..16!
-// 100% HIP-Graph capturable across both GPUs via uncached SCOPE_SYS atomic signal flags!
+// Direct PCIe-P2P 2-GPU Fused 1x Posted-Write Push + Local Spin + HC Combine (+ optional next HC RMSNorm -> xn + Q8) for T=1..64!
+// 100% HIP-Graph capturable across both GPUs via uncached SCOPE_SYS per-(slot, tok) atomic flags (ZERO PCIe reads!).
 bool launch_p2p_hc_combine_norm_q8(KernelContext & kctx,
-                                   const float * self_buf, const float * peer_buf,
+                                   const float * self_buf, const float * self_recv, float * peer_recv,
                                    uint32_t * self_sig, uint32_t * peer_sig,
                                    const uint32_t * d_epoch, int slot, int rank,
                                    float * res_hc, const float * inject,
                                    const float * w_next_norm, float * next_xn,
-                                   int64_t n_tokens, int64_t d_model, int hc, float eps, hipStream_t stream);
+                                   int64_t n_tokens, int64_t d_model, int hc, float eps, hipStream_t stream,
+                                   const float * moe_entry_out = nullptr,
+                                   const float * moe_topk_weights = nullptr,
+                                   const float * moe_shexp_gate = nullptr,
+                                   int moe_top_k = 0);
 // Fused T=1..16 Split-K (SK=4) Output Projection + HC Combine (+ optional next HC RMSNorm -> xn + Q8!).
 bool launch_linear_splitk_hc_combine(KernelContext & kctx, const DeviceTensor & W,
                                      const float * X_f32, float * res_hc, const float * inject,
@@ -362,7 +392,7 @@ void launch_shexp_fast(KernelContext & kctx,
                        float * dst_proj_out, int64_t n_tokens,
                        const int8_t * signs_in, const int8_t * signs_down,
                        bool add_to_dst, bool reuse_q8, hipStream_t stream,
-                       float swiglu_limit = 0.0f);
+                       float swiglu_limit = 0.0f, bool out_bf16 = false);
 void launch_split_qkv_gate(const float * qkvz, float * qkv, float * z,
                            int64_t n_tokens, int64_t qkv_dim, int64_t z_dim, hipStream_t stream);
 void launch_split_ba(const float * ba, float * beta, float * alpha,
@@ -385,6 +415,8 @@ void launch_mtp_eh_concat(const float * e_norm, const float * h_norm, float * eh
                           int64_t n_tokens, int64_t d_model, int hc, hipStream_t stream);
 void launch_quant_bf16_to_rocmi4_swiz(const uint16_t * src_bf16, uint8_t * dst_swiz,
                                       int64_t n_rows, int64_t n_cols, hipStream_t stream);
+void launch_quant_bf16_to_q8_swiz(const uint16_t * src_bf16, uint8_t * dst_swiz,
+                                  int64_t n_rows, int64_t n_cols, hipStream_t stream);
 
 // 14d. DFlash2 Block-Diffusion Drafter Helpers (Target Feature Capture, Dynamic Conv, Non-Causal Sliding Attn, Top-K)
 void launch_hc_mean_capture(const float * res_hc, float * dst_feats,
@@ -392,14 +424,29 @@ void launch_hc_mean_capture(const float * res_hc, float * dst_feats,
                             int slot, int n_slots, hipStream_t stream);
 void launch_dflash2_conv(const float * x, const float * dyn, const float * base_kernel,
                          float * out, int64_t B, int64_t D,
-                         int k_size, int group_size, int side, hipStream_t stream);
+                         int k_size, int group_size, int side, hipStream_t stream,
+                         int blk_stride = 0);
+void launch_rmsnorm_to_q8(KernelContext & kctx, const float * x, const float * w, float * y,
+                          int64_t n_tokens, int64_t dim, float eps, hipStream_t stream);
+void launch_dflash2_conv_to_q8(KernelContext & kctx, const float * x, const float * dyn,
+                               const float * base_kernel, int64_t B, int64_t D,
+                               int k_size, int group_size, int blk_stride, hipStream_t stream);
+void launch_dflash2_conv_add_rmsnorm_to_q8(KernelContext & kctx, const float * x, const float * dyn,
+                                           const float * base_kernel, float * h_res,
+                                           const float * w_next_norm, float * out_hn,
+                                           int64_t B, int64_t D, int k_size, int group_size,
+                                           int blk_stride, float eps, hipStream_t stream);
+bool launch_wmma_gate_up_silu_to_q8(KernelContext & kctx, const DeviceTensor & W_gate, const DeviceTensor & W_up,
+                                    int32_t * out_qs, float * out_d, int64_t n_tokens, hipStream_t stream);
 void launch_dflash2_qk_norm_rope(float * q, float * k,
                                  const float * q_norm_w, const float * k_norm_w,
                                  int64_t B, int64_t pos_start,
                                  int64_t n_head, int64_t n_head_kv,
                                  int64_t head_dim, float freq_base, float norm_eps,
                                  hipStream_t stream,
-                                 const int32_t * d_pos = nullptr);
+                                 const int32_t * d_pos = nullptr,
+                                 int blk_stride = 0,
+                                 int64_t qkv_stride = 0);
 void launch_dflash2_attn(const float * q_blk,
                          const uint16_t * k_ctx, const uint16_t * v_ctx,
                          const float * k_blk, const float * v_blk,
@@ -407,7 +454,42 @@ void launch_dflash2_attn(const float * q_blk,
                          int64_t n_head, int64_t n_head_kv, int64_t head_dim,
                          int64_t max_seq, float scale, hipStream_t stream,
                          KernelContext * kctx = nullptr,
-                         const int32_t * d_ctx_meta = nullptr);
+                         const int32_t * d_ctx_meta = nullptr,
+                         bool is_causal = false);
+void launch_dflash2_attn_batched(const float * q_blk,
+                                 const uint16_t * k_ctx_slots, const uint16_t * v_ctx_slots,
+                                 const float * k_blk, const float * v_blk,
+                                 float * out, int C, int B_blk,
+                                 const int32_t * d_slot_ids, const int32_t * d_slot_ctx, const int32_t * d_slot_ring,
+                                 int64_t sliding_window, int64_t n_head, int64_t n_head_kv,
+                                 int64_t head_dim, int64_t max_seq, float scale,
+                                 hipStream_t stream, KernelContext * kctx, bool is_causal = false,
+                                 int64_t qkv_stride = 0);
+void launch_dflash2_rope_kv_store_batched(float * k, const float * v,
+                                          uint16_t * k_ctx_slots, uint16_t * v_ctx_slots,
+                                          int64_t n_tokens, const int32_t * d_slot_ids, const int32_t * d_pos,
+                                          int single_slot_id, int64_t single_pos_start,
+                                          int64_t n_head_kv, int64_t head_dim, float freq_base,
+                                          int64_t kv_cap, const float * k_norm_w, float norm_eps,
+                                          hipStream_t stream, int64_t kv_stride = 0);
+
+// Wave 9L-1: Packed multi-segment GDN Conv1D+SiLU+L2Norm + 4-col Exact FP32 Recurrence (1 launch for all N<=16 segments!)
+struct PackedGdnSegs {
+    int     n_segs;
+    int32_t tok_off[16];
+    int32_t len[16];
+    float * conv_ptrs[16];
+    float * ssm_ptrs[16];
+};
+bool launch_gdn_packed_prefill(const float * qkv_mixed, const float * conv_w,
+                               const float * g_in, const float * beta_in,
+                               float * conv_out, float * out,
+                               const PackedGdnSegs & segs,
+                               int64_t n_k_heads, int64_t n_v_heads,
+                               int64_t head_dim, int64_t d_conv, int64_t qkv_stride,
+                               float eps, hipStream_t stream);
+void launch_gather_rows_f32(const float * src, float * dst, const int32_t * d_indices,
+                            int n_rows, int64_t row_elems, hipStream_t stream);
 void launch_apply_penalties_f32(float * logits, int64_t n_rows, int64_t vocab_local, int64_t vocab_offset,
                                 const int32_t * pen_ids, const int32_t * pen_cnts, int n_pen,
                                 float rep_pen, float pres_pen, float freq_pen, hipStream_t stream);
@@ -645,5 +727,44 @@ void launch_ple_conv_silu_add_batched(const float * norm_gated, const float * ga
                                       float * const * d_slot_ple_ptrs, float * res_hc,
                                       int64_t B, int64_t hc_dim, int kern, int dil,
                                       hipStream_t stream);
+
+// Wave 7C: Batched Speculative Exact-FP32 GDN / Conv1D / PLE Read-Only Verify + Register-Replay Commit!
+// For C streams x S = (K + 1) <= 8 consecutive candidate tokens (B = C * S <= 64):
+//   - Verify reads each stream's state ONCE (0 writes to recurrent state!), computing all S outputs 0-ULP bit-exact.
+//   - Commit replays exactly d_commit_steps[c] in [0..S] steps in registers and writes state ONCE.
+void launch_ssm_conv1d_silu_batched_spec(const float * qkv_mixed, const float * conv_w,
+                                         float * const * d_slot_conv_ptrs, float * conv_out,
+                                         float * saved_qkv,
+                                         int64_t C, int64_t S, int64_t conv_dim, int64_t d_conv,
+                                         int64_t qkv_stride, int64_t l2_n_k_heads, int64_t l2_head_dim,
+                                         float l2_eps, hipStream_t stream);
+
+void launch_ssm_conv1d_commit_spec(const float * saved_qkv, float * const * d_slot_conv_ptrs,
+                                   const int32_t * d_commit_steps,
+                                   int64_t C, int64_t S, int64_t conv_dim, int64_t d_conv,
+                                   hipStream_t stream);
+
+void launch_gdn_step_batched_spec(const float * conv_out, const float * g_in, const float * beta_in,
+                                  float * const * d_slot_ssm_ptrs, float * out,
+                                  int64_t C, int64_t S, int64_t n_k_heads, int64_t n_v_heads,
+                                  int64_t head_dim, float eps, hipStream_t stream,
+                                  bool qk_already_normed = true);
+
+void launch_gdn_commit_spec(const float * conv_out, const float * g_in, const float * beta_in,
+                            float * const * d_slot_ssm_ptrs, const int32_t * d_commit_steps,
+                            int64_t C, int64_t S, int64_t n_k_heads, int64_t n_v_heads,
+                            int64_t head_dim, hipStream_t stream);
+
+void launch_ple_conv_silu_add_batched_spec(const float * norm_gated, const float * gated,
+                                           const void * conv_w, TensorType conv_w_type,
+                                           float * const * d_slot_ple_ptrs, float * res_hc,
+                                           float * saved_ng,
+                                           int64_t C, int64_t S, int64_t hc_dim, int kern, int dil,
+                                           hipStream_t stream);
+
+void launch_ple_conv_commit_spec(const float * saved_ng, float * const * d_slot_ple_ptrs,
+                                 const int32_t * d_commit_steps,
+                                 int64_t C, int64_t S, int64_t hc_dim, int kern, int dil,
+                                 hipStream_t stream);
 
 } // namespace rocmfpx

@@ -120,8 +120,9 @@ void print_usage() {
         "  -m <path>             Path to GGUF model (Q2_T/Q3_T/Q4_T/ROCmI4/Q6_K/Q8_0/BF16/F16)\n"
         "  -md <path>            Optional draft GGUF model (MTP/DFlash/DFlash2)\n"
         "  --devices <0|1|0,1>   AMD GPU indices (0, 1, or 0,1 for dual-GPU RCCL TP)\n"
-        "  --parallel <tp|pp|N>  Multi-GPU mode (tp/pp) OR integer N (2..64) for concurrent batching slots\n"
-        "  --parallel-slots <N>  Number of concurrent continuous-batching slots (1..64, default 1)\n"
+        "  --parallel <tp|pp|dp|N> Multi-GPU mode (tp/pp/dp) OR integer N (2..128) for concurrent batching slots\n"
+        "  --dp                  Enable Multi-GPU Data Parallelism (1 full replica per GPU, ZERO PCIe AllReduce)\n"
+        "  --parallel-slots <N>  Number of concurrent continuous-batching slots (1..128, default 1)\n"
         "  --kv-type <f16|q8_0>  KV cache dtype (alias: --kv-cache; auto Q8_0 for >=16 parallel slots)\n"
         "  --kv-pool-mb <N>      Optional cap on paged KV pool size in MiB (0 = auto-size from VRAM)\n"
         "  --tp-split <r0,r1|auto> Asymmetric TP MoE split ratio (default auto on uneven VRAM)\n"
@@ -196,16 +197,21 @@ int main(int argc, char ** argv) {
         else if (a == "-m" && need(1))                opts.model_path = argv[++i];
         else if (a == "-md" && need(1))               opts.draft_model_path = argv[++i];
         else if (a == "--devices" && need(1))         opts.mem.device_ids = parse_devices(argv[++i]);
+        else if (a == "--dp" || a == "--data-parallel") {
+            opts.data_parallel = true;
+        }
         else if (a == "--parallel" && need(1)) {
             std::string pm = argv[++i];
             if (!pm.empty() && pm[0] >= '0' && pm[0] <= '9') {
-                opts.parallel_slots = std::max(1, std::min(64, std::atoi(pm.c_str())));
+                opts.parallel_slots = std::max(1, std::min(128, std::atoi(pm.c_str())));
+            } else if (pm == "dp") {
+                opts.data_parallel = true;
             } else {
                 opts.mem.parallel_mode = (pm == "pp") ? rocmfpx::ParallelMode::LAYER_PARALLEL
                                                       : rocmfpx::ParallelMode::TENSOR_PARALLEL;
             }
         }
-        else if (a == "--parallel-slots" && need(1))  opts.parallel_slots = std::max(1, std::min(64, std::atoi(argv[++i])));
+        else if (a == "--parallel-slots" && need(1))  opts.parallel_slots = std::max(1, std::min(128, std::atoi(argv[++i])));
         else if (a == "--kv-pool-mb" && need(1))      opts.kv_pool_mb = (size_t) std::max<long long>(0, std::atoll(argv[++i]));
         else if (a == "--tp-split" && need(1))        opts.mem.tp_split = parse_floats(argv[++i]);
         else if (a == "--usb4" && need(1)) {
@@ -289,7 +295,7 @@ int main(int argc, char ** argv) {
             conc_tg   = std::max(1, std::atoi(argv[++i]));
             int max_c = 1;
             for (int c : conc_list) max_c = std::max(max_c, c);
-            if (opts.parallel_slots < max_c) opts.parallel_slots = std::min(64, std::max(2, max_c));
+            if (opts.parallel_slots < max_c) opts.parallel_slots = std::min(128, std::max(2, max_c));
             if (!ctx_explicit && opts.max_seq_len < conc_pp + conc_tg + 64) {
                 opts.max_seq_len = conc_pp + conc_tg + 64;
             }

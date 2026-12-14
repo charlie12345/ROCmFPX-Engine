@@ -343,6 +343,58 @@ With automatic **Asymmetric TP MoE Sharding** (`--tp-split auto`, 64-aligned per
 #### `ROCmFPX Studio v2` End-to-End Verification (`1× R9700`, Live HTTP)
 - Verified `GET /` (zero-dependency HTML + `node --check` validated JS), `GET /api/status` (batch slots, Paged KV pages/tokens, lazy FP32 state, dual throughput sparkline fields), `GET /api/gpus`, `GET /api/jobs`, `POST /api/bench/quick` (in-process `PP64 = 2,858.9 tok/s | TG32 = 228.13 tok/s`), and **`POST /api/model/load` live VRAM hot-swap** (`MiniCPM5-15B` -> `GLM-4.7-Flash` in **`1.0 s`** with clean request drain, refreshed Jinja2 template profile, and verified post-swap `/v1/chat/completions`).
 
+---
+
+### 9F. Waves 7–9 — `2× R9700 TP` Concurrent Speculative Serving (`DFlash2` + Lossless Block Verification + Zero-Spill Kernel Overhaul, BetterBench v1.0)
+
+100% original MIT ROCmFPX kernels & serving architecture on **`2× AMD Radeon AI PRO R9700`** (`gfx1201`, stock 300 W TDP, PCIe Gen5 P2P=ON):
+- **Core Waves 7–9 Upgrades**:
+  - **Concurrent Multi-Stream Speculative Decoding (`C = 1..16`)**: Dual-GPU split `DFlash2` block-diffusion drafting (`dual_body_graph` / `dual_lm_graph` / `dual_inj_graph` with fused `L.w_qkv` + zero-copy `L.w_kv` stride), overlapped async `commit_stream` + HIP-graphed `commit_graph_exec[C][S]` state commit (`ev_verify_done`/`ev_commit_done`), and lossless Sun et al. **Block Verification** (`rocmfpx::verify_block_exact` in `src/speculative.cpp`, verified in `[TEST 19]`).
+  - **Zero-LDS Direct-K4 Exact-FP32 MoE Router GEMM (`k_gemm_f32_tn_k4<8/16/32>`)**: `#pragma unroll 4` -> `24 / 32 / 48` VGPRs (`0 B` spills), eliminating 4-way LDS bank conflicts & 2× weight reads while preserving 0-ULP batch-invariance across `T = 1..128`.
+  - **CompactMoE & P2P Fusion**: 128-row zero-LDS-reduction `k_moe_compact_down_128_q8_rocmi4`, zero-LDS direct L1 `k_moe_compact_gu_q8_rocmi4` + IEEE-strict non-reassociable VGPR reduction/activation barriers (`dev_fadd_strict` / `dev_fmul_strict`) guaranteeing 0-ULP bit-exact `cnt == 1` vs `cnt > 1` invariance under `-ffast-math`, and vectorized `float4` register-direct MoE reduction + immediate PCIe posted-write push (`k_p2p_moe_reduce_push_hc_combine_norm_q8`).
+  - **Parallel Multi-Segment Packed GDN Prefill & Unified Short-Prefill Dispatch**: `launch_gdn_packed_prefill` (`k_ssm_conv1d_silu_packed_d4` + `k_gdn_step_packed_hd128`) packing all `len <= 256` burst segments into 2 kernel launches, plus unified `T <= 128` Q8 / `T >= 129` FP8 dispatch eliminating the `+1.41 ms` cliff at `T = 65..128`.
+- **Engineering Audit Gates (All Verified on Final Committed Binary)**:
+  - **Register Spill Audit (`gfx1201`)**: **`TOTAL=739 SPILLED=0`** (`0 B` private scratch across 100% of compiled kernels).
+  - **Cross-Arch Build**: Clean `hipcc` compilation across `gfx1030` (RDNA2), `gfx1100` (RDNA3), `gfx1151` (Strix Halo / RDNA3.5), and `gfx1201` (RDNA4).
+  - **Self-Test Suite (`test-rocmfpx-engine`)**: **`19 / 19 ALL PASS`** — `[TEST 18]` extended with Qwen4-scale (`2048×512`, `E=256`, `B=17, 64, 128`) non-power-of-2 per-expert scale & skewed `c_e > 16` repeated-run 0-ULP invariance for both `Q4_0_ROCMI4` and `HYBRID-I4-E8`, plus `[TEST 19]` lossless Block Verification (`Joint3_TV = 0.00640 < 0.010` over 200K Monte Carlo trials, `MeanAcc = 2.0294 vs 1.8539`, `Edge = 1`).
+  - **Exact Parity & Clean Teardown (`ROCMFPX_EXACT_PARITY=1`, `2× R9700 TP`, HIP Graphs ON)**:
+    - `DFlash2` (`--spec hybrid`, `--bench-concurrency 1,4,8 128 128`): `C=1`, `C=4`, `C=8` all **`Parity(0=EXACT, last=EXACT)`**, exit code **`0`**.
+    - `--spec ngram` (`S <= 16` HIP graphs, `--bench-concurrency 1,4,8 128 64`): `C=1`, `C=4`, `C=8` all **`Parity(0=EXACT, last=EXACT)`**, exit code **`0`**.
+  - **WebUI JS Syntax & GPU Faults**: `node --check` clean on `include/rocmfpx/webui.hpp`; **`0`** `amdgpu` GPU faults / resets (`journalctl -k`); clean `SIGTERM` server teardown exit code **`0`** after 376 live HTTP/SSE requests.
+
+#### Unified `BetterBench v1.0` Results (`Qwen4-35B-A3B-HYBRID-I4-E8.safetensors` + `DFlash2`, `2× R9700 TP`)
+- **Single Server Config**: `--devices 0,1 --parallel tp --spec hybrid --parallel-slots 16 --ctx 32768 --batch 4096 --server --no-webui`
+- **Checkpoint Composition**: `33.41 GiB` total (`5.09 bpw` across `56.38B` total params: `13.11 GiB` / `3.14 bpw` on the `35.88B` core + `20.27 GiB` / `8.50 bpw` `Q8_0` NVMe PLE table)
+- **Sampling & Protocol**: `temp = 0.7`, `top_p = 0.95`, `top_k = 20`, cold nonce prefix cache, 3 warmup + 5 measured passes per category, 48 requests per concurrency level
+
+| Single-Stream Category (`C = 1`, 5 passes) | TTFT p50 (ms) | Update p50 (ms) | Update p99 (ms) | Tok/Update | Decode Median (tok/s) |
+|---|---:|---:|---:|---:|---:|
+| `json` | 28.0 | 10.0 | 11.3 | 4.37 | **442.4** |
+| `math` | 27.8 | 10.1 | 11.2 | 4.19 | **415.7** |
+| `code` | 27.3 | 10.1 | 11.2 | 3.34 | **381.1** |
+| `file_edit` | 32.8 | 10.1 | 11.3 | 3.93 | **361.5** |
+| `summarization` | 34.5 | 10.1 | 11.2 | 3.23 | **330.4** |
+| `reasoning` | 28.2 | 10.1 | 11.0 | 2.74 | **324.2** |
+| `prose` | 25.5 | 10.1 | 11.0 | 2.43 | **244.9** |
+| `chat` | 32.3 | 10.0 | 13.3 | 2.55 | **239.8** |
+| **Weighted Combined (BetterBench formula)** | **29.0** | **10.1** | **11.1** | — | **351.4** |
+
+| Prefill Target Depth (2 warmup + 8 runs, cold nonce) | Prompt Tokens (med) | TTFT p50 (ms) | PP 1% Low (tok/s) | PP Median (tok/s) | PP 99% High (tok/s) |
+|---:|---:|---:|---:|---:|---:|
+| **2,000** | 1,534 | 93.7 | 16,175.9 | **16,374.7** | 16,447.2 |
+| **8,000** | 5,936 | 327.2 | 18,076.1 | **18,133.0** | 18,192.2 |
+| **16,000** | 11,794 | 648.7 | 18,161.6 | **18,188.7** | 18,216.8 |
+| **32,000** | 23,494 | 1,381.7 | 16,851.2 | **16,997.3** | 17,021.6 |
+
+| Concurrency Level (48 reqs/level, cold nonce) | Completed | Aggregate (tok/s) | TTFT p50 (ms) | TTFT p99 (ms) | Per-Req Decode Median (tok/s) |
+|---:|---:|---:|---:|---:|---:|
+| **C = 1** | 48 / 48 | **316.9** | 28.4 | 41.7 | 353.4 |
+| **C = 2** | 48 / 48 | **508.7** | 37.6 | 50.5 | 272.3 |
+| **C = 4** | 48 / 48 | **730.8** | 40.6 | 91.2 | 208.1 |
+| **C = 8** | 48 / 48 | **965.3** | 46.6 | 127.3 | 147.4 |
+
+*(Note: 3 immediate back-to-back follow-up standalone `C = 8` sweeps on the same warm server at `temp = 0.7` measured `937.5`, `935.0`, and `949.8 tok/s` with `TTFT p50 = 45.6–46.3 ms`, reflecting stochastic speculative acceptance and sustained-load variance around ~935–975 tok/s.)*
+
 
 
 

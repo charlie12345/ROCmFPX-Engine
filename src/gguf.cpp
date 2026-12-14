@@ -1368,6 +1368,8 @@ bool parse_hf_config_json_str(const std::string & raw, ModelConfig & cfg) {
     }
     if (const Json * df = j.get("dflash_config"); df && df->is_obj()) {
         cfg.dflash2.enabled          = true;
+        cfg.dflash2.is_causal        = j.bool_or("is_causal", df->bool_or("causal", false));
+        cfg.dflash2.capture_d_norm   = (j.get("specforge_artifact") != nullptr || cfg.dflash2.is_causal);
         cfg.dflash2.block_size       = (int32_t) df->int_or("block_size", 8);
         cfg.dflash2.mask_token_id    = (int32_t) df->int_or("mask_token_id", -1);
         cfg.dflash2.conv_kernel_size = (int32_t) df->int_or("conv_kernel_size", 2);
@@ -1971,6 +1973,87 @@ bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
     data_offset_ = (r.pos + alignment - 1) & ~(alignment - 1);
     for (auto & ti : tensors_) {
         ti.abs_offset = data_offset_ + ti.rel_offset;
+        ti.shard_idx  = 0;
+    }
+
+    // Native Multi-Shard GGUF support (*-00001-of-0000N.gguf, e.g. split BF16/FP16 HuggingFace GGUFs)!
+    const uint32_t split_count = kv_u64.count("split.count") ? (uint32_t) kv_u64["split.count"] : 1u;
+    if (split_count > 1u && split_count <= 256u) {
+        const size_t of_pos = path.rfind("-of-");
+        if (of_pos != std::string::npos && of_pos >= 6 && path[of_pos - 6] == '-') {
+            const std::string prefix = path.substr(0, of_pos - 5);
+            const std::string suffix = path.substr(of_pos);
+            for (uint32_t si = 1u; si < split_count; ++si) {
+                char num_buf[16];
+                std::snprintf(num_buf, sizeof(num_buf), "%05u", si + 1u);
+                const std::string spath = prefix + num_buf + suffix;
+                const int sfd = fpx::open_read(spath.c_str());
+                if (sfd < 0) {
+                    std::fprintf(stderr, "rocmfpx: failed to open split GGUF shard %s\n", spath.c_str());
+                    close();
+                    return false;
+                }
+                const int64_t ssz = fpx::file_size(sfd);
+                if (ssz < 24) {
+                    fpx::close_file(sfd);
+                    close();
+                    return false;
+                }
+                const size_t s_fsize = (size_t) ssz;
+                const size_t s_mlen  = use_mmap ? s_fsize : std::min<size_t>(s_fsize, 128ull * 1024 * 1024);
+                void * s_base = fpx::map_read(sfd, s_mlen);
+                if (!s_base) {
+                    fpx::close_file(sfd);
+                    close();
+                    return false;
+                }
+                shards_.push_back({ spath, sfd, s_base, s_mlen, s_fsize });
+                Reader sr{ (const uint8_t *) s_base, s_mlen, 0 };
+                char smagic[4];
+                uint32_t sver = 0;
+                uint64_t s_nt = 0, s_nkv = 0;
+                if (!sr.read(smagic) || std::memcmp(smagic, "GGUF", 4) != 0 ||
+                    !sr.read(sver) || !sr.read(s_nt) || !sr.read(s_nkv)) {
+                    close();
+                    return false;
+                }
+                uint64_t s_align = alignment;
+                for (uint64_t k = 0; k < s_nkv; ++k) {
+                    std::string skey;
+                    uint32_t svt = 0;
+                    if (!sr.read_string(skey) || !sr.read(svt)) { close(); return false; }
+                    if (skey == "general.alignment" && (svt == GGUF_UINT32 || svt == GGUF_UINT64)) {
+                        uint64_t av = 0;
+                        if (!read_scalar_u64(sr, svt, av)) { close(); return false; }
+                        if (av > 0) s_align = av;
+                    } else {
+                        if (!skip_val(sr, svt)) { close(); return false; }
+                    }
+                }
+                const size_t base_idx = tensors_.size();
+                tensors_.resize(base_idx + (size_t) s_nt);
+                for (uint64_t i = 0; i < s_nt; ++i) {
+                    auto & ti = tensors_[base_idx + (size_t) i];
+                    if (!sr.read_string(ti.name) || !sr.read(ti.n_dims)) { close(); return false; }
+                    for (uint32_t d = 0; d < ti.n_dims && d < 4; ++d) {
+                        uint64_t v = 1;
+                        if (!sr.read(v)) { close(); return false; }
+                        ti.ne[d] = (int64_t) v;
+                    }
+                    uint32_t t_raw = 0;
+                    if (!sr.read(t_raw) || !sr.read(ti.rel_offset)) { close(); return false; }
+                    ti.type      = (TensorType) t_raw;
+                    ti.shard_idx = (int) si;
+                    const size_t n_rows = (size_t) (ti.ne[1] * ti.ne[2] * ti.ne[3]);
+                    ti.nbytes    = row_nbytes(ti.type, ti.ne[0]) * n_rows;
+                    tensor_index_[ti.name] = base_idx + (size_t) i;
+                }
+                const uint64_t s_doff = (sr.pos + s_align - 1) & ~(s_align - 1);
+                for (uint64_t i = 0; i < s_nt; ++i) {
+                    tensors_[base_idx + (size_t) i].abs_offset = s_doff + tensors_[base_idx + (size_t) i].rel_offset;
+                }
+            }
+        }
     }
 
     // Populate universal ModelConfig from ${arch}.* keys.
@@ -2135,10 +2218,11 @@ bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
     tok_.init_from_vocab(std::move(vocab_tokens), std::move(vocab_merges), cfg_.bos_token_id, cfg_.eos_token_id,
                          byte_level, std::move(vocab_special_flags));
 
-    if (!use_mmap && mmap_base_) {
-        fpx::unmap(mmap_base_, map_len);
+    if (!use_mmap) {
+        for (auto & s : shards_) {
+            if (s.mmap_base) { fpx::unmap(s.mmap_base, s.map_len); s.mmap_base = nullptr; s.map_len = 0; }
+        }
         mmap_base_ = nullptr;
-        if (!shards_.empty()) { shards_[0].mmap_base = nullptr; shards_[0].map_len = 0; }
     }
     return true;
 }

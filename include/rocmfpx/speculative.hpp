@@ -68,6 +68,27 @@ struct SpecVerifyResult {
     int                  rewind_from = 0; // State rollback position if any draft rejected
 };
 
+// Candidate token with logit and normalized probability for exact stochastic verification.
+struct SampleCand {
+    int32_t id    = 0;
+    float   logit = 0.0f;
+    double  prob  = 0.0;
+};
+
+struct BlockVerifyOutcome {
+    int     accepted    = 0;  // Number of draft tokens accepted in [0..K]
+    int32_t bonus_token = -1; // Exact lossless residual / bonus token
+};
+
+// Lossless Exact Block Verification (Sun et al., ICLR 2025):
+// Given K drafted tokens drafts[0..K-1], target distributions p_rows[0..K], and draft distributions q_rows[0..K-1]
+// (a nullptr or empty entry at step i denotes a point-mass draft on drafts[i]), accepts the longest lossless prefix
+// tau in [0..K] and samples the exact residual/bonus token so the joint output matches the target distribution exactly.
+BlockVerifyOutcome verify_block_exact(const std::vector<int32_t> & drafts,
+                                      const std::vector<std::vector<SampleCand>> & p_rows,
+                                      const std::vector<const std::vector<SampleCand> *> & q_rows,
+                                      std::mt19937_64 & rng);
+
 struct SpecStats {
     uint64_t rounds            = 0;
     uint64_t total_drafted     = 0;

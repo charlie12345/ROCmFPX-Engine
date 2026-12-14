@@ -4093,6 +4093,139 @@ bool test_wave3_wave4_batch_invariance(int dev) {
     }
     (void) hipFree(W_rt.ptr); (void) hipFree(d_rs);
 
+    // 4d. CompactMoE Qwen4-scale (Dm=2048, Dff=512, E=256, Ku=8, B=64 & 128, skewed routing c_e > 16 + repeated determinism)
+    {
+        const int64_t Dm_q = 2048, Dff_q = 512;
+        const int E_q = 256, Ku_q = 8, B_qmax = 128;
+        KernelContext kctx_q;
+        if (!kctx_q.init(dev, 64ull * 1024 * 1024, 36ull * 1024 * 1024, st, false) ||
+            !kctx_q.init_moe(128, E_q, Ku_q + 1, (int) Dm_q, (int) Dff_q)) {
+            kctx_q.destroy();
+            ok_moe = false;
+        } else {
+            kctx_q.batch_invariant = true;
+            std::vector<float> hxq((size_t) (B_qmax * Dm_q));
+            for (int b = 0; b < B_qmax; ++b) {
+                for (int d = 0; d < Dm_q; ++d) {
+                    // Dim 0 = +1 for all tokens (drives e=0..2 to c_e=B); dim 1 = +1 for b<17, -1 for b>=17 (drives e=3 to c_e=17 -> 16+1 tail!)
+                    if (d == 0)      hxq[(size_t) b * Dm_q + d] = 1.0f;
+                    else if (d == 1) hxq[(size_t) b * Dm_q + d] = (b < 17) ? 1.0f : -1.0f;
+                    else             hxq[(size_t) b * Dm_q + d] = ud(rng) * 0.5f;
+                }
+            }
+            float * dxq = nullptr, * dyq = nullptr;
+            (void) hipMalloc(&dxq, hxq.size() * 4);
+            (void) hipMemcpy(dxq, hxq.data(), hxq.size() * 4, hipMemcpyHostToDevice);
+            (void) hipMalloc(&dyq, hxq.size() * 4);
+            std::vector<float> hrt_q((size_t) (E_q * Dm_q)), hrs_q((size_t) Dm_q);
+            for (int e = 0; e < E_q; ++e) {
+                for (int d = 0; d < Dm_q; ++d) {
+                    float v = ud(rng) * 0.25f;
+                    if (d == 0 && e < 3)  v = 25.0f;
+                    if (d == 1 && e == 3) v = 25.0f;
+                    hrt_q[(size_t) e * Dm_q + d] = v;
+                }
+            }
+            for (float & v : hrs_q) v = ud(rng) * 0.3f;
+            DeviceTensor Wrt_q{}; Wrt_q.type = TensorType::F32; Wrt_q.layout = WeightLayout::GGUF_ROW_MAJOR;
+            Wrt_q.tier = MemoryTier::VRAM; Wrt_q.ne[0] = Dm_q; Wrt_q.ne[1] = E_q; Wrt_q.tensor_scale = 1.0f;
+            (void) hipMalloc(&Wrt_q.ptr, hrt_q.size() * 4);
+            (void) hipMemcpy(Wrt_q.ptr, hrt_q.data(), hrt_q.size() * 4, hipMemcpyHostToDevice);
+            float * drs_q = nullptr;
+            (void) hipMalloc(&drs_q, hrs_q.size() * 4);
+            (void) hipMemcpy(drs_q, hrs_q.data(), hrs_q.size() * 4, hipMemcpyHostToDevice);
+
+            auto make_q2e8_q = [&](int64_t M, int64_t K, int64_t planes) -> DeviceTensor {
+                const size_t rb = row_nbytes(TensorType::Q2_0_ROCME8, K);
+                std::vector<uint8_t> raw((size_t) (planes * M) * rb);
+                for (auto & b : raw) b = (uint8_t) bd(rng);
+                for (int64_t r = 0; r < planes * M; ++r)
+                    for (int64_t bk = 0; bk < K / 32; ++bk)
+                        raw[(size_t) r * rb + (size_t) bk * 9 + 8] = (uint8_t) (0x34 + (bd(rng) & 0x1F));
+                const int64_t M_pad = ((M + 15) / 16) * 16;
+                std::vector<uint8_t> sw((size_t) (planes * M_pad) * rb, 0);
+                const size_t pb = (size_t) M * rb, sw_pb = (size_t) M_pad * rb;
+                for (int64_t p = 0; p < planes; ++p)
+                    MemoryManager::preswizzle_tile16(raw.data() + (size_t) p * pb, sw.data() + (size_t) p * sw_pb, TensorType::Q2_0_ROCME8, M, K);
+                DeviceTensor dt{};
+                (void) hipMalloc(&dt.ptr, sw.size());
+                (void) hipMemcpy(dt.ptr, sw.data(), sw.size(), hipMemcpyHostToDevice);
+                dt.type = TensorType::Q2_0_ROCME8; dt.layout = WeightLayout::AMD_TILE16_SWIZ; dt.tier = MemoryTier::VRAM;
+                dt.device_id = dev; dt.ne[0] = K; dt.ne[1] = M; dt.ne[2] = planes; dt.ne[3] = 1;
+                dt.nbytes = sw.size(); dt.tensor_scale = 0.25f;
+                return dt;
+            };
+
+            auto run_q4_scale_check = [&](bool hybrid_e8, const char * tag) {
+                DeviceTensor Wg_q = hybrid_e8 ? make_q2e8_q(Dff_q, Dm_q, E_q) : make_q4_swiz(Dff_q, Dm_q, E_q);
+                DeviceTensor Wu_q = hybrid_e8 ? make_q2e8_q(Dff_q, Dm_q, E_q) : make_q4_swiz(Dff_q, Dm_q, E_q);
+                DeviceTensor Wd_q = make_q4_swiz(Dm_q, Dff_q, E_q);
+                DeviceTensor Wgs_q = make_q4_swiz(Dff_q, Dm_q, 1);
+                DeviceTensor Wus_q = make_q4_swiz(Dff_q, Dm_q, 1);
+                DeviceTensor Wds_q = make_q4_swiz(Dm_q, Dff_q, 1);
+                // Non-power-of-2 per-expert scales (matches real checkpoints & catches -ffast-math reassociation between cnt==1 and cnt>1!)
+                std::vector<float> h_esg((size_t) E_q), h_esu((size_t) E_q), h_esd((size_t) E_q);
+                for (int e = 0; e < E_q; ++e) {
+                    h_esg[e] = 0.17f + 0.0013f * (float) e;
+                    h_esu[e] = 0.23f + 0.0017f * (float) e;
+                    h_esd[e] = 0.19f + 0.0011f * (float) e;
+                }
+                float * d_esg = nullptr, * d_esu = nullptr, * d_esd = nullptr;
+                (void) hipMalloc(&d_esg, (size_t) E_q * 4);
+                (void) hipMalloc(&d_esu, (size_t) E_q * 4);
+                (void) hipMalloc(&d_esd, (size_t) E_q * 4);
+                (void) hipMemcpy(d_esg, h_esg.data(), (size_t) E_q * 4, hipMemcpyHostToDevice);
+                (void) hipMemcpy(d_esu, h_esu.data(), (size_t) E_q * 4, hipMemcpyHostToDevice);
+                (void) hipMemcpy(d_esd, h_esd.data(), (size_t) E_q * 4, hipMemcpyHostToDevice);
+                Wg_q.expert_scales_dev = d_esg; Wu_q.expert_scales_dev = d_esu; Wd_q.expert_scales_dev = d_esd;
+                Wgs_q.tensor_scale = 0.313f; Wus_q.tensor_scale = 0.271f; Wds_q.tensor_scale = 0.193f;
+                std::vector<float> ref_q((size_t) (B_qmax * Dm_q));
+                for (int b = 0; b < B_qmax; ++b) {
+                    (void) launch_moe_ffn(kctx_q, Wrt_q, Wg_q, Wu_q, Wd_q, dxq + (size_t) b * Dm_q, dyq, 1, E_q, Ku_q,
+                                          nullptr, nullptr, true, st, false, &Wgs_q, &Wus_q, &Wds_q, drs_q);
+                    (void) hipMemcpyAsync(ref_q.data() + (size_t) b * Dm_q, dyq, (size_t) Dm_q * 4, hipMemcpyDeviceToHost, st);
+                }
+                (void) hipStreamSynchronize(st);
+                const int Bqs[] = { 17, 64, 128 };
+                for (int B : Bqs) {
+                    std::vector<float> prev((size_t) (B * Dm_q));
+                    for (int rep = 0; rep < 4; ++rep) {
+                        (void) launch_moe_ffn(kctx_q, Wrt_q, Wg_q, Wu_q, Wd_q, dxq, dyq, B, E_q, Ku_q,
+                                              nullptr, nullptr, true, st, false, &Wgs_q, &Wus_q, &Wds_q, drs_q);
+                        std::vector<float> cur((size_t) (B * Dm_q));
+                        (void) hipMemcpyAsync(cur.data(), dyq, cur.size() * 4, hipMemcpyDeviceToHost, st);
+                        (void) hipStreamSynchronize(st);
+                        if (!check_eq(cur, ref_q, B * (int) Dm_q)) {
+                            for (int ii = 0; ii < B * (int) Dm_q; ++ii) {
+                                if (cur[ii] != ref_q[ii]) {
+                                    std::fprintf(stderr, "    [FAIL] %s B=%d rep=%d vs ref_b1! tok=%d d=%d got=%.8f ref=%.8f diff=%.2e\n",
+                                                 tag, B, rep, ii / (int) Dm_q, ii % (int) Dm_q, cur[ii], ref_q[ii], cur[ii] - ref_q[ii]);
+                                    break;
+                                }
+                            }
+                            ok_moe = false;
+                            break;
+                        }
+                        if (rep > 0 && !check_eq(cur, prev, B * (int) Dm_q)) {
+                            std::fprintf(stderr, "    [FAIL] %s B=%d rep=%d NON-DETERMINISTIC!\n", tag, B, rep);
+                            ok_moe = false;
+                            break;
+                        }
+                        prev.swap(cur);
+                    }
+                }
+                (void) hipFree(d_esg); (void) hipFree(d_esu); (void) hipFree(d_esd);
+                (void) hipFree(Wg_q.ptr); (void) hipFree(Wu_q.ptr); (void) hipFree(Wd_q.ptr);
+                (void) hipFree(Wgs_q.ptr); (void) hipFree(Wus_q.ptr); (void) hipFree(Wds_q.ptr);
+            };
+            run_q4_scale_check(false, "CompactMoE-Q4-2048x512");
+            run_q4_scale_check(true,  "CompactMoE-HYBRID-2048x512");
+            (void) hipFree(Wrt_q.ptr); (void) hipFree(drs_q);
+            (void) hipFree(dxq); (void) hipFree(dyq);
+            kctx_q.destroy();
+        }
+    }
+
     // 5. launch_flash_attention (F16 + Q8_0, kv_len=4354, n_head=16, n_head_kv=2, head_dim=256)
     const int64_t NH = 16, NKV = 2, HD = 256, MAXS = 4480, POS0 = 4234;
     std::vector<float> hq((size_t) (B_max * NH * HD));
@@ -4557,6 +4690,118 @@ bool test_wave3_wave4_batch_invariance(int dev) {
             ok_bple = false;
         }
     }
+
+    // (e) Wave 7C: Batched Speculative Read-Only Verify + Register-Replay Commit (0-ULP Bit-Exact!)
+    // Tests C=4 streams x S=5 consecutive candidate tokens (B_tot=20) with commit_steps={1, 2, 4, 5}!
+    bool ok_w7spec = true;
+    {
+        constexpr int SC = 4, SS = 5, SB = SC * SS;
+        const int32_t h_csteps[SC] = { 1, 2, 4, 5 };
+        const size_t cs_row  = (size_t) (W4_CD * (W4_DCONV - 1));
+        const size_t ss_row  = (size_t) (W4_NV * W4_GHD * W4_GHD);
+        const size_t pcs_row = (size_t) (W4_PLE_D * W4_PLE_HIST);
+
+        // Reference: run each stream c=0..SC-1 sequentially step-by-step (B=1) and record outputs & state at commit_steps[c]!
+        std::vector<float> ref_sgdn((size_t) (SB * W4_NV * W4_GHD));
+        std::vector<float> ref_sple((size_t) (SB * W4_PLE_D));
+        std::vector<float> ref_scs((size_t) SC * cs_row);
+        std::vector<float> ref_sss((size_t) SC * ss_row);
+        std::vector<float> ref_spcs((size_t) SC * pcs_row);
+
+        (void) hipMemcpyAsync(d_cs_pool,  h_cs0.data(),  (size_t) SC * cs_row * 4,  hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(d_ss_pool,  h_ss0.data(),  (size_t) SC * ss_row * 4,  hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(d_pcs_pool, h_pcs0.data(), (size_t) SC * pcs_row * 4, hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(d_pres,     h_pres.data(), (size_t) (SB * W4_PLE_D) * 4, hipMemcpyHostToDevice, st);
+        for (int c = 0; c < SC; ++c) {
+            for (int s = 0; s < SS; ++s) {
+                const int b = c * SS + s;
+                launch_ssm_conv1d_silu_batched(d_qkv_b + (size_t) b * W4_CD, d_cw_b, d_cs_ptrs + c,
+                                               d_co_b + (size_t) b * W4_CD, 1, W4_CD, W4_DCONV, W4_CD, W4_NK, W4_GHD, 1e-6f, st);
+                launch_gdn_step_batched(d_co_b + (size_t) b * W4_CD, d_g_b + (size_t) b * W4_NV, d_bt_b + (size_t) b * W4_NV,
+                                        d_ss_ptrs + c, d_go_b + (size_t) b * W4_NV * W4_GHD, 1, W4_NK, W4_NV, W4_GHD, 1e-6f, st, true);
+                launch_ple_conv_silu_add_batched(d_png + (size_t) b * W4_PLE_D, d_pgt + (size_t) b * W4_PLE_D,
+                                                 d_pcw, TensorType::F32, d_pcs_ptrs + c, d_pres + (size_t) b * W4_PLE_D,
+                                                 1, W4_PLE_D, W4_PLE_K, W4_PLE_DIL, st);
+                if (s + 1 == h_csteps[c]) {
+                    (void) hipMemcpyAsync(ref_scs.data()  + (size_t) c * cs_row,  h_cs_p[(size_t) c],  cs_row * 4,  hipMemcpyDeviceToHost, st);
+                    (void) hipMemcpyAsync(ref_sss.data()  + (size_t) c * ss_row,  h_ss_p[(size_t) c],  ss_row * 4,  hipMemcpyDeviceToHost, st);
+                    (void) hipMemcpyAsync(ref_spcs.data() + (size_t) c * pcs_row, h_pcs_p[(size_t) c], pcs_row * 4, hipMemcpyDeviceToHost, st);
+                }
+            }
+        }
+        (void) hipMemcpyAsync(ref_sgdn.data(), d_go_b, ref_sgdn.size() * 4, hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(ref_sple.data(), d_pres, ref_sple.size() * 4, hipMemcpyDeviceToHost, st);
+        (void) hipStreamSynchronize(st);
+
+        // Candidate: batched spec verify (read-only!) + commit!
+        std::vector<float *> h_sc_p((size_t) SB), h_ss_sp((size_t) SB), h_spc_p((size_t) SB);
+        for (int c = 0; c < SC; ++c) {
+            for (int s = 0; s < SS; ++s) {
+                h_sc_p[(size_t) (c * SS + s)]  = h_cs_p[(size_t) c];
+                h_ss_sp[(size_t) (c * SS + s)] = h_ss_p[(size_t) c];
+                h_spc_p[(size_t) (c * SS + s)] = h_pcs_p[(size_t) c];
+            }
+        }
+        float ** d_sc_ptrs = nullptr, ** d_ss_sptrs = nullptr, ** d_spc_ptrs = nullptr;
+        float * d_sv_qkv = nullptr, * d_sv_ng = nullptr;
+        int32_t * d_csteps = nullptr;
+        (void) hipMalloc(&d_sc_ptrs,  (size_t) SB * sizeof(float *)); (void) hipMemcpy(d_sc_ptrs,  h_sc_p.data(),  (size_t) SB * sizeof(float *), hipMemcpyHostToDevice);
+        (void) hipMalloc(&d_ss_sptrs, (size_t) SB * sizeof(float *)); (void) hipMemcpy(d_ss_sptrs, h_ss_sp.data(), (size_t) SB * sizeof(float *), hipMemcpyHostToDevice);
+        (void) hipMalloc(&d_spc_ptrs, (size_t) SB * sizeof(float *)); (void) hipMemcpy(d_spc_ptrs, h_spc_p.data(), (size_t) SB * sizeof(float *), hipMemcpyHostToDevice);
+        (void) hipMalloc(&d_sv_qkv,   (size_t) (SB * W4_CD) * 4);
+        (void) hipMalloc(&d_sv_ng,    (size_t) (SB * W4_PLE_D) * 4);
+        (void) hipMalloc(&d_csteps,   (size_t) SC * sizeof(int32_t)); (void) hipMemcpy(d_csteps, h_csteps, (size_t) SC * sizeof(int32_t), hipMemcpyHostToDevice);
+
+        (void) hipMemcpyAsync(d_cs_pool,  h_cs0.data(),  (size_t) SC * cs_row * 4,  hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(d_ss_pool,  h_ss0.data(),  (size_t) SC * ss_row * 4,  hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(d_pcs_pool, h_pcs0.data(), (size_t) SC * pcs_row * 4, hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(d_pres,     h_pres.data(), (size_t) (SB * W4_PLE_D) * 4, hipMemcpyHostToDevice, st);
+
+        launch_ssm_conv1d_silu_batched_spec(d_qkv_b, d_cw_b, d_sc_ptrs, d_co_b, d_sv_qkv,
+                                            SC, SS, W4_CD, W4_DCONV, W4_CD, W4_NK, W4_GHD, 1e-6f, st);
+        launch_gdn_step_batched_spec(d_co_b, d_g_b, d_bt_b, d_ss_sptrs, d_go_b,
+                                     SC, SS, W4_NK, W4_NV, W4_GHD, 1e-6f, st, true);
+        launch_ple_conv_silu_add_batched_spec(d_png, d_pgt, d_pcw, TensorType::F32, d_spc_ptrs, d_pres, d_sv_ng,
+                                              SC, SS, W4_PLE_D, W4_PLE_K, W4_PLE_DIL, st);
+
+        std::vector<float> got_sgdn(ref_sgdn.size()), got_sple(ref_sple.size());
+        std::vector<float> ro_cs((size_t) SC * cs_row), ro_ss((size_t) SC * ss_row), ro_pcs((size_t) SC * pcs_row);
+        (void) hipMemcpyAsync(got_sgdn.data(), d_go_b,    got_sgdn.size() * 4, hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(got_sple.data(), d_pres,    got_sple.size() * 4, hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(ro_cs.data(),    d_cs_pool,  ro_cs.size() * 4,   hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(ro_ss.data(),    d_ss_pool,  ro_ss.size() * 4,   hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(ro_pcs.data(),   d_pcs_pool, ro_pcs.size() * 4,  hipMemcpyDeviceToHost, st);
+        (void) hipStreamSynchronize(st);
+
+        if (!check_eq(got_sgdn, ref_sgdn, (int) got_sgdn.size()) ||
+            !check_eq(got_sple, ref_sple, (int) got_sple.size()) ||
+            !check_eq(ro_cs,  h_cs0,  (int) ro_cs.size()) ||
+            !check_eq(ro_ss,  h_ss0,  (int) ro_ss.size()) ||
+            !check_eq(ro_pcs, h_pcs0, (int) ro_pcs.size())) {
+            std::fprintf(stderr, "    [FAIL] Wave 7C SpecVerify outputs or read-only invariant diverged!\n");
+            ok_w7spec = false;
+        }
+
+        launch_ssm_conv1d_commit_spec(d_sv_qkv, d_sc_ptrs, d_csteps, SC, SS, W4_CD, W4_DCONV, st);
+        launch_gdn_commit_spec(d_co_b, d_g_b, d_bt_b, d_ss_sptrs, d_csteps, SC, SS, W4_NK, W4_NV, W4_GHD, st);
+        launch_ple_conv_commit_spec(d_sv_ng, d_spc_ptrs, d_csteps, SC, SS, W4_PLE_D, W4_PLE_K, W4_PLE_DIL, st);
+
+        std::vector<float> cm_cs(ref_scs.size()), cm_ss(ref_sss.size()), cm_pcs(ref_spcs.size());
+        (void) hipMemcpyAsync(cm_cs.data(),  d_cs_pool,  cm_cs.size() * 4,  hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(cm_ss.data(),  d_ss_pool,  cm_ss.size() * 4,  hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(cm_pcs.data(), d_pcs_pool, cm_pcs.size() * 4, hipMemcpyDeviceToHost, st);
+        (void) hipStreamSynchronize(st);
+
+        if (!check_eq(cm_cs,  ref_scs,  (int) cm_cs.size()) ||
+            !check_eq(cm_ss,  ref_sss,  (int) cm_ss.size()) ||
+            !check_eq(cm_pcs, ref_spcs, (int) cm_pcs.size())) {
+            std::fprintf(stderr, "    [FAIL] Wave 7C SpecCommit recurrent state diverged!\n");
+            ok_w7spec = false;
+        }
+        (void) hipFree(d_sc_ptrs); (void) hipFree(d_ss_sptrs); (void) hipFree(d_spc_ptrs);
+        (void) hipFree(d_sv_qkv);  (void) hipFree(d_sv_ng);    (void) hipFree(d_csteps);
+    }
+
     (void) hipFree(d_qkv_b); (void) hipFree(d_cw_b); (void) hipFree(d_co_b);
     (void) hipFree(d_g_b); (void) hipFree(d_bt_b); (void) hipFree(d_go_b);
     (void) hipFree(d_cs_pool); (void) hipFree(d_ss_pool); (void) hipFree(d_pcs_pool);
@@ -4568,12 +4813,175 @@ bool test_wave3_wave4_batch_invariance(int dev) {
 
     const bool ok = ok_q4_2k && ok_q4_12k && ok_q6k && ok_f32 && ok_bf16 &&
                     ok_hc && ok_ba && ok_moe && ok_fa16 && ok_faq8 && ok_gdn &&
-                    ok_pfa && ok_pmla && ok_pg4 && ok_bgdn && ok_bple;
-    std::printf("  Lin(I4:%d/%d Q6K:%d F32:%d BF16:%d) HC=%d BA=%d MoE=%d FA(16:%d Q8:%d) GDN=%d | W4/6(PagedFA=%d MLA=%d G4=%d BGDN=%d BPLE=%d) | %s\n",
+                    ok_pfa && ok_pmla && ok_pg4 && ok_bgdn && ok_bple && ok_w7spec;
+    std::printf("  Lin(I4:%d/%d Q6K:%d F32:%d BF16:%d) HC=%d BA=%d MoE=%d FA(16:%d Q8:%d) GDN=%d | W4/6/7(PagedFA=%d MLA=%d G4=%d BGDN=%d BPLE=%d W7Spec=%d) | %s\n",
                 (int) ok_q4_2k, (int) ok_q4_12k, (int) ok_q6k, (int) ok_f32, (int) ok_bf16,
                 (int) ok_hc, (int) ok_ba, (int) ok_moe, (int) ok_fa16, (int) ok_faq8, (int) ok_gdn,
-                (int) ok_pfa, (int) ok_pmla, (int) ok_pg4, (int) ok_bgdn, (int) ok_bple,
+                (int) ok_pfa, (int) ok_pmla, (int) ok_pg4, (int) ok_bgdn, (int) ok_bple, (int) ok_w7spec,
                 ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool test_block_verification_exactness() {
+    std::printf("[TEST 19] Lossless Block Verification Exactness (Sun et al., 200K Monte Carlo TV & Gain vs Leviathan)\n");
+    constexpr int V = 4;
+    constexpr int K = 3;
+    constexpr int N_TRIALS = 200000;
+
+    // Context-dependent target P(x_t | prefix) and mismatched draft Q(x_t | prefix) where Q over-proposes
+    // at step 0 and under-proposes at step 1 so joint Block Verification rescues prefixes Leviathan rejects!
+    auto target_dist = [&](const std::vector<int32_t> & pref) -> std::vector<SampleCand> {
+        static const double p0[V] = { 0.40, 0.30, 0.20, 0.10 };
+        static const double p1[V][V] = {
+            { 0.55, 0.20, 0.15, 0.10 },
+            { 0.15, 0.50, 0.25, 0.10 },
+            { 0.10, 0.20, 0.50, 0.20 },
+            { 0.25, 0.25, 0.25, 0.25 },
+        };
+        static const double p2[V][V] = {
+            { 0.60, 0.15, 0.15, 0.10 },
+            { 0.20, 0.45, 0.20, 0.15 },
+            { 0.15, 0.15, 0.55, 0.15 },
+            { 0.10, 0.30, 0.20, 0.40 },
+        };
+        const double * row = p0;
+        if (pref.size() == 1)      row = p1[pref[0]];
+        else if (pref.size() >= 2) row = p2[(pref[pref.size() - 2] + pref.back()) % V];
+        std::vector<SampleCand> out;
+        out.reserve(V);
+        for (int i = 0; i < V; ++i) out.push_back({ i, 0.0f, row[i] });
+        return out;
+    };
+    auto draft_dist = [&](const std::vector<int32_t> & pref) -> std::vector<SampleCand> {
+        // Deliberately over-proposes token 0 at step 0 (q0=0.65 > p0=0.40 -> p/q = 0.615)
+        // and under-proposes token 0 at step 1 after 0 (q1=0.30 < p1=0.55 -> p/q = 1.833 -> joint ratio > 1!)
+        static const double q0[V] = { 0.65, 0.15, 0.12, 0.08 };
+        static const double q1[V][V] = {
+            { 0.30, 0.30, 0.25, 0.15 },
+            { 0.25, 0.35, 0.25, 0.15 },
+            { 0.20, 0.25, 0.35, 0.20 },
+            { 0.35, 0.20, 0.25, 0.20 },
+        };
+        static const double q2[V][V] = {
+            { 0.40, 0.25, 0.20, 0.15 },
+            { 0.25, 0.30, 0.25, 0.20 },
+            { 0.20, 0.20, 0.40, 0.20 },
+            { 0.20, 0.25, 0.25, 0.30 },
+        };
+        const double * row = q0;
+        if (pref.size() == 1)      row = q1[pref[0]];
+        else if (pref.size() >= 2) row = q2[(pref[pref.size() - 2] + pref.back()) % V];
+        std::vector<SampleCand> out;
+        out.reserve(V);
+        for (int i = 0; i < V; ++i) out.push_back({ i, 0.0f, row[i] });
+        return out;
+    };
+
+    auto draw = [](const std::vector<SampleCand> & d, std::mt19937_64 & rng) -> int32_t {
+        std::uniform_real_distribution<double> u(0.0, 1.0);
+        const double r = u(rng);
+        double acc = 0.0;
+        for (const auto & c : d) { acc += c.prob; if (r <= acc) return c.id; }
+        return d.back().id;
+    };
+
+    // Exact analytical joint probabilities over all V^3 = 64 3-token sequences
+    double exact_joint[V * V * V] = {};
+    for (int a = 0; a < V; ++a) {
+        const double pa = target_dist({})[(size_t) a].prob;
+        for (int b = 0; b < V; ++b) {
+            const double pb = target_dist({ a })[(size_t) b].prob;
+            for (int c = 0; c < V; ++c) {
+                const double pc = target_dist({ a, b })[(size_t) c].prob;
+                exact_joint[(a * V + b) * V + c] = pa * pb * pc;
+            }
+        }
+    }
+
+    std::mt19937_64 rng_bv(20261214ull);
+    std::mt19937_64 rng_lv(20261214ull);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+    uint64_t emp_counts[V * V * V] = {};
+    uint64_t bv_acc_sum = 0, lv_acc_sum = 0;
+
+    for (int t = 0; t < N_TRIALS; ++t) {
+        // Generate full 3-token sequence by iterating verify_block_exact!
+        std::vector<int32_t> seq;
+        seq.reserve(K + 1);
+        while ((int) seq.size() < K) {
+            const int rem = K - (int) seq.size();
+            std::vector<int32_t> drafts;
+            std::vector<std::vector<SampleCand>> q_vecs((size_t) rem);
+            std::vector<const std::vector<SampleCand> *> q_ptrs((size_t) rem);
+            std::vector<std::vector<SampleCand>> p_rows((size_t) (rem + 1));
+            std::vector<int32_t> cur = seq;
+            for (int i = 0; i < rem; ++i) {
+                q_vecs[(size_t) i] = draft_dist(cur);
+                q_ptrs[(size_t) i] = &q_vecs[(size_t) i];
+                p_rows[(size_t) i] = target_dist(cur);
+                int32_t dt = draw(q_vecs[(size_t) i], rng_bv);
+                drafts.push_back(dt);
+                cur.push_back(dt);
+            }
+            p_rows[(size_t) rem] = target_dist(cur);
+            BlockVerifyOutcome res = verify_block_exact(drafts, p_rows, q_ptrs, rng_bv);
+            if (seq.empty()) bv_acc_sum += (uint64_t) res.accepted;
+            for (int i = 0; i < res.accepted && (int) seq.size() < K; ++i) seq.push_back(drafts[(size_t) i]);
+            if ((int) seq.size() < K) seq.push_back(res.bonus_token);
+        }
+        emp_counts[(seq[0] * V + seq[1]) * V + seq[2]]++;
+
+        // Compare 1-round acceptance length against Leviathan token-by-token verification on same (p, q)
+        std::vector<int32_t> cur;
+        int lv_acc = 0;
+        for (int i = 0; i < K; ++i) {
+            auto qv = draft_dist(cur);
+            auto pv = target_dist(cur);
+            int32_t dt = draw(qv, rng_lv);
+            const double pd = pv[(size_t) dt].prob;
+            const double qd = qv[(size_t) dt].prob;
+            if (qd > 0.0 && u01(rng_lv) < std::min(1.0, pd / qd)) {
+                ++lv_acc;
+                cur.push_back(dt);
+            } else {
+                break;
+            }
+        }
+        lv_acc_sum += (uint64_t) lv_acc;
+    }
+
+    double tv = 0.0;
+    for (int idx = 0; idx < V * V * V; ++idx) {
+        const double emp = (double) emp_counts[idx] / (double) N_TRIALS;
+        tv += std::abs(emp - exact_joint[idx]);
+    }
+    tv *= 0.5;
+    const double mean_bv = (double) bv_acc_sum / (double) N_TRIALS;
+    const double mean_lv = (double) lv_acc_sum / (double) N_TRIALS;
+
+    // Edge cases: (a) q == p => 100% full acceptance; (b) p(draft_0) == 0 => 0 accepted & valid target residual
+    bool edge_ok = true;
+    {
+        std::vector<int32_t> drafts = { 0, 1, 2 };
+        std::vector<std::vector<SampleCand>> p_rows(4), q_vecs(3);
+        std::vector<const std::vector<SampleCand> *> q_ptrs(3);
+        for (int i = 0; i < 4; ++i) p_rows[(size_t) i] = target_dist({});
+        for (int i = 0; i < 3; ++i) { q_vecs[(size_t) i] = p_rows[(size_t) i]; q_ptrs[(size_t) i] = &q_vecs[(size_t) i]; }
+        for (int t = 0; t < 100; ++t) {
+            auto r = verify_block_exact(drafts, p_rows, q_ptrs, rng_bv);
+            if (r.accepted != 3 || r.bonus_token < 0 || r.bonus_token >= V) edge_ok = false;
+        }
+        p_rows[0] = { { 1, 0.0f, 0.6 }, { 2, 0.0f, 0.4 } }; // token 0 has p=0!
+        for (int t = 0; t < 100; ++t) {
+            auto r = verify_block_exact(drafts, p_rows, q_ptrs, rng_bv);
+            if (r.accepted != 0 || (r.bonus_token != 1 && r.bonus_token != 2)) edge_ok = false;
+        }
+    }
+
+    const bool ok = (tv < 0.010) && (mean_bv > mean_lv + 0.05) && edge_ok;
+    std::printf("  Joint3_TV=%.5f (<0.010) | MeanAcc(Block=%.4f vs Lev=%.4f, gain=+%.4f) | Edge=%d | %s\n",
+                tv, mean_bv, mean_lv, mean_bv - mean_lv, (int) edge_ok, ok ? "PASS" : "FAIL");
     return ok;
 }
 
@@ -4603,6 +5011,7 @@ int main() {
     ok &= test_dedup_multitoken_moe_shexp(test_dev);
     ok &= test_gemma4_kernels_and_templates(test_dev);
     ok &= test_wave3_wave4_batch_invariance(test_dev);
+    ok &= test_block_verification_exactness();
     std::printf("\n=== ROCmFPX Engine Self-Test: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }

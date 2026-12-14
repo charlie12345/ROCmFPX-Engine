@@ -156,6 +156,8 @@ struct ModelConfig {
     // DFlash2 block-diffusion drafter metadata (parsed from HF config.json)
     struct DFlash2Config {
         bool                 enabled          = false;
+        bool                 is_causal        = false;
+        bool                 capture_d_norm   = false; // true = SGLang normalized_input (hc_attn_mix entering il+1); false = hc_mean(res_hc)
         int32_t              block_size       = 8;
         int32_t              mask_token_id    = -1;
         int32_t              conv_kernel_size = 2;

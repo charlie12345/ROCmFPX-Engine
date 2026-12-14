@@ -2576,6 +2576,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             st.set("kv_type", Json::make_str(engine.options().kv_type == KvCacheType::Q8_0 ? "Q8_0" : "F16"));
             st.set("spec_mode", Json::make_str(spec_mode_name(engine.options().spec.mode)));
             st.set("draft_mode", Json::make_str(engine.has_dflash2() ? "DFlash2" : (engine.has_mtp() ? "MTP" : "OFF")));
+            st.set("data_parallel", Json::make_bool(engine.is_dp()));
+            st.set("dp_replicas", Json::make_int(engine.dp_size()));
             st.set("parallel_slots", Json::make_int(bm.parallel_slots));
             st.set("active_slots", Json::make_int(bm.active_slots));
             st.set("queued_requests", Json::make_int(bm.queued_requests));
@@ -2847,7 +2849,10 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 }
                 if (!devs.empty()) new_opts.mem.device_ids = std::move(devs);
             }
-            if (new_opts.mem.device_ids.size() <= 1) {
+            if (body.get("data_parallel") && body.get("data_parallel")->is_bool()) {
+                new_opts.data_parallel = body.bool_or("data_parallel", false);
+            }
+            if (new_opts.mem.device_ids.size() <= 1 || new_opts.data_parallel) {
                 new_opts.mem.parallel_mode = ParallelMode::SINGLE_GPU;
             } else {
                 new_opts.mem.parallel_mode = ParallelMode::TENSOR_PARALLEL;
@@ -2856,7 +2861,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 new_opts.max_seq_len = std::max(512, (int) body.int_or("ctx", new_opts.max_seq_len));
             }
             if (body.get("parallel_slots") && body.get("parallel_slots")->is_num()) {
-                new_opts.parallel_slots = std::max(1, std::min(64, (int) body.int_or("parallel_slots", new_opts.parallel_slots)));
+                const int max_slots = new_opts.data_parallel ? 128 : 64;
+                new_opts.parallel_slots = std::max(1, std::min(max_slots, (int) body.int_or("parallel_slots", new_opts.parallel_slots)));
             }
             if (body.get("batch") && body.get("batch")->is_num()) {
                 new_opts.max_batch_tokens = std::max(256, std::min(8192, (int) body.int_or("batch", new_opts.max_batch_tokens)));
@@ -2963,7 +2969,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                         bool ok = false;
                         {
                             std::unique_lock<std::mutex> glk(gpu_mtx, std::defer_lock);
-                            if (engine.parallel_slots() <= 1) glk.lock();
+                            if (engine.parallel_slots() <= 1 && !engine.is_dp()) glk.lock();
                             ok = engine.generate_tokens(prompt, tg, sp, m);
                         }
                         if (!ok) {
@@ -3372,6 +3378,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             m.set("object", Json::make_str("model"));
             m.set("created", Json::make_num((double) unix_now_s()));
             m.set("owned_by", Json::make_str("rocmfpx-engine"));
+            m.set("max_model_len", Json::make_int(engine.max_seq_len()));
             Json data = Json::make_arr();
             data.arr.push_back(std::move(m));
             Json root = Json::make_obj();
@@ -3482,7 +3489,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             const bool think_disabled = !pbr.thinking_allowed;
 
             std::unique_lock<std::mutex> lk(gpu_mtx, std::defer_lock);
-            if (engine.parallel_slots() <= 1) lk.lock();
+            if (engine.parallel_slots() <= 1 && !engine.is_dp()) lk.lock();
 
             if (stream) {
                 if (!send_sse_headers(cfd, cors_origin)) return false;
@@ -3815,7 +3822,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             const std::string msg_id  = "msg_" + std::to_string(seq);
 
             std::unique_lock<std::mutex> lk(gpu_mtx, std::defer_lock);
-            if (engine.parallel_slots() <= 1) lk.lock();
+            if (engine.parallel_slots() <= 1 && !engine.is_dp()) lk.lock();
             if (stream) {
                 if (!send_sse_headers(cfd, cors_origin)) return false;
                 bool sock_ok = true;
@@ -4218,7 +4225,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             int total_comp_toks   = 0;
 
             std::unique_lock<std::mutex> lk(gpu_mtx, std::defer_lock);
-            if (engine.parallel_slots() <= 1 || want_logprobs) lk.lock();
+            if ((engine.parallel_slots() <= 1 && !engine.is_dp()) || want_logprobs) lk.lock();
             for (size_t ci = 0; ci < items.size(); ++ci) {
                 auto & pi = items[ci];
                 if ((int) pi.tokens.size() >= engine.max_seq_len() - 16) {

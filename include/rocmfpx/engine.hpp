@@ -9,6 +9,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -37,7 +38,8 @@ struct EngineOptions {
     SpecConfig       spec;
     int              max_seq_len      = 4096; // <= 0 uses model native context_length
     int              max_batch_tokens = 2048;
-    int              parallel_slots   = 1;    // 1..64 concurrent continuous-batching slots (Wave 4!)
+    int              parallel_slots   = 1;    // 1..64 per GPU (1..128 total in --dp) concurrent continuous-batching slots
+    bool             data_parallel    = false; // Wave 7B: 1 independent replica per GPU behind unified scheduler (ZERO AllReduce!)
     size_t           kv_pool_mb       = 0;    // 0 = auto-size paged KV pool from free VRAM
     KvCacheType      kv_type          = KvCacheType::F16;
     bool             kv_type_auto     = true;
@@ -237,6 +239,12 @@ struct RankState {
     hipGraphExec_t graph_exec_paged[65]   = {};
     bool           graph_paged_tried[65]  = {};
     int            graph_paged_hits[65]   = {};
+    hipGraphExec_t graph_exec_spec_paged[17][17]  = {};
+    bool           graph_spec_paged_tried[17][17] = {};
+    int            graph_spec_paged_hits[17][17]  = {};
+    hipGraphExec_t graph_exec_mtp_paged[17]      = {};
+    bool           graph_mtp_paged_tried[17]     = {};
+    int            graph_mtp_paged_hits[17]      = {};
     hipGraphExec_t graph_exec_restore[32] = {};
     bool           graph_restore_tried[32]= {};
     hipGraphExec_t graph_exec_mtp_t1      = nullptr;
@@ -245,11 +253,13 @@ struct RankState {
     float *        d_mtp_h_in_fixed       = nullptr; // [hc * n_embd] fixed input for MTP HIP Graph
     float *        d_mtp_h_out_fixed      = nullptr; // [hc * n_embd] fixed output for MTP HIP Graph
 
-    // Direct PCIe-P2P 2-GPU Ping-Pong Buffers + Uncached Atomic Signal Flags (100% HIP-Graph capturable!)
+    // Direct PCIe-P2P 2-GPU Ping-Pong Buffers + 4-Slot Posted-Write Recv Ring + Uncached Atomic Signal Flags
     float *        d_p2p_buf[2]           = { nullptr, nullptr };
+    float *        d_p2p_recv[4]          = { nullptr, nullptr, nullptr, nullptr };
     uint8_t *      d_p2p_sp_ag            = nullptr; // Dedicated Q8 AllGather buffer (never clobbered by compute!)
     uint8_t *      d_p2p_sp_rs            = nullptr; // Dedicated Q8 ReduceScatter buffer (never clobbered by HC!)
-    uint32_t *     d_p2p_sig              = nullptr; // [512] uncached SCOPE_SYS flags
+    uint32_t *     d_p2p_sig              = nullptr; // [512] uncached SCOPE_SYS flags (SP-HC prefill)
+    uint32_t *     d_p2p_tok_sig          = nullptr; // [slots * 64] uncached per-(slot, tok) flags (posted-write decode P2P)
     uint32_t *     d_p2p_epoch            = nullptr; // [1] monotonic pass epoch scalar
     hipEvent_t     p2p_ev_wr              = nullptr; // GPU-side P2P write-ready event (zero CPU sync!)
     hipEvent_t     p2p_ev_rd              = nullptr; // GPU-side P2P read-done event (zero CPU sync!)
@@ -317,6 +327,22 @@ struct RankState {
     std::vector<std::vector<float *>>   slot_ssm_conv;    // [parallel_slots][n_layer]
     std::vector<std::vector<float *>>   slot_ssm_state;   // [parallel_slots][n_layer]
     std::vector<float *>                slot_ple_conv;    // [parallel_slots]
+    // Wave 7C: Paged MTP KV layer + per-slot MTP hidden states + exact batched spec commit staging!
+    void *                              mtp_paged_k         = nullptr;
+    void *                              mtp_paged_v         = nullptr;
+    uint16_t *                          mtp_paged_k_s       = nullptr;
+    uint16_t *                          mtp_paged_v_s       = nullptr;
+    float *                             d_slot_mtp_h        = nullptr; // [parallel_slots * hc_dim]
+    float *                             d_mtp_batch_a       = nullptr; // [64 * hc_dim]
+    float *                             d_mtp_batch_b       = nullptr; // [64 * hc_dim]
+    bool                                has_spec_rec_scratch = false;
+    std::vector<float *>                d_spec_gdn_qkv;      // [n_layer]: [64 * conv_dim]
+    std::vector<float *>                d_spec_gdn_conv;     // [n_layer]: [64 * conv_dim]
+    std::vector<float *>                d_spec_gdn_g;        // [n_layer]: [64 * nv_loc]
+    std::vector<float *>                d_spec_gdn_b;        // [n_layer]: [64 * nv_loc]
+    float *                             d_spec_ple_ng        = nullptr; // [64 * hc_dim]
+    int32_t *                           d_spec_commit_steps  = nullptr; // [64]
+    int32_t *                           h_spec_commit_steps  = nullptr; // [64] pinned
 
     // Host-RAM Prefix-cache checkpoint slots (0 bytes VRAM!, ~1.5ms PCIe H2D restore!):
     // slots 0..3  = LRU Multi-Session System+Tools prefixes (full KV + recurrent state in Host RAM!),
@@ -383,6 +409,8 @@ struct RankState {
         DeviceTensor w_q;
         DeviceTensor w_k;
         DeviceTensor w_v;
+        DeviceTensor w_qkv; // Wave 9L-2: Contiguous [w_q; w_k; w_v] view (zero extra VRAM, -10 launches/step!)
+        DeviceTensor w_kv;  // Wave 9L-2: Contiguous [w_k; w_v] tail view into w_qkv (-5 inject launches/step!)
         DeviceTensor w_o;
         DeviceTensor w_gate;
         DeviceTensor w_up;
@@ -440,15 +468,55 @@ struct RankState {
         float *       h_topk_vals            = nullptr; // Pinned host [16 * 32]
         float *       h_hproj                = nullptr; // Pinned host [16 * rank]
         int           inject_ring_idx        = 0;
-        hipGraphExec_t graph_exec[17]        = {};
-        bool          graph_tried[17]        = {};
-        int           graph_hits[17]         = {};
-        hipGraphExec_t inject_graph_exec[17] = {};
-        bool          inject_graph_tried[17] = {};
-        int           inject_graph_hits[17]  = {};
+        hipGraphExec_t graph_exec[17]         = {};
+        bool          graph_tried[17]         = {};
+        int           graph_hits[17]          = {};
+        hipGraphExec_t inject_graph_exec[17]  = {};
+        bool          inject_graph_tried[17]  = {};
+        int           inject_graph_hits[17]   = {};
+        // Wave 8D: Multi-slot batched DFlash2 state (C = 1..16 concurrent streams, 10 MiB/slot ring KV!)
+        int           n_kv_slots              = 1;
+        int           max_batch_t             = 16;
+        std::vector<int> slot_ctx_len;
+        std::vector<int> slot_ring_valid;
+        int32_t *     d_batch_slot_ids        = nullptr; // [16]
+        int32_t *     d_batch_pos             = nullptr; // [16]
+        int32_t *     d_batch_ctx             = nullptr; // [16]
+        int32_t *     d_batch_ring            = nullptr; // [16]
+        int32_t *     d_mask_gather_idx       = nullptr; // [64]
+        int32_t *     d_inj_slots             = nullptr; // [512]
+        int32_t *     d_inj_pos               = nullptr; // [512]
+        int32_t *     d_inj_src_idx           = nullptr; // [64]
+        int32_t *     h_batch_meta            = nullptr; // Pinned [64]: 16 slot_ids + 16 pos + 16 ctx + 16 ring
+        int32_t *     h_mask_gather_idx       = nullptr; // Pinned [64]
+        int32_t *     h_inj_slots             = nullptr; // Pinned [2048]
+        int32_t *     h_inj_pos               = nullptr; // Pinned [2048]
+        int32_t *     h_inj_src_idx           = nullptr; // Pinned [64]
+        float *       d_hn_all                = nullptr; // [max_batch_t, D] P2P-gathered hidden states for TP-sharded LM head
+        hipEvent_t    ev_hn_ready             = nullptr;
+        hipGraphExec_t batched_graph_exec[17] = {};
+        bool          batched_graph_tried[17] = {};
+        int           batched_graph_hits[17]  = {};
+        hipGraphExec_t dual_body_graph[17][17] = {};
+        bool          dual_body_tried[17][17]  = {};
+        int           dual_body_hits[17][17]   = {};
+        hipGraphExec_t dual_lm_graph[65]      = {};
+        bool          dual_lm_tried[65]       = {};
+        int           dual_lm_hits[65]        = {};
+        hipGraphExec_t dual_inj_graph[65]     = {};
+        bool          dual_inj_tried[65]      = {};
+        int           dual_inj_hits[65]       = {};
     };
     bool         has_dflash2 = false;
     DFlash2State dflash2;
+
+    hipStream_t  commit_stream               = nullptr;
+    hipEvent_t   ev_verify_done              = nullptr;
+    hipEvent_t   ev_commit_done              = nullptr;
+    bool         commit_pending              = false;
+    hipGraphExec_t commit_graph_exec[17][17] = {};
+    bool         commit_graph_tried[17][17]  = {};
+    int          commit_graph_hits[17][17]   = {};
 
     // Local dimensions for Tensor Parallelism
     int     n_head_local         = 0;
@@ -525,13 +593,18 @@ public:
 
     bool load(const EngineOptions & opts);
     void unload();
-    bool is_loaded() const { return !ranks_.empty(); }
+    bool is_loaded() const { return !ranks_.empty() || !dp_replicas_.empty(); }
+    bool is_dp() const { return !dp_replicas_.empty(); }
+    int  dp_size() const { return dp_replicas_.empty() ? 1 : (int) dp_replicas_.size(); }
     LiveBatchMetrics batch_metrics() const;
     bool run_worker_loop();
     bool is_distributed_worker() const { return comm_.is_usb4_distributed() && comm_.global_rank(0) != 0; }
     void reset_kv_cache();
     void reset_ple_cache(bool drop_os_pagecache = false);
-    void set_spec_mode(SpecMode m) { opts_.spec.mode = m; }
+    void set_spec_mode(SpecMode m) {
+        opts_.spec.mode = m;
+        for (auto & rep : dp_replicas_) rep->set_spec_mode(m);
+    }
 
     // Forward pass for `tokens` starting at sequence position `pos`.
     // Populates `out_argmax` (len = tokens.size()) with exact greedy target token IDs!
@@ -556,7 +629,14 @@ public:
 
     int max_seq_len() const { return opts_.max_seq_len; }
     int parallel_slots() const { return opts_.parallel_slots; }
-    int num_kv_pages() const { return ranks_.empty() ? 0 : ranks_[0].num_kv_pages; }
+    int num_kv_pages() const {
+        if (!dp_replicas_.empty()) {
+            int s = 0;
+            for (const auto & r : dp_replicas_) s += r->num_kv_pages();
+            return s;
+        }
+        return ranks_.empty() ? 0 : ranks_[0].num_kv_pages;
+    }
     const EngineOptions & options() const { return opts_; }
 
     // Pure prefill & decode throughput micro-benchmark (arbitrary prompt len + gen len).
@@ -584,8 +664,14 @@ public:
     void restore_recurrent_state(int step_idx = -1);
 
     // Built-in / external blk.40 / blk.48 MTP & DFlash2 neural draft helpers
-    bool has_mtp() const { return !ranks_.empty() && ranks_[0].has_mtp; }
-    bool has_dflash2() const { return !ranks_.empty() && ranks_[0].has_dflash2; }
+    bool has_mtp() const {
+        if (!dp_replicas_.empty()) return dp_replicas_[0]->has_mtp();
+        return !ranks_.empty() && ranks_[0].has_mtp;
+    }
+    bool has_dflash2() const {
+        if (!dp_replicas_.empty()) return dp_replicas_[0]->has_dflash2();
+        return !ranks_.empty() && ranks_[0].has_dflash2;
+    }
     bool dflash2_inject_context(int pos_start, int n_new, int skip_head = 0);
     bool mtp_forward_batch(const int32_t * token_ids, const float * d_h_seq, int n_tokens, int pos,
                            bool compute_logits, int32_t * out_top2_id = nullptr, float * out_top2_val = nullptr,
@@ -603,10 +689,10 @@ public:
                     std::vector<int32_t> & out_tokens, std::vector<int32_t> & out_parents,
                     std::vector<float> & out_probs) override;
 
-    const ModelConfig &     config() const { return gguf_.config(); }
-    const SimpleTokenizer & tokenizer() const { return gguf_.tokenizer(); }
-    const std::string &     container_format() const { return gguf_.container_format(); }
-    const MemoryStats &     mem_stats() const { return mem_.stats(); }
+    const ModelConfig &     config() const { return !dp_replicas_.empty() ? dp_replicas_[0]->config() : gguf_.config(); }
+    const SimpleTokenizer & tokenizer() const { return !dp_replicas_.empty() ? dp_replicas_[0]->tokenizer() : gguf_.tokenizer(); }
+    const std::string &     container_format() const { return !dp_replicas_.empty() ? dp_replicas_[0]->container_format() : gguf_.container_format(); }
+    const MemoryStats &     mem_stats() const { return !dp_replicas_.empty() ? dp_mem_stats_ : mem_.stats(); }
     const CommGroup &       comm() const { return comm_; }
 
 private:
@@ -632,6 +718,7 @@ private:
         bool               is_packed_prefill = false; // Wave 5B: 0-ULP bit-exact packed multi-prompt prefill!
         int                single_slot_id    = -1;
         int                B                 = 0;
+        int                spec_group_len    = 1;     // Wave 7C: S = K+1 consecutive candidate tokens per stream (C = B/S)
         const int *        slot_ids          = nullptr;
         const int *        positions         = nullptr;
         int                n_segs            = 0;
@@ -658,6 +745,11 @@ private:
         int                      prefill_done   = 0;
         int32_t                  cur_tok        = 0;
         int                      generated      = 0;
+        int                      spec_rounds    = 0;
+        int                      spec_drafted   = 0;
+        int                      spec_accepted  = 0;
+        int                      spec_neural    = 0;
+        int                      spec_ngram     = 0;
         bool                     is_greedy      = true;
         std::mt19937_64          rng;
         std::unordered_map<int32_t, int> gen_counts;
@@ -681,6 +773,21 @@ private:
     bool ensure_slot_state_allocated(int slot_id);
     bool ensure_slot_pages(int slot_id, int required_tokens);
     void release_slot(int slot_id);
+    bool mtp_forward_paged(const int32_t * token_ids, const float * d_h_seq,
+                           const int * slot_ids, const int * positions, int n_tokens,
+                           bool compute_logits, std::vector<int32_t> * out_argmax = nullptr,
+                           float * d_h_out = nullptr, int single_slot_id = -1, int single_pos_start = 0,
+                           std::vector<std::vector<std::pair<int32_t, float>>> * out_topk = nullptr);
+    bool dflash2_inject_context_paged(int single_slot_id, int single_pos_start, int n_new, int skip_head,
+                                      const int32_t * inj_slots = nullptr, const int32_t * inj_pos = nullptr,
+                                      const int32_t * inj_src_idx = nullptr, int feats_row_off = 0);
+    bool dflash2_draft_paged(const std::vector<int> & slot_ids, const std::vector<int> & positions,
+                             const std::vector<int32_t> & last_toks, const std::vector<uint8_t> & is_greedy,
+                             int B_blk, std::vector<std::vector<int32_t>> & out_drafts,
+                             const std::function<int32_t(int, int, const std::vector<std::pair<int32_t, float>> &)> & sample_step = nullptr,
+                             const std::function<void(int, int, const std::function<void(int, int32_t, std::vector<std::pair<int32_t, float>> &)> &)> & on_tree_build = nullptr,
+                             const std::vector<std::vector<int32_t>> * prefix_toks = nullptr);
+    void commit_spec_recurrent_states(int C, int S, const int32_t * commit_steps);
     void start_batch_scheduler();
     void stop_batch_scheduler();
     void batch_scheduler_loop();
@@ -713,6 +820,12 @@ private:
     std::vector<RankState> ranks_;
     SsdRowCache            ple_ssd_cache_;
     bool                   has_ple_cache_   = false;
+    const uint8_t *        ple_mmap_base_   = nullptr; // Zero-syscall direct mmap base for PLE table when mapped!
+    size_t                 ple_row_bytes_   = 0;
+    size_t                 ple_n_rows_      = 0;
+    std::atomic<bool>      ple_warm_stop_{false};
+    std::vector<std::thread> ple_warm_threads_;
+    bool                   in_parity_bench_ = false;   // Set inside benchmark_concurrency() to enforce 0-ULP batch invariance
     TensorType             ple_table_type_  = TensorType::UNKNOWN;
     float                  ple_table_scale_ = 1.0f;
     float *                ple_host_pinned_ = nullptr; // persistent pinned staging for async PLE H2D
@@ -754,6 +867,16 @@ private:
     size_t                                          gdn_bytes_per_slot_ = 0;
     mutable std::mutex                              live_metrics_mtx_;
     LiveBatchMetrics                                live_metrics_;
+
+    // Wave 7B: Native Multi-GPU Data-Parallel Pool (1 independent replica per GPU, ZERO PCIe AllReduce!)
+    int pick_dp_replica(const std::vector<int32_t> & prompt_ids);
+    std::vector<std::unique_ptr<InferenceEngine>>   dp_replicas_;
+    std::vector<std::unique_ptr<std::mutex>>        dp_rep_mtx_;
+    std::vector<std::unique_ptr<std::atomic<int>>>  dp_inflight_;
+    std::atomic<uint64_t>                           dp_rr_{ 0 };
+    mutable std::mutex                              dp_aff_mtx_;
+    std::unordered_map<uint64_t, int>               dp_prefix_owner_;
+    MemoryStats                                     dp_mem_stats_;
 };
 
 } // namespace rocmfpx
