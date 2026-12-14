@@ -417,6 +417,11 @@ void launch_quant_bf16_to_rocmi4_swiz(const uint16_t * src_bf16, uint8_t * dst_s
                                       int64_t n_rows, int64_t n_cols, hipStream_t stream);
 void launch_quant_bf16_to_q8_swiz(const uint16_t * src_bf16, uint8_t * dst_swiz,
                                   int64_t n_rows, int64_t n_cols, hipStream_t stream);
+void launch_quant_bf16_to_rocmfp6_swiz(const uint16_t * src_bf16, uint8_t * dst_swiz,
+                                       int64_t n_rows, int64_t n_cols, hipStream_t stream);
+void launch_p2p_push_q8(const int32_t * src_qs, const float * src_d,
+                        int32_t * peer_qs, float * peer_d,
+                        int64_t n_qs, int64_t n_d, hipStream_t stream);
 
 // 14d. DFlash2 Block-Diffusion Drafter Helpers (Target Feature Capture, Dynamic Conv, Non-Causal Sliding Attn, Top-K)
 void launch_hc_mean_capture(const float * res_hc, float * dst_feats,
@@ -628,7 +633,8 @@ void launch_rope_kv_store_paged(float * q, float * k, const float * v,
                                 const float * q_norm_w = nullptr,
                                 const float * k_norm_w = nullptr,
                                 float norm_eps = 1e-6f,
-                                const float * qg_src = nullptr);
+                                const float * qg_src = nullptr,
+                                int64_t qkv_tok_stride = 0);
 
 void launch_paged_kv_gather_layer(const void * k_pool, const uint16_t * k_s_pool,
                                   const void * v_pool, const uint16_t * v_s_pool,
@@ -708,7 +714,8 @@ void launch_flash_attention_paged(const float * q,
                                   int64_t gate_head_stride = 0,
                                   bool quant_out_q8 = false,
                                   bool * out_q8_ready = nullptr,
-                                  bool * out_gate_applied = nullptr);
+                                  bool * out_gate_applied = nullptr,
+                                  int64_t gate_tok_stride = 0);
 
 void launch_ssm_conv1d_silu_batched(const float * qkv_mixed, const float * conv_w,
                                     float * const * d_slot_conv_ptrs, float * conv_out,

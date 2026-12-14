@@ -503,6 +503,9 @@ struct RankState {
         hipGraphExec_t dual_lm_graph[65]      = {};
         bool          dual_lm_tried[65]       = {};
         int           dual_lm_hits[65]        = {};
+        hipGraphExec_t dual_lm_q8_graph[17]   = {};
+        bool          dual_lm_q8_tried[17]    = {};
+        int           dual_lm_q8_hits[17]     = {};
         hipGraphExec_t dual_inj_graph[65]     = {};
         bool          dual_inj_tried[65]      = {};
         int           dual_inj_hits[65]       = {};

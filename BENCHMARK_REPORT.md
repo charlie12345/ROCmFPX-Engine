@@ -395,6 +395,58 @@ With automatic **Asymmetric TP MoE Sharding** (`--tp-split auto`, 64-aligned per
 
 *(Note: 3 immediate back-to-back follow-up standalone `C = 8` sweeps on the same warm server at `temp = 0.7` measured `937.5`, `935.0`, and `949.8 tok/s` with `TTFT p50 = 45.6–46.3 ms`, reflecting stochastic speculative acceptance and sustained-load variance around ~935–975 tok/s.)*
 
+---
+
+### 9G. Wave 10 — Dual-R9700 Round-Latency & Speculative Serving Overhaul (Unified 15-Pass `BetterBench v1.0`)
+
+100% original MIT ROCmFPX kernels & serving runtime optimizations on **`2× AMD Radeon AI PRO R9700`** (`gfx1201`, stock 300 W TDP, PCIe Gen5 P2P=ON), cutting unified `C=1` speculative round latency from **`10.08 ms` -> `8.44–8.50 ms` (`-1.64 ms/round`, `+19.4%` hardware cadence speedup)** while pushing `C=8` concurrent throughput to **`999.0 tok/s`**:
+
+- **Core Wave 10 Kernel & Runtime Upgrades**:
+  - **Shared-Expert Q8 Fusion & Parallel 65-Block Router**: Fused `k_moe_shexp_gate_up_to_q8` (`38.4 -> 24.6 µs`), `k_moe_shexp_down_q8` (`21.3 -> 17.4 µs`), and coalesced `scope:SCOPE_DEV` GL2-coherent 65-block parallel F32 router `k_moe_router_topk_f32_shexp_tn<8/16>` (`17.5 -> 11.1 µs`, Block 64 computes shared-expert gate in parallel, interleaved 4-row warp reduction).
+  - **Zero-LDS Swizzled INT8-WMMA & Self-Reducing HC Mix**: Zero-LDS `k_wmma_i8_gemm_swiz_t16<WTYPE, NW>` (`lm_head` `281.9 -> 238.4 µs`), 2-tile-per-block `k_wmma_i8_gemm_swiz_k4_m2_t16<WTYPE>` eliminating the 32-CU tail wave at `M = 4096..8192`, 1-kernel self-reducing `k_wmma_i8_hc_down_silu_q8_t16` eliminating 80 `k_hc_splitk_reduce_silu_q8` launches/round (`-0.24 ms/round`), and fused `k_gdn_ba_gates_fused_wmma_t16` (`3.2 µs`).
+  - **Fused Attention QKV Concat, Direct Q8 & Symmetric P2P**: Concatenated full-attention `[w_q; w_k; w_v]` into `lw.w_qkv` (`30 -> 10` GEMMs/round) with strided `k_rope_kv_store_paged` / `k_flash_attention_split_reduce_n` and `want_attn_q8` on `2× TP` (`-10` quantize launches/round), plus `k_p2p_push_q8`, symmetric `p2p_direct_q8` in `dflash2_draft_paged`, and `k_p2p_push_hc_combine_norm_q8_par4` / `par4_b256`.
+  - **DFlash2 Draft Acceleration & Zero-LDS Top-K**: Batched Q4 word loads in `k_wmma_i8_gate_up_silu_q8_t16<0>` (`45.5 -> 35.3 µs`, `-22.4%`), hybrid `MLP-Q4` default (`Q4_0_ROCMI4` MLP + `Q8_0` attention/conv/selector, zero acceptance loss vs full `Q8_0`; opt-out via `ROCMFPX_DFLASH2_Q8=1`), and zero-barrier single-Wave32 `k_topk_f32_final_w32<16/20>`.
+  - **2-Barrier Batched Spec Conv1D & 4-Way Interleaved Exact-FP32 GDN**: Batched `S <= 8` `k_ssm_conv1d_silu_l2norm_batched_spec` (2 barriers instead of 16) with unified IEEE-strict `dev_fmul_strict` + `dev_l2_inv4_strict` across all five Conv1D+L2-norm kernels (0-ULP immune to `-ffast-math` reassociation & FMA contraction), plus 4-way interleaved warp reductions in `k_gdn_step_batched_spec_hd128` and `k_gdn_commit_spec_hd128`.
+- **All Six Engineering Audit Gates (Exact Final Binary Verified, Zero Waivers)**:
+  - **Gate 1 (Clean Build)**: `BUILD_WARNINGS=0` across `rocmfpx-engine`, `rocmfpx-quantize`, `test-rocmfpx-engine`.
+  - **Gate 2 (Self-Tests)**: **`19 / 19 ALL PASS`** (`[TEST 18]` `W7Spec=1` 0-ULP exact, `[TEST 19]` lossless Block Verification exact).
+  - **Gate 3 (Register Spill Audit, `gfx1201`)**: **`TOTAL_KERNELS=759 PRIVATE_SPILLED=0`** (`0 B` private scratch across 100% of compiled kernels).
+  - **Gate 4 (Cross-Arch Compilation)**: `CROSS_ARCH_OK WARNINGS=0` across `gfx1030` (RDNA2), `gfx1100` (RDNA3), and `gfx1151` (Strix Halo / RDNA3.5).
+  - **Gate 5 (WebUI JS Syntax)**: `node --check` clean on `include/rocmfpx/webui.hpp`.
+  - **Gate 6 (Live `ROCMFPX_EXACT_PARITY=1` + GPU Faults)**: `2× R9700 TP`, HIP Graphs ON, `--spec hybrid` (`DFlash2`), `--bench-concurrency 1,4,8 128 64` -> `C=1`, `C=4`, `C=8` all **`Parity(0=EXACT, last=EXACT)`**, exit code **`0`**, `AMDGPU_FAULTS=0`.
+
+#### Unified 15-Pass `BetterBench v1.0` Results (`Qwen4-35B-A3B-HYBRID-I4-E8.safetensors` + `DFlash2`, `2× R9700 TP`)
+- **Single Server Config (Zero Env Vars)**: `--devices 0,1 --parallel tp --spec hybrid --parallel-slots 16 --ctx 32768 --batch 4096 --alias Qwen4-35B-A3B --server --no-webui`
+- **Sampling & Protocol**: `temp = 0.7`, `top_p = 0.95`, `top_k = 20`, cold nonce prefix cache, 3 warmup + **15 measured passes/category** (120 single-stream runs), 2 warmup + 8 prefill runs/depth, 48 requests/concurrency level (**344 total measured requests** in one continuous server run)
+
+| Single-Stream Category (`C = 1`, 15 passes/cat) | TTFT p50 (ms) | Update p50 (ms) | Update p99 (ms) | Tok/Update | Decode Median (tok/s) | ±IQR |
+|---|---:|---:|---:|---:|---:|---:|
+| `json` | 28.2 | 8.4 | 10.4 | 4.21 | **526.1** | 46.2 |
+| `math` | 22.8 | 8.5 | 10.4 | 4.37 | **510.4** | 44.3 |
+| `code` | 27.6 | 8.5 | 10.3 | 3.21 | **419.8** | 66.9 |
+| `summarization` | 33.9 | 8.5 | 10.5 | 3.02 | **392.9** | 112.8 |
+| `file_edit` | 32.9 | 8.5 | 10.5 | 3.42 | **385.9** | 46.9 |
+| `chat` | 31.3 | 8.4 | 10.2 | 2.78 | **328.9** | 93.5 |
+| `prose` | 28.3 | 8.5 | 10.2 | 2.53 | **309.5** | 48.6 |
+| `reasoning` | 28.0 | 8.5 | 10.2 | 2.59 | **290.4** | 137.4 |
+| **Weighted Combined (BetterBench formula)** | **29.0** | **8.5** | **10.3** | — | **387.3** | — |
+
+| Prefill Target Depth (2 warmup + 8 runs, cold nonce) | Prompt Tokens (med) | TTFT p50 (ms) | PP 1% Low (tok/s) | PP Median (tok/s) | PP 99% High (tok/s) |
+|---:|---:|---:|---:|---:|---:|
+| **2,000** | 1,539 | 95.6 | 16,074.3 | **16,180.4** | 16,231.8 |
+| **8,000** | 5,930 | 329.2 | 17,989.5 | **18,027.5** | 18,131.9 |
+| **16,000** | 11,822 | 651.6 | 18,108.4 | **18,128.5** | 18,156.7 |
+| **32,000** | 23,608 | 1,402.4 | 16,803.9 | **16,845.9** | 16,994.2 |
+
+| Concurrency Level (48 reqs/level, cold nonce) | Completed | Aggregate (tok/s) | TTFT p50 (ms) | TTFT p99 (ms) | Per-Req Decode Median (tok/s) |
+|---:|---:|---:|---:|---:|---:|
+| **C = 1** | 48 / 48 | **392.1** | 28.5 | 41.4 | **432.7** |
+| **C = 2** | 48 / 48 | **556.2** | 36.8 | 67.4 | **324.5** |
+| **C = 4** | 48 / 48 | **792.7** | 39.9 | 57.1 | **223.6** |
+| **C = 8** | 48 / 48 | **999.0** | 45.1 | 84.4 | **152.9** |
+
+*(Companion 5-pass unified run on the identical server config measured: Combined decode **`395.6 tok/s`** [`math 575.3`, `json 464.4`, `summarization 452.3`, `code 422.9`], Update p50/p99 **`8.4 / 10.3 ms`**, Cold Prefill `8K: 18,157.8` / `16K: 18,230.6` / `32K: 17,016.3 tok/s`, and Concurrency `C=1: 372.2` [`420.0` per-req med] · `C=2: 553.6` · `C=4: 792.8` · `C=8: 983.0 tok/s`.)*
+
 
 
 
