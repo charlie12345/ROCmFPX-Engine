@@ -44,8 +44,11 @@ set(ROCMFPX_CORE_SOURCES
     src/memory.cpp
     src/comm.cpp
     src/kernels.hip
+    src/kernels_ggml.hip
+    src/kernels_ds41.hip
     src/speculative.cpp
     src/engine.cpp
+    src/engine_ds41.cpp
     src/server.cpp
 )
 if(WIN32)
@@ -58,7 +61,7 @@ endif()
 
 add_library(rocmfpx_core STATIC ${ROCMFPX_CORE_SOURCES})
 
-set_source_files_properties(src/kernels.hip PROPERTIES LANGUAGE HIP)
+set_source_files_properties(src/kernels.hip src/kernels_ggml.hip src/kernels_ds41.hip PROPERTIES LANGUAGE HIP)
 
 target_include_directories(rocmfpx_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -95,7 +98,12 @@ endif()
 add_executable(rocmfpx-engine src/cli.cpp)
 target_link_libraries(rocmfpx-engine PRIVATE rocmfpx_core)
 
-add_executable(rocmfpx-quantize src/quantize.cpp)
+add_executable(rocmfpx-quantize src/quantize.cpp src/quantize_gpu.hip)
+set_source_files_properties(src/quantize_gpu.hip PROPERTIES LANGUAGE HIP)
+target_compile_options(rocmfpx-quantize PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -Wno-unused-parameter -march=native>
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 -ffast-math -Wno-unused-parameter>
+)
 target_link_libraries(rocmfpx-quantize PRIVATE rocmfpx_core)
 
 add_executable(test-rocmfpx-engine src/tests.cpp)

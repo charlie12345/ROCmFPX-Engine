@@ -84,12 +84,46 @@ inline file_t open_read(const char * path) {
 #endif
 }
 
+// Opens a file with O_DIRECT on Linux (bypassing OS page cache to prevent desktop thrashing on >RAM models).
+// Falls back cleanly to standard open_read() if the filesystem does not support O_DIRECT.
+inline file_t open_read_direct(const char * path, bool & used_direct) {
+    used_direct = false;
+#if !FPX_WINDOWS && defined(O_DIRECT)
+    file_t fd = ::open(path, O_RDONLY | O_DIRECT);
+    if (fd >= 0) {
+        used_direct = true;
+        return fd;
+    }
+#endif
+    return open_read(path);
+}
+
 inline void close_file(file_t fd) {
     if (fd < 0) return;
 #if FPX_WINDOWS
     (void) ::_close(fd);
 #else
     (void) ::close(fd);
+#endif
+}
+
+inline void * aligned_alloc_bytes(size_t alignment, size_t size) {
+    const size_t padded = (size + alignment - 1) & ~(alignment - 1);
+#if FPX_WINDOWS
+    return ::_aligned_malloc(padded, alignment);
+#else
+    void * ptr = nullptr;
+    if (::posix_memalign(&ptr, alignment, padded) != 0) return nullptr;
+    return ptr;
+#endif
+}
+
+inline void aligned_free_bytes(void * ptr) {
+    if (!ptr) return;
+#if FPX_WINDOWS
+    ::_aligned_free(ptr);
+#else
+    std::free(ptr);
 #endif
 }
 

@@ -106,8 +106,33 @@ struct ModelConfig {
     uint32_t    first_k_dense_replace = 0; // DeepSeek / HY4 leading dense layers before MoE
     uint32_t    routed_expert_hidden_size = 0; // HY4-flash latent MoE input/output bottleneck (e.g. 1536)
     bool        moe_use_sigmoid   = false; // Sigmoid + exp_probs_b routing (DeepSeek-V3 / MiniCPM5 / HY4)
+    bool        moe_use_sqrtsoftplus = false; // DeepSeek-V4.1 sqrt(softplus(x)) + exp_probs_b routing (expert_gating_func=4)
     bool        moe_norm_topk_prob = true; // expert_weights_norm
-    float       moe_routed_scale  = 1.0f;  // expert_weights_scale (e.g. 3.66 MiniCPM5, 2.5 DS-V3, 2.827 HY4)
+    float       moe_routed_scale  = 1.0f;  // expert_weights_scale (e.g. 3.66 MiniCPM5, 2.5 DS-V3, 1.5 DS-V4.1)
+
+    // DeepSeek-V4.1 CSA2 + Indexer + mHC + Engram + DSpark metadata
+    bool        is_deepseek41            = false;
+    uint32_t    o_groups                 = 0;     // Grouped low-rank O projection groups (8 on DS-V4.1)
+    uint32_t    o_lora_rank              = 0;     // Per-group O low-rank bottleneck (1024 on DS-V4.1)
+    float       compress_rope_freq_base  = 0.0f;  // YaRN RoPE base for compressed attention layers (160000.0)
+    std::vector<uint32_t> compress_ratios;        // Per-layer CSA2 compression ratio (0, 2, or 1)
+    std::vector<uint32_t> kv_source_layers;       // Layers that compress KV + compute index keys ([2,8,14,20])
+    std::vector<uint32_t> index_source_layers;    // Layers running Lightning Indexer ([2,8,14,20,24,28,32,36])
+    uint32_t    index_n_heads            = 0;     // 32
+    uint32_t    index_head_dim           = 0;     // 128
+    uint32_t    index_topk               = 0;     // 512
+    int32_t     candidate_source_layer   = -1;    // 20 (two-level hierarchical block filter)
+    uint32_t    candidate_topk_blocks    = 0;     // 2048
+    uint32_t    candidate_block_size     = 0;     // 8
+    uint32_t    hc_sinkhorn_iters        = 0;     // 20 Sinkhorn-Knopp iterations for mHC doubly-stochastic comb
+    std::vector<int32_t>  ple_layers;             // Multiple Engram/PLE layer IDs (e.g. [1, 14] on DS-V4.1)
+    std::vector<int32_t>  engram_token_map;       // Compressed vocabulary map [vocab_size] for DS-V4.1 Engram
+    int32_t     engram_pad_token_id      = 2;     // Raw token ID whose mapped entry is pad_id
+    uint32_t    dspark_block_size        = 0;     // 5 (DSpark parallel draft width)
+    int32_t     dspark_noise_token_id    = -1;    // 128799
+    std::vector<int32_t>  dspark_target_layers;   // [37, 38, 39]
+    bool        dspark_sample_from_anchor = false;
+    bool        dspark_has_conf_head     = false;
 
     // Hybrid recurrent / Gated DeltaNet (GDN) parameters (0 for pure-attention models)
     uint32_t    ssm_conv_kernel = 0;
@@ -199,7 +224,8 @@ public:
     GgufFile(const GgufFile &) = delete;
     GgufFile & operator=(const GgufFile &) = delete;
 
-    bool open(const std::string & path, bool use_mmap = true);
+    bool open(const std::string & path, bool use_mmap = true, const std::string & extra_ple_path = "");
+    bool attach_extra_gguf_shard(const std::string & path, bool use_mmap = true);
     void close();
 
     const ModelConfig &     config() const { return cfg_; }
@@ -209,6 +235,8 @@ public:
     int                     fd() const { return fd_; }
     uint64_t                data_offset() const { return data_offset_; }
     size_t                  file_size() const { return file_size_; }
+    size_t                  num_shards() const { return shards_.size(); }
+    const std::string &     shard_path(int idx) const { return shards_[(size_t) idx].path; }
 
     const GgufTensorInfo *  find_tensor(const std::string & name) const;
     const std::vector<GgufTensorInfo> & tensors() const { return tensors_; }
@@ -227,7 +255,7 @@ private:
         size_t      file_size = 0;
     };
 
-    bool open_gguf(const std::string & path, bool use_mmap);
+    bool open_gguf(const std::string & path, bool use_mmap, const std::string & extra_ple_path);
     bool open_safetensors(const std::string & path, bool use_mmap);
 
     std::string path_;

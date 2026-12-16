@@ -117,8 +117,9 @@ void print_usage() {
         "Usage:\n"
         "  rocmfpx-engine -m <model.gguf> [options]\n"
         "Options:\n"
-        "  -m <path>             Path to GGUF model (Q2_T/Q3_T/Q4_T/ROCmI4/Q6_K/Q8_0/BF16/F16)\n"
-        "  -md <path>            Optional draft GGUF model (MTP/DFlash/DFlash2)\n"
+        "  -m <path>             Path to GGUF model (Q2_T/Q3_T/Q4_T/ROCmI4/ROCmFP6/Q4_K/Q5_K/Q6_K/Q8_0/IQ*/MXFP4/BF16/F16)\n"
+        "  --ple <path>          Optional external Engram/PLE GGUF shard (e.g. shared Q5_K Engram for DeepSeek-V4.1)\n"
+        "  -md <path>            Optional draft GGUF model (MTP/DFlash/DFlash2/DSpark)\n"
         "  --devices <0|1|0,1>   AMD GPU indices (0, 1, or 0,1 for dual-GPU RCCL TP)\n"
         "  --parallel <tp|pp|dp|N> Multi-GPU mode (tp/pp/dp) OR integer N (2..128) for concurrent batching slots\n"
         "  --dp                  Enable Multi-GPU Data Parallelism (1 full replica per GPU, ZERO PCIe AllReduce)\n"
@@ -137,6 +138,8 @@ void print_usage() {
         "  --no-preswizzle       Disable load-time AMD Tile-16 weight preswizzling\n"
         "  --uma                 Enable Unified-Memory APU mode (auto-detected on Strix/Halo/Gorgon)\n"
         "  --ram-offload-mb <N>  Pinned host RAM offload budget in MiB (hybrid tier-1)\n"
+        "  --moe-vram-cache-mb <N> 3-tier MoE L1 VRAM expert cache budget per GPU in MiB\n"
+        "  --moe-ram-cache-mb <N>  3-tier MoE L2 bounded Host RAM LRU expert cache in MiB (never mlocked)\n"
         "  --ssd-cache-mb <N>    Pinned LRU SSD cache size in MiB for PLE/lazy tables (default 2048)\n"
         "  --cold-ssd            Clear SSD LRU cache + OS page cache before each run (cold NVMe test)\n"
         "  --spec <mode>         none | mtp | mtp-greedy | dflash | dflash2 | dspark | ngram | hybrid\n"
@@ -195,7 +198,8 @@ int main(int argc, char ** argv) {
         auto need = [&](int k) { return i + k < argc; };
         if (a == "-h" || a == "--help") { print_usage(); return 0; }
         else if (a == "-m" && need(1))                opts.model_path = argv[++i];
-        else if (a == "-md" && need(1))               opts.draft_model_path = argv[++i];
+        else if (a == "--ple" && need(1))             opts.ple_model_path = argv[++i];
+        else if ((a == "-md" || a == "--draft-model") && need(1)) opts.draft_model_path = argv[++i];
         else if (a == "--devices" && need(1))         opts.mem.device_ids = parse_devices(argv[++i]);
         else if (a == "--dp" || a == "--data-parallel") {
             opts.data_parallel = true;
@@ -238,6 +242,8 @@ int main(int argc, char ** argv) {
         else if (a == "--cold-ssd")                   cold_ssd = true;
         else if (a == "--vram-budget-mb" && need(1))  opts.mem.vram_budget_mb = (size_t) std::atoll(argv[++i]);
         else if (a == "--ram-offload-mb" && need(1))  opts.mem.ram_offload_mb = (size_t) std::atoll(argv[++i]);
+        else if (a == "--moe-vram-cache-mb" && need(1)) opts.mem.moe_vram_cache_mb = (size_t) std::atoll(argv[++i]);
+        else if (a == "--moe-ram-cache-mb" && need(1))  opts.mem.moe_ram_cache_mb  = (size_t) std::atoll(argv[++i]);
         else if (a == "--ssd-cache-mb" && need(1))    opts.mem.ssd_cache_mb = (size_t) std::atoll(argv[++i]);
         else if (a == "--spec" && need(1)) {
             spec_list = parse_spec_modes(argv[++i]);

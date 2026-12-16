@@ -1,0 +1,2559 @@
+#include "win_compat.h"
+
+#include "rocmfpx/engine.hpp"
+#include "rocmfpx/kernels.hpp"
+#include "rocmfpx/kernels_ds41.hpp"
+#include "rocmfpx/kernels_ggml.hpp"
+
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <numeric>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace rocmfpx {
+
+namespace {
+
+static double ds41_now_ms() {
+    using clock = std::chrono::steady_clock;
+    return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
+}
+
+static size_t ds41_read_mem_available_bytes() {
+#if defined(__linux__)
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    size_t val_kb = 0;
+    std::string unit;
+    while (f >> key >> val_kb >> unit) {
+        if (key == "MemAvailable:") return val_kb * 1024ull;
+    }
+#endif
+    return 0;
+}
+
+static inline float ds41_fp16_to_f32(uint16_t h) {
+    const uint32_t s = (uint32_t) (h & 0x8000u) << 16;
+    const uint32_t e = (h >> 10) & 0x1Fu;
+    const uint32_t m = h & 0x03FFu;
+    uint32_t out = 0;
+    if (e == 0) {
+        if (m == 0) {
+            out = s;
+        } else {
+            uint32_t em = 127 - 14;
+            uint32_t mm = m;
+            while ((mm & 0x0400u) == 0) { mm <<= 1; --em; }
+            mm &= 0x03FFu;
+            out = s | (em << 23) | (mm << 13);
+        }
+    } else if (e == 31) {
+        out = s | 0x7F800000u | (m << 13);
+    } else {
+        out = s | ((e + (127 - 15)) << 23) | (m << 13);
+    }
+    float f;
+    std::memcpy(&f, &out, 4);
+    return f;
+}
+
+// Exact CPU single-row dequantizer for Engram per_layer_token_embd.weight (dim=256: Q5_K, Q4_K, Q6_K, Q8_0, BF16, F16, F32).
+static void ds41_dequant_engram_row(TensorType tt, const uint8_t * src, float * dst, int dim) {
+    if (tt == TensorType::F32) {
+        std::memcpy(dst, src, (size_t) dim * sizeof(float));
+        return;
+    }
+    if (tt == TensorType::F16) {
+        const uint16_t * p = (const uint16_t *) src;
+        for (int i = 0; i < dim; ++i) dst[i] = ds41_fp16_to_f32(p[i]);
+        return;
+    }
+    if (tt == TensorType::BF16) {
+        const uint16_t * p = (const uint16_t *) src;
+        for (int i = 0; i < dim; ++i) {
+            uint32_t u = (uint32_t) p[i] << 16;
+            std::memcpy(&dst[i], &u, 4);
+        }
+        return;
+    }
+    if (tt == TensorType::Q8_0) {
+        const int nb = dim / 32;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t * blk = src + (size_t) b * 34;
+            uint16_t d16; std::memcpy(&d16, blk, 2);
+            const float d = ds41_fp16_to_f32(d16);
+            const int8_t * qs = (const int8_t *) (blk + 2);
+            for (int i = 0; i < 32; ++i) dst[b * 32 + i] = d * (float) qs[i];
+        }
+        return;
+    }
+    if (tt == TensorType::Q5_K || tt == TensorType::Q4_K) {
+        const bool is_q5 = (tt == TensorType::Q5_K);
+        const size_t blk_b = is_q5 ? 176u : 144u;
+        const int nb = dim / 256;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t * blk = src + (size_t) b * blk_b;
+            uint16_t d16, dm16;
+            std::memcpy(&d16,  blk,     2);
+            std::memcpy(&dm16, blk + 2, 2);
+            const float d    = ds41_fp16_to_f32(d16);
+            const float dmin = ds41_fp16_to_f32(dm16);
+            const uint8_t * s  = blk + 4;
+            const uint8_t * qh = blk + 16;
+            const uint8_t * qs = blk + (is_q5 ? 48 : 16);
+            for (int ib = 0; ib < 8; ++ib) {
+                uint32_t sc, mn;
+                if (ib < 4) {
+                    sc = s[ib] & 63u;
+                    mn = s[ib + 4] & 63u;
+                } else {
+                    sc = (s[ib + 4] & 0x0Fu) | ((s[ib - 4] >> 6) << 4);
+                    mn = (s[ib + 4] >> 4)    | ((s[ib] >> 6) << 4);
+                }
+                const float ds_v = d * (float) sc;
+                const float dm_v = dmin * (float) mn;
+                const int g  = ib >> 1;
+                const int hi = (ib & 1) ? 4 : 0;
+                const uint8_t * qb = qs + g * 32;
+                float * out = dst + b * 256 + ib * 32;
+                for (int l = 0; l < 32; ++l) {
+                    uint32_t q = (qb[l] >> hi) & 0x0Fu;
+                    if (is_q5) q |= (((uint32_t) qh[l] >> ib) & 1u) << 4;
+                    out[l] = ds_v * (float) q - dm_v;
+                }
+            }
+        }
+        return;
+    }
+    if (tt == TensorType::Q6_K) {
+        const int nb = dim / 256;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t * blk = src + (size_t) b * 210;
+            const uint8_t * ql  = blk;
+            const uint8_t * qh  = blk + 128;
+            const int8_t *  sc  = (const int8_t *) (blk + 192);
+            uint16_t d16; std::memcpy(&d16, blk + 208, 2);
+            const float d = ds41_fp16_to_f32(d16);
+            float * out = dst + b * 256;
+            for (int n = 0; n < 2; ++n) {
+                const uint8_t * qln = ql + n * 64;
+                const uint8_t * qhn = qh + n * 32;
+                const int8_t *  scn = sc + n * 8;
+                float * yn = out + n * 128;
+                for (int l = 0; l < 32; ++l) {
+                    const int is = l / 16;
+                    const int q1 = (int) ((qln[l +  0] & 0x0Fu) | (((qhn[l] >> 0) & 3u) << 4)) - 32;
+                    const int q2 = (int) ((qln[l + 32] & 0x0Fu) | (((qhn[l] >> 2) & 3u) << 4)) - 32;
+                    const int q3 = (int) ((qln[l +  0] >> 4)    | (((qhn[l] >> 4) & 3u) << 4)) - 32;
+                    const int q4 = (int) ((qln[l + 32] >> 4)    | (((qhn[l] >> 6) & 3u) << 4)) - 32;
+                    yn[l +  0] = d * (float) scn[is + 0] * (float) q1;
+                    yn[l + 32] = d * (float) scn[is + 2] * (float) q2;
+                    yn[l + 64] = d * (float) scn[is + 4] * (float) q3;
+                    yn[l + 96] = d * (float) scn[is + 6] * (float) q4;
+                }
+            }
+        }
+        return;
+    }
+    std::memset(dst, 0, (size_t) dim * sizeof(float));
+}
+
+// Compute exact DeepSeek-V4.1 RoPE cos/sin tables (matches precompute_freqs_cis in official reference).
+static void ds41_build_rope_tables(int max_seq, int rope_dim, int orig_ctx, float base,
+                                   float factor, float beta_fast, float beta_slow,
+                                   std::vector<float> & out_cos, std::vector<float> & out_sin) {
+    const int half = rope_dim / 2;
+    std::vector<double> freqs((size_t) half);
+    for (int i = 0; i < half; ++i) {
+        freqs[(size_t) i] = 1.0 / std::pow((double) base, (2.0 * i) / (double) rope_dim);
+    }
+    if (orig_ctx > 0 && factor > 1.0f) {
+        auto corr_dim = [&](double rot) -> double {
+            return (double) rope_dim * std::log((double) orig_ctx / (rot * 2.0 * M_PI)) / (2.0 * std::log((double) base));
+        };
+        const double low  = std::max(std::floor(corr_dim((double) beta_fast)), 0.0);
+        const double high = std::min(std::ceil(corr_dim((double) beta_slow)), (double) (rope_dim - 1));
+        const double span = std::max(high - low, 1e-3);
+        for (int i = 0; i < half; ++i) {
+            double ramp = ((double) i - low) / span;
+            ramp = std::max(0.0, std::min(1.0, ramp));
+            double smooth = 1.0 - ramp;
+            freqs[(size_t) i] = (freqs[(size_t) i] / (double) factor) * (1.0 - smooth) + freqs[(size_t) i] * smooth;
+        }
+    }
+    out_cos.resize((size_t) max_seq * (size_t) half);
+    out_sin.resize((size_t) max_seq * (size_t) half);
+    for (int p = 0; p < max_seq; ++p) {
+        for (int i = 0; i < half; ++i) {
+            const double th = (double) p * freqs[(size_t) i];
+            out_cos[(size_t) p * half + i] = (float) std::cos(th);
+            out_sin[(size_t) p * half + i] = (float) std::sin(th);
+        }
+    }
+}
+
+} // namespace
+
+// =============================================================================
+// Dedicated DeepSeek-V4.1 + DSpark Runtime State
+// =============================================================================
+
+struct Ds41Layer {
+    int  layer_id       = 0;
+    int  compress_ratio = 0;
+    bool is_kv_source   = false;
+    bool is_idx_source  = false;
+    bool is_cand_source = false;
+    bool uses_cands     = false;
+    int  engram_idx     = -1; // 0 for layer 1, 1 for layer 14, else -1
+
+    // Norms & mHC
+    DeviceTensor attn_norm;
+    DeviceTensor ffn_norm;
+    DeviceTensor hc_attn_fn;
+    DeviceTensor hc_attn_scale;
+    DeviceTensor hc_attn_base;
+    DeviceTensor hc_ffn_fn;
+    DeviceTensor hc_ffn_scale;
+    DeviceTensor hc_ffn_base;
+
+    // Engram (layers 1 & 14)
+    DeviceTensor engram_kv;   // [6144, 25600]
+    DeviceTensor engram_gate; // [5120, 4] F32
+
+    // Attention (CSA2 + SWA + Grouped O-LoRA)
+    DeviceTensor w_q_a;
+    DeviceTensor q_a_norm;
+    DeviceTensor w_q_b;       // Column-TP sharded [1280, n_head_loc * 512]
+    DeviceTensor w_kv;
+    DeviceTensor kv_a_norm;
+    DeviceTensor attn_sinks;  // Sharded [n_head_loc]
+    // Grouped O-LoRA: 8 global groups -> n_local_groups slices of attn_output_a [4096, 1024] each!
+    std::vector<DeviceTensor> w_o_a_groups;
+    DeviceTensor w_o_b;       // Row-TP sharded [n_local_groups * 1024, 5120]
+
+    // CSA2 Compressor (kv_source_layers = [2, 8, 14, 20])
+    DeviceTensor comp_kv;
+    DeviceTensor comp_gate;   // only for compress_ratio == 2
+    DeviceTensor comp_norm;
+
+    // Lightning Indexer (index_source_layers = [2, 8, 14, 20, 24, 28, 32, 36])
+    DeviceTensor idx_k;       // only on kv_source_layers ([512, 128])
+    DeviceTensor idx_k_norm;
+    DeviceTensor idx_q_b;     // Column-TP sharded [1280, idx_heads_loc * 128]
+    DeviceTensor idx_proj;    // Column-TP sharded [5120, idx_heads_loc]
+
+    // MoE Router & Shared Expert
+    DeviceTensor w_router;
+    DeviceTensor exp_probs_b;
+    DeviceTensor w_gate_shexp; // Column-TP sharded
+    DeviceTensor w_up_shexp;   // Column-TP sharded
+    DeviceTensor w_down_shexp; // Row-TP sharded
+
+    // Expert tensor metadata (actual weights live in 3-tier MoEExpertCache!)
+    TensorType exp_gate_type = TensorType::UNKNOWN;
+    TensorType exp_up_type   = TensorType::UNKNOWN;
+    TensorType exp_down_type = TensorType::UNKNOWN;
+    bool       exp_is_swiz   = false;
+
+    // KV & Compressor caches (per GPU)
+    uint16_t * window_ring_f16   = nullptr; // [window_size, 512] FP16
+    uint16_t * compress_kv_f16   = nullptr; // [max_seq / ratio, 512] FP16 (only on kv_source_layers)
+    uint16_t * index_k_f16       = nullptr; // [max_seq / ratio, 128] FP16 (only on kv_source_layers)
+    float *    comp_kv_state     = nullptr; // [512] FP32 (only on ratio==2 kv_source_layers)
+    float *    comp_score_state  = nullptr; // [512] FP32
+    // Verify-mode staging for zero-replay rollback!
+    float *    verify_kv_buf     = nullptr; // [max_verify_T, 512] FP32
+    float *    verify_comp_kv_s  = nullptr; // [max_verify_T, 512] FP32 (ratio==2 kv_source_layers)
+    float *    verify_comp_sc_s  = nullptr; // [max_verify_T, 512] FP32
+    float *    snap_comp_kv      = nullptr; // [512] FP32 snapshot before verify
+    float *    snap_comp_sc      = nullptr; // [512] FP32
+};
+
+struct Ds41Rank {
+    int rank      = 0;
+    int device_id = 0;
+    int n_head_loc      = 0;
+    int n_groups_loc    = 0;
+    int idx_head_loc    = 0;
+    int shexp_ff_off    = 0;
+    int shexp_ff_loc    = 0;
+    int exp_start       = 0; // Asymmetric EP=2 expert slice [exp_start, exp_end)
+    int exp_end         = 0;
+    int64_t vocab_off   = 0;
+    int64_t vocab_loc   = 0;
+
+    DeviceTensor tok_embd;
+    DeviceTensor output_norm;
+    DeviceTensor lm_head_shard; // [5120, vocab_loc] (TP shard for target LM head)
+    DeviceTensor lm_head_full;  // Full [5120, vocab] on dspark_rank only (reused by DSpark!)
+
+    std::vector<Ds41Layer>         layers;
+    std::unique_ptr<MoEExpertCache> moe_cache;
+    std::vector<int>               moe_direct_fds; // O_DIRECT shard FDs owned by this rank
+
+    // RoPE tables on device
+    float * d_cos_swa  = nullptr;
+    float * d_sin_swa  = nullptr;
+    float * d_cos_yarn = nullptr;
+    float * d_sin_yarn = nullptr;
+
+    // Activation scratch buffers (sized for max_batch_tokens)
+    float * d_embd       = nullptr; // [T, 5120]
+    float * d_h_hc       = nullptr; // [T, 4 * 5120]
+    float * d_pre_mix    = nullptr; // [T, 4]
+    float * d_pre_next   = nullptr; // [T, 4]
+    float * d_post_mix   = nullptr; // [T, 4]
+    float * d_comb_mix   = nullptr; // [T, 16]
+    float * d_norm       = nullptr; // [T, 5120]
+    float * d_qr         = nullptr; // [T, 1280]
+    float * d_q          = nullptr; // [T, n_head_loc * 512]
+    float * d_kv         = nullptr; // [T, 512]
+    float * d_attn_o     = nullptr; // [T, n_head_loc * 512]
+    float * d_o_a        = nullptr; // [T, n_groups_loc * 1024]
+    float * d_sub_out    = nullptr; // [T, 5120]
+    float * d_shexp_g    = nullptr; // [T, shexp_ff_loc]
+    float * d_shexp_u    = nullptr; // [T, shexp_ff_loc]
+    float * d_router_log = nullptr; // [T, 384]
+
+    // Engram scratch
+    float * d_eng_in     = nullptr; // [T, 6144]
+    float * d_eng_kv     = nullptr; // [T, 25600]
+
+    // CSA2 Compressor & Indexer shared scratch
+    float *   d_comp_kv    = nullptr; // [T, 512]
+    float *   d_comp_gate  = nullptr; // [T, 512]
+    float *   d_comp_lat   = nullptr; // [T, 512]
+    float *   d_idx_k_tmp  = nullptr; // [T, 128]
+    float *   d_idx_q      = nullptr; // [T, idx_head_loc * 128]
+    float *   d_idx_w      = nullptr; // [T, idx_head_loc]
+    float *   d_idx_scores = nullptr; // [T, max_seq]
+    uint8_t * d_cand_mask  = nullptr; // [T, max_seq]
+    int32_t * d_topk_idxs  = nullptr; // [T, 512]
+
+    // Pointer-table MoE scratch (for T <= 16 decode/verify — dual buffers for overlapped L1 + L2 passes!)
+    void **   d_exp_g_ptrs   = nullptr; // [32 * 6] Pass 1 (L1 hits or combined)
+    void **   d_exp_u_ptrs   = nullptr;
+    void **   d_exp_d_ptrs   = nullptr;
+    void **   h_exp_g_ptrs   = nullptr; // Pinned host Pass 1
+    void **   h_exp_u_ptrs   = nullptr;
+    void **   h_exp_d_ptrs   = nullptr;
+    void **   d_exp_g_ptrs2  = nullptr; // [32 * 6] Pass 2 (overlapped L2 misses)
+    void **   d_exp_u_ptrs2  = nullptr;
+    void **   d_exp_d_ptrs2  = nullptr;
+    void **   h_exp_g_ptrs2  = nullptr; // Pinned host Pass 2
+    void **   h_exp_u_ptrs2  = nullptr;
+    void **   h_exp_d_ptrs2  = nullptr;
+    int32_t * h_topk_ids     = nullptr; // Pinned [max_batch * 6]
+    float *   h_topk_weights = nullptr; // Pinned [max_batch * 6]
+    float *   d_pf_x         = nullptr; // [max_batch, 5120] gathered rows for prefill expert
+    float *   d_pf_g         = nullptr; // [max_batch, 2304]
+    float *   d_pf_u         = nullptr; // [max_batch, 2304]
+    float *   d_pf_out       = nullptr; // [max_batch, 5120]
+    int32_t * d_pf_tids      = nullptr; // [max_batch * 6] packed all-experts token IDs for zero-stall prefill
+    float *   d_pf_wts       = nullptr; // [max_batch * 6] packed all-experts weights
+    int32_t * h_pf_tids      = nullptr; // Pinned [max_batch * 6]
+    float *   h_pf_wts       = nullptr; // Pinned [max_batch * 6]
+    int32_t * d_pf_topk_ids  = nullptr; // [max_batch * 6] (prevents >max_V overflow during prefill!)
+    float *   d_pf_topk_wts  = nullptr; // [max_batch * 6]
+    Ds41MoeUniqDesc * d_uniq_descs[2] = { nullptr, nullptr }; // [96] Pass 1 (L1) & Pass 2 (L2) dedup Trellis MoE
+    Ds41MoeUniqDesc * h_uniq_descs[2] = { nullptr, nullptr }; // Pinned [96]
+
+    // Target LM head logits shard & argmax + persistent router sync event
+    float *   d_logits_loc = nullptr; // [max_verify_T, vocab_loc]
+    int32_t * d_am_id      = nullptr; // [max_verify_T]
+    float *   d_am_val     = nullptr; // [max_verify_T]
+    int32_t * h_am_id      = nullptr; // Pinned
+    float *   h_am_val     = nullptr;
+    hipEvent_t ev_router   = nullptr;
+    float *   d_oa_tmp     = nullptr; // [max_batch * 8192] for 1-launch group transpose!
+    float *   d_oa_out_tmp = nullptr; // [max_batch * 8192]
+    float *   d_p2p_recv[2] = { nullptr, nullptr }; // Double-buffered PCIe P2P AllReduce recv [max_batch * D]
+    uint32_t * d_p2p_sig   = nullptr;               // Uncached SCOPE_SYS P2P signal slots [128 * 16]
+};
+
+struct Ds41DSparkLayer {
+    DeviceTensor attn_norm;
+    DeviceTensor ffn_norm;
+    DeviceTensor hc_attn_fn, hc_attn_scale, hc_attn_base;
+    DeviceTensor hc_ffn_fn, hc_ffn_scale, hc_ffn_base;
+    DeviceTensor w_q_a, q_a_norm, w_q_b;
+    DeviceTensor w_kv, kv_a_norm, attn_sinks;
+    std::vector<DeviceTensor> w_o_a_groups; // 8 groups
+    DeviceTensor w_o_b;
+    DeviceTensor w_router, exp_probs_b;
+    DeviceTensor w_gate_exps, w_up_exps, w_down_exps; // 128 MXFP4 preswizzled VRAM-resident!
+    DeviceTensor w_gate_shexp, w_up_shexp, w_down_shexp;
+    uint16_t *   window_ring_f16 = nullptr; // [128, 512] FP16
+};
+
+struct Ds41DSparkState {
+    bool enabled       = false;
+    int  owner_rank    = 0; // Hosted on last GPU (GPU[1] on 2x R9700 -> zero AllReduce!)
+    int  n_layers      = 3;
+    int  block_size    = 5;
+    int  noise_tok_id  = 128799;
+    int  markov_rank   = 256;
+    int  n_expert      = 128;
+    int  n_expert_used = 3;
+    int  window_size   = 128;
+    int  ring_end_pos  = -1;
+    std::vector<int> target_layers; // [37, 38, 39]
+    float conf_threshold = 0.25f;   // Dynamic confidence truncation threshold
+
+    DeviceTensor fc;           // [15360, 5120] Q8_0
+    DeviceTensor enc_out_norm; // [5120] F32
+    DeviceTensor out_norm;     // [5120] F32
+    DeviceTensor markov_w1;    // [256, 129280] BF16
+    DeviceTensor markov_w2;    // [256, 129280] BF16
+    DeviceTensor conf_proj;    // [5376, 1] F32
+    std::vector<Ds41DSparkLayer> layers;
+
+    // Scratch on owner_rank
+    float *   d_feats       = nullptr; // [max_batch, 3 * 5120] captured target layer means
+    float *   d_main_x      = nullptr; // [max_batch, 5120]
+    float *   d_main_kv     = nullptr; // [max_batch, 512]
+    int32_t * d_blk_ids     = nullptr; // [8]
+    float *   d_embd        = nullptr; // [8, 5120]
+    float *   d_h_hc        = nullptr; // [8, 4 * 5120]
+    float *   d_pre_mix     = nullptr; // [8, 4]
+    float *   d_pre_next    = nullptr; // [8, 4]
+    float *   d_post_mix    = nullptr; // [8, 4]
+    float *   d_comb_mix    = nullptr; // [8, 16]
+    float *   d_norm        = nullptr; // [8, 5120]
+    float *   d_qr          = nullptr; // [8, 1280]
+    float *   d_q           = nullptr; // [8, 64 * 512]
+    float *   d_kv          = nullptr; // [8, 512]
+    float *   d_attn_o      = nullptr; // [8, 64 * 512]
+    float *   d_o_a         = nullptr; // [8, 8 * 1024]
+    float *   d_sub_out     = nullptr; // [8, 5120]
+    float *   d_shexp_g     = nullptr; // [8, 2304]
+    float *   d_shexp_u     = nullptr; // [8, 2304]
+    float *   d_router_log  = nullptr; // [8, 128]
+    float *   d_x_final     = nullptr; // [8, 5120] un-normed hc_pre (needed by conf_proj!)
+    float *   d_logits      = nullptr; // [8, 129280]
+    int32_t * d_am_id       = nullptr; // [1]
+    float *   d_am_val      = nullptr; // [1]
+    float *   d_conf_scalar = nullptr; // [1]
+};
+
+struct InferenceEngine::Ds41Runtime {
+    std::vector<Ds41Rank> ranks;
+    Ds41DSparkState       dspark;
+
+    // Engram state (2 layers: [1, 14])
+    bool                  has_engram = false;
+    int32_t               engram_pad_compressed = 0;
+    std::vector<int32_t>  engram_comp_hist; // compressed token IDs [0..cur_pos]
+    float *               h_engram_pinned[2] = { nullptr, nullptr }; // Pinned [max_batch, 6144]
+    int                   max_batch_tokens = 512;
+    int                   max_verify_T     = 32;
+    bool                  verify_mode      = false;
+    int                   verify_start_pos = 0;
+    int                   verify_n_tokens  = 0;
+    uint32_t              p2p_epoch        = 0;
+    size_t                p2p_cap_elems    = 0;
+    bool                  use_p2p_ar       = false;
+
+    // Optional calibration imatrix collector (active ONLY when ROCMFPX_DS41_IMATRIX_OUT is set; 0 overhead otherwise!)
+    std::string           imatrix_out_path;
+    int                   im_n_layers = 0;
+    int                   im_n_exp    = 0;
+    int                   im_D        = 0;
+    int                   im_d_ff     = 0;
+    std::vector<double>   im_gu;      // [n_layers * D]
+    std::vector<uint64_t> im_gu_cnt;  // [n_layers]
+    std::vector<double>   im_dn;      // [n_layers * n_exp * d_ff]
+    std::vector<uint64_t> im_dn_cnt;  // [n_layers * n_exp]
+
+    // Profiling stats
+    double prof_engram_ms   = 0.0;
+    double prof_attn_ms     = 0.0;
+    double prof_router_ms   = 0.0;
+    double prof_fetch_ms    = 0.0;
+    double prof_moe_gpu_ms  = 0.0;
+    double prof_ar_ms       = 0.0;
+    double prof_moe_ms      = 0.0;
+    double prof_dspark_ms   = 0.0;
+    uint64_t prof_steps     = 0;
+};
+
+bool InferenceEngine::has_ds41_dspark() const {
+    return ds41_ && ds41_->dspark.enabled;
+}
+
+void InferenceEngine::ds41_set_verify_mode(bool on) {
+    if (ds41_) ds41_->verify_mode = on;
+}
+
+void InferenceEngine::unload_deepseek41() {
+    if (!ds41_) return;
+    if (!ds41_->imatrix_out_path.empty() && ds41_->im_n_layers > 0) {
+        const int NL = ds41_->im_n_layers, NE = ds41_->im_n_exp, D = ds41_->im_D, FF = ds41_->im_d_ff;
+        std::vector<float> gu_f((size_t) NL * D, 1.0f);
+        std::vector<float> dn_f((size_t) NL * NE * FF, 1.0f);
+        uint64_t covered_exps = 0;
+        for (int il = 0; il < NL; ++il) {
+            const uint64_t cg = ds41_->im_gu_cnt[(size_t) il];
+            if (cg > 0) {
+                for (int c = 0; c < D; ++c) gu_f[(size_t) il * D + c] = (float) (ds41_->im_gu[(size_t) il * D + c] / (double) cg);
+            }
+            std::vector<double> lay_avg((size_t) FF, 0.0);
+            uint64_t lay_tot = 0;
+            for (int e = 0; e < NE; ++e) {
+                const uint64_t ce = ds41_->im_dn_cnt[(size_t) il * NE + e];
+                if (ce > 0) {
+                    ++covered_exps;
+                    lay_tot += ce;
+                    const double * src = ds41_->im_dn.data() + ((size_t) il * NE + e) * FF;
+                    float * dst = dn_f.data() + ((size_t) il * NE + e) * FF;
+                    for (int c = 0; c < FF; ++c) {
+                        dst[c] = (float) (src[c] / (double) ce);
+                        lay_avg[(size_t) c] += src[c];
+                    }
+                }
+            }
+            if (lay_tot > 0) {
+                for (int e = 0; e < NE; ++e) {
+                    if (ds41_->im_dn_cnt[(size_t) il * NE + e] == 0) {
+                        float * dst = dn_f.data() + ((size_t) il * NE + e) * FF;
+                        for (int c = 0; c < FF; ++c) dst[c] = (float) (lay_avg[(size_t) c] / (double) lay_tot);
+                    }
+                }
+            }
+        }
+        FILE * f = std::fopen(ds41_->imatrix_out_path.c_str(), "wb");
+        if (f) {
+            const char magic[8] = { 'F','P','X','I','0','0','0','1' };
+            const uint32_t hdr[4] = { (uint32_t) NL, (uint32_t) NE, (uint32_t) D, (uint32_t) FF };
+            (void) std::fwrite(magic, 1, 8, f);
+            (void) std::fwrite(hdr, 4, 4, f);
+            (void) std::fwrite(gu_f.data(), sizeof(float), gu_f.size(), f);
+            (void) std::fwrite(dn_f.data(), sizeof(float), dn_f.size(), f);
+            std::fclose(f);
+            std::fprintf(stderr, "rocmfpx[ds41]: Saved calibration imatrix -> %s (tokens/layer=%llu, covered_experts=%llu/%d)\n",
+                         ds41_->imatrix_out_path.c_str(),
+                         (unsigned long long) (ds41_->im_gu_cnt.empty() ? 0 : ds41_->im_gu_cnt[0]),
+                         (unsigned long long) covered_exps, NL * NE);
+        }
+    }
+    for (auto & dr : ds41_->ranks) {
+        if (dr.ev_router) { (void) hipSetDevice(dr.device_id); (void) hipEventDestroy(dr.ev_router); dr.ev_router = nullptr; }
+        if (dr.d_p2p_sig) { (void) hipSetDevice(dr.device_id); (void) hipFree(dr.d_p2p_sig); dr.d_p2p_sig = nullptr; }
+        if (dr.moe_cache) dr.moe_cache->destroy();
+        for (int fd : dr.moe_direct_fds) {
+            if (fd >= 0) fpx::close_file(fd);
+        }
+        dr.moe_direct_fds.clear();
+    }
+    delete ds41_;
+    ds41_ = nullptr;
+}
+
+void InferenceEngine::reset_deepseek41_state() {
+    if (!ds41_) return;
+    const ModelConfig & cfg = gguf_.config();
+    for (auto & dr : ds41_->ranks) {
+        (void) hipSetDevice(dr.device_id);
+        hipStream_t st = mem_.compute_stream(dr.rank);
+        for (auto & dl : dr.layers) {
+            if (dl.window_ring_f16) {
+                (void) hipMemsetAsync(dl.window_ring_f16, 0, (size_t) cfg.sliding_window * 512 * sizeof(uint16_t), st);
+            }
+            if (dl.comp_kv_state) {
+                (void) hipMemsetAsync(dl.comp_kv_state, 0, 512 * sizeof(float), st);
+                (void) hipMemsetAsync(dl.comp_score_state, 0, 512 * sizeof(float), st);
+            }
+        }
+        (void) hipStreamSynchronize(st);
+    }
+    if (ds41_->dspark.enabled) {
+        auto & ds = ds41_->dspark;
+        (void) hipSetDevice(ranks_[ds.owner_rank].device_id);
+        hipStream_t st = mem_.compute_stream(ds.owner_rank);
+        for (auto & l : ds.layers) {
+            if (l.window_ring_f16) {
+                (void) hipMemsetAsync(l.window_ring_f16, 0, (size_t) ds.window_size * 512 * sizeof(uint16_t), st);
+            }
+        }
+        (void) hipStreamSynchronize(st);
+        ds.ring_end_pos = -1;
+    }
+    ds41_->engram_comp_hist.clear();
+    ds41_->verify_mode = false;
+    ds41_->verify_n_tokens = 0;
+}
+
+// =============================================================================
+// Load DeepSeek-V4.1-Flash-1214 + Optional External Engram + Optional DSpark
+// =============================================================================
+
+bool InferenceEngine::load_deepseek41() {
+    const double t0 = ds41_now_ms();
+    const ModelConfig & cfg = gguf_.config();
+
+    if (opts_.max_seq_len <= 0) opts_.max_seq_len = 65536;
+    if (opts_.max_batch_tokens <= 0 || opts_.max_batch_tokens > 1024) opts_.max_batch_tokens = 512;
+    const int max_T = opts_.max_batch_tokens;
+    const int max_V = 32;
+
+    if (!mem_.init(opts_.mem)) return false;
+    if (!comm_.init(opts_.mem.device_ids)) return false;
+
+    const int W = comm_.world_size();
+    const int L = comm_.local_size();
+    if (W != 1 && W != 2) {
+        std::fprintf(stderr, "rocmfpx[ds41]: currently supports 1 or 2 GPUs (got %d)\n", W);
+        return false;
+    }
+
+    ranks_.resize((size_t) L);
+    unload_deepseek41();
+    ds41_ = new Ds41Runtime();
+    ds41_->ranks.resize((size_t) L);
+    ds41_->max_batch_tokens = max_T;
+    ds41_->max_verify_T     = max_V;
+    if (const char * imo = std::getenv("ROCMFPX_DS41_IMATRIX_OUT"); imo && imo[0] != '\0') {
+        ds41_->imatrix_out_path = imo;
+        ds41_->im_n_layers = (int) cfg.n_layer;
+        ds41_->im_n_exp    = (int) cfg.n_expert;
+        ds41_->im_D        = (int) cfg.n_embd;
+        ds41_->im_d_ff     = (int) cfg.n_ff_exp;
+        ds41_->im_gu.assign((size_t) cfg.n_layer * cfg.n_embd, 0.0);
+        ds41_->im_gu_cnt.assign((size_t) cfg.n_layer, 0ull);
+        ds41_->im_dn.assign((size_t) cfg.n_layer * cfg.n_expert * cfg.n_ff_exp, 0.0);
+        ds41_->im_dn_cnt.assign((size_t) cfg.n_layer * cfg.n_expert, 0ull);
+    }
+
+    const int D         = (int) cfg.n_embd;          // 5120
+    const int hc        = (int) cfg.hc_count;        // 4
+    const int n_layers  = (int) cfg.n_layer;         // 40
+    const int n_head    = (int) cfg.n_head;          // 64
+    const int head_dim  = (int) cfg.head_dim_k;      // 512
+    const int rope_dim  = (int) cfg.rope_dim;        // 64
+    const int q_lora    = (int) cfg.q_lora_rank;     // 1280
+    const int o_groups  = (int) (cfg.o_groups > 0 ? cfg.o_groups : 8);
+    const int o_rank    = (int) (cfg.o_lora_rank > 0 ? cfg.o_lora_rank : 1024);
+    const int idx_heads = (int) (cfg.index_n_heads > 0 ? cfg.index_n_heads : 32);
+    const int idx_dim   = (int) (cfg.index_head_dim > 0 ? cfg.index_head_dim : 128);
+    const int n_exp     = (int) cfg.n_expert;        // 384
+    const int top_k     = (int) cfg.n_expert_used;   // 6
+    const int d_ff_exp  = (int) cfg.n_ff_exp;        // 2304
+    const int d_ff_sh   = (int) (cfg.n_ff_shexp > 0 ? cfg.n_ff_shexp : cfg.n_ff_exp);
+    const int win_size  = (int) (cfg.sliding_window > 0 ? cfg.sliding_window : 128);
+    const int64_t vocab = (int64_t) cfg.n_vocab;     // 129280
+
+    // Precompute exact CPU RoPE tables (base 10000 for SWA/DSpark, YaRN 160000 for compressed layers!)
+    std::vector<float> h_cos_swa, h_sin_swa, h_cos_yarn, h_sin_yarn;
+    ds41_build_rope_tables(opts_.max_seq_len + 64, rope_dim, 0, cfg.rope_freq_base, 1.0f, 32.0f, 1.0f, h_cos_swa, h_sin_swa);
+    ds41_build_rope_tables(opts_.max_seq_len + 64, rope_dim, (int) cfg.rope_orig_ctx,
+                           cfg.compress_rope_freq_base > 0.0f ? cfg.compress_rope_freq_base : 160000.0f,
+                           cfg.rope_factor, cfg.rope_beta_fast, cfg.rope_beta_slow, h_cos_yarn, h_sin_yarn);
+
+    // Check DSpark availability
+    const bool has_dspark = has_draft_gguf_ && (draft_gguf_.config().architecture == "dflash");
+    const int dspark_owner = (L > 1) ? (L - 1) : 0; // GPU[1] on 2x R9700 -> preserves GPU[0] desktop headroom!
+
+    // Helper: set membership check
+    auto in_vec_u32 = [](const std::vector<uint32_t> & v, int x) {
+        return std::find(v.begin(), v.end(), (uint32_t) x) != v.end();
+    };
+
+    // 1. Initialize per-GPU KernelContexts, Trunk Weights, KV Caches, and Scratch Buffers
+    for (int r = 0; r < L; ++r) {
+        const int dev = opts_.mem.device_ids[r];
+        RankState & rs = ranks_[r];
+        Ds41Rank  & dr = ds41_->ranks[r];
+        rs.rank        = r;
+        rs.global_rank = r;
+        rs.device_id   = dev;
+        rs.max_verify_T = max_V;
+        dr.rank        = r;
+        dr.device_id   = dev;
+        dr.n_head_loc   = n_head / W;
+        dr.n_groups_loc = o_groups / W;
+        dr.idx_head_loc = idx_heads / W;
+        if (W == 1) {
+            dr.shexp_ff_off = 0;
+            dr.shexp_ff_loc = d_ff_sh;
+        } else {
+            // Align K-split of shared expert to 256 elements (required for Q6_K/Q5_K/Q4_K super-blocks: 2304 -> 1280 + 1024!)
+            const int blk256 = (d_ff_sh / 256);
+            const int b0 = (blk256 + 1) / 2;
+            if (r == 0) {
+                dr.shexp_ff_off = 0;
+                dr.shexp_ff_loc = b0 * 256;
+            } else {
+                dr.shexp_ff_off = b0 * 256;
+                dr.shexp_ff_loc = d_ff_sh - b0 * 256;
+            }
+        }
+        dr.vocab_loc    = (r == W - 1) ? (vocab - (vocab / W) * (W - 1)) : (vocab / W);
+        dr.vocab_off    = (vocab / W) * r;
+
+        (void) hipSetDevice(dev);
+        hipStream_t st = mem_.compute_stream(r);
+
+        // Max single-matrix weight elems for rocBLAS BF16 prefill staging:
+        // output.weight shard = 64640 * 5120 (~331M elems -> 662 MB? No! Only T<=32 for output.weight -> direct Q6_K GEMM!
+        // Largest prefill matrix is engram_kv [25600, 6144] = 157M elems (314 MB) or attn_q_b shard [16384, 1280] = 21M elems (42 MB)!
+        // Wait: engram_kv runs only on 2 layers; chunking or 48M elems (96 MB) fits all attn/shexp/MoE effortlessly!)
+        const size_t max_w_elems   = (size_t) std::max<int64_t>(25600ll * 6144ll, (int64_t) (n_head / W) * head_dim * q_lora);
+        // Wait: 25600*6144 BF16 = 314 MiB! Keep staging compact: use 42M elems (84 MiB) for attn/shexp/MoE,
+        // and split engram_kv [6144, 25600] into 5 slices of 5120 rows (31M elems = 62 MiB) if T > 16!
+        (void) max_w_elems;
+        const size_t staging_w_elems = 36ull * 1024 * 1024; // 72 MiB BF16 staging -> fits all attn/shexp/MoE/engram-slice!
+        const size_t max_act_elems   = (size_t) max_T * (size_t) std::max({ D, o_groups * o_rank, 6144, 15360 });
+        if (!rs.kctx.init(dev, staging_w_elems, max_act_elems, st, /*need_fwht=*/false)) return false;
+        if (!rs.kctx.init_moe(max_V, n_exp, top_k, D, d_ff_exp)) return false;
+
+        // Allocate common RankState buffers used by copy_logits_row / copy_last_logits / fetch_gpu_topk_rows
+        rs.d_tok_ids    = (int32_t *) mem_.alloc_vram(dev, (size_t) max_T * sizeof(int32_t));
+        rs.h_tok_ids    = (int32_t *) mem_.alloc_pinned((size_t) max_T * sizeof(int32_t));
+        rs.d_argmax_id  = (int32_t *) mem_.alloc_vram(dev, (size_t) max_V * sizeof(int32_t));
+        rs.d_argmax_val = (float *)   mem_.alloc_vram(dev, (size_t) max_V * sizeof(float));
+        rs.h_argmax_id  = (int32_t *) mem_.alloc_pinned((size_t) max_V * sizeof(int32_t));
+        rs.h_argmax_val = (float *)   mem_.alloc_pinned((size_t) max_V * sizeof(float));
+        if (r == 0) {
+            rs.d_logits           = (float *)   mem_.alloc_vram(dev, (size_t) max_V * (size_t) vocab * sizeof(float));
+            rs.d_sample_topk_ids  = (int32_t *) mem_.alloc_vram(dev, (size_t) max_V * 32 * sizeof(int32_t));
+            rs.d_sample_topk_vals = (float *)   mem_.alloc_vram(dev, (size_t) max_V * 32 * sizeof(float));
+            rs.h_sample_topk_ids  = (int32_t *) mem_.alloc_pinned((size_t) max_V * 32 * sizeof(int32_t));
+            rs.h_sample_topk_vals = (float *)   mem_.alloc_pinned((size_t) max_V * 32 * sizeof(float));
+            rs.pen_cap            = 4096;
+            rs.d_pen_ids          = (int32_t *) mem_.alloc_vram(dev, (size_t) rs.pen_cap * sizeof(int32_t));
+            rs.d_pen_cnts         = (int32_t *) mem_.alloc_vram(dev, (size_t) rs.pen_cap * sizeof(int32_t));
+            rs.h_pen_ids          = (int32_t *) mem_.alloc_pinned((size_t) rs.pen_cap * sizeof(int32_t));
+            rs.h_pen_cnts         = (int32_t *) mem_.alloc_pinned((size_t) rs.pen_cap * sizeof(int32_t));
+        }
+
+        // Upload RoPE tables
+        const size_t rbytes = h_cos_swa.size() * sizeof(float);
+        dr.d_cos_swa  = (float *) mem_.alloc_vram(dev, rbytes);
+        dr.d_sin_swa  = (float *) mem_.alloc_vram(dev, rbytes);
+        dr.d_cos_yarn = (float *) mem_.alloc_vram(dev, rbytes);
+        dr.d_sin_yarn = (float *) mem_.alloc_vram(dev, rbytes);
+        (void) hipMemcpy(dr.d_cos_swa,  h_cos_swa.data(),  rbytes, hipMemcpyHostToDevice);
+        (void) hipMemcpy(dr.d_sin_swa,  h_sin_swa.data(),  rbytes, hipMemcpyHostToDevice);
+        (void) hipMemcpy(dr.d_cos_yarn, h_cos_yarn.data(), rbytes, hipMemcpyHostToDevice);
+        (void) hipMemcpy(dr.d_sin_yarn, h_sin_yarn.data(), rbytes, hipMemcpyHostToDevice);
+
+        // Load global trunk weights (token_embd, output_norm, output.weight)
+        auto load_req = [&](const std::string & name, int sdim, bool swiz, DeviceTensor & out,
+                            int64_t coff = -1, int64_t clen = -1) -> bool {
+            const auto * ti = gguf_.find_tensor(name);
+            if (!ti) {
+                std::fprintf(stderr, "rocmfpx[ds41]: missing required tensor %s\n", name.c_str());
+                return false;
+            }
+            return mem_.load_tensor(gguf_, *ti, sdim, r, W, swiz, /*force_host=*/false, out, coff, clen);
+        };
+        if (!load_req("token_embd.weight", -1, false, dr.tok_embd)) return false;
+        if (!load_req("output_norm.weight", -1, false, dr.output_norm)) return false;
+        if (has_dspark && r == dspark_owner) {
+            // Load full output.weight on dspark_owner and slice our TP shard view directly inside it (0 extra VRAM for shard!)
+            if (!load_req("output.weight", -1, opts_.mem.preswizzle_amd, dr.lm_head_full)) return false;
+            if (W == 1) {
+                dr.lm_head_shard = dr.lm_head_full;
+            } else {
+                // Note: for preswizzled tile-16, vocab_off = 64640 is a multiple of 16 (64640 = 4040 * 16)!
+                dr.lm_head_shard = dr.lm_head_full;
+                dr.lm_head_shard.ne[1] = dr.vocab_loc;
+                const size_t row_b = row_nbytes(dr.lm_head_full.type, dr.lm_head_full.ne[0]);
+                dr.lm_head_shard.ptr    = (uint8_t *) dr.lm_head_full.ptr + (size_t) dr.vocab_off * row_b;
+                dr.lm_head_shard.nbytes = (size_t) dr.vocab_loc * row_b;
+            }
+        } else {
+            if (!load_req("output.weight", (W > 1) ? 1 : -1, opts_.mem.preswizzle_amd, dr.lm_head_shard,
+                          (W > 1) ? dr.vocab_off : -1, (W > 1) ? dr.vocab_loc : -1)) return false;
+        }
+
+        // Load all 40 layers' trunk weights (attention, compressor, indexer, mHC, engram, router, shared expert)
+        dr.layers.resize((size_t) n_layers);
+        for (int il = 0; il < n_layers; ++il) {
+            Ds41Layer & dl = dr.layers[(size_t) il];
+            dl.layer_id       = il;
+            dl.compress_ratio = ((size_t) il < cfg.compress_ratios.size()) ? (int) cfg.compress_ratios[(size_t) il] : 0;
+            dl.is_kv_source   = in_vec_u32(cfg.kv_source_layers, il);
+            dl.is_idx_source  = in_vec_u32(cfg.index_source_layers, il);
+            dl.is_cand_source = (il == cfg.candidate_source_layer);
+            dl.uses_cands     = (cfg.candidate_source_layer >= 0 && il > cfg.candidate_source_layer);
+            for (size_t ei = 0; ei < cfg.ple_layers.size(); ++ei) {
+                if (cfg.ple_layers[ei] == il) dl.engram_idx = (int) ei;
+            }
+
+            const std::string lp = "blk." + std::to_string(il) + ".";
+            const bool sw = opts_.mem.preswizzle_amd;
+
+            if (!load_req(lp + "attn_norm.weight",     -1, false, dl.attn_norm)) return false;
+            if (!load_req(lp + "ffn_norm.weight",      -1, false, dl.ffn_norm)) return false;
+            if (!load_req(lp + "hc_attn_fn.weight",    -1, false, dl.hc_attn_fn)) return false;
+            if (!load_req(lp + "hc_attn_scale.weight", -1, false, dl.hc_attn_scale)) return false;
+            if (!load_req(lp + "hc_attn_base.weight",  -1, false, dl.hc_attn_base)) return false;
+            if (!load_req(lp + "hc_ffn_fn.weight",     -1, false, dl.hc_ffn_fn)) return false;
+            if (!load_req(lp + "hc_ffn_scale.weight",  -1, false, dl.hc_ffn_scale)) return false;
+            if (!load_req(lp + "hc_ffn_base.weight",   -1, false, dl.hc_ffn_base)) return false;
+
+            if (dl.engram_idx >= 0) {
+                if (!load_req(lp + "engram_kv.weight",   -1, sw,    dl.engram_kv)) return false;
+                if (!load_req(lp + "engram_gate.weight", -1, false, dl.engram_gate)) return false;
+            }
+
+            if (!load_req(lp + "attn_q_a.weight",      -1, sw,    dl.w_q_a)) return false;
+            if (!load_req(lp + "attn_q_a_norm.weight", -1, false, dl.q_a_norm)) return false;
+            if (!load_req(lp + "attn_q_b.weight",      (W > 1) ? 1 : -1, sw, dl.w_q_b)) return false;
+            if (!load_req(lp + "attn_kv.weight",       -1, sw,    dl.w_kv)) return false;
+            if (!load_req(lp + "attn_kv_a_norm.weight",-1, false, dl.kv_a_norm)) return false;
+            if (!load_req(lp + "attn_sinks.weight",    (W > 1) ? 0 : -1, false, dl.attn_sinks)) return false;
+
+            // Grouped O-LoRA: load each local group's [4096, 1024] slice directly from attn_output_a [4096, 8192]!
+            const auto * ti_oa = gguf_.find_tensor(lp + "attn_output_a.weight");
+            if (!ti_oa) return false;
+            dl.w_o_a_groups.resize((size_t) dr.n_groups_loc);
+            const int g_base = r * dr.n_groups_loc;
+            for (int gl = 0; gl < dr.n_groups_loc; ++gl) {
+                const int64_t row_off = (int64_t) (g_base + gl) * (int64_t) o_rank;
+                if (!mem_.load_tensor(gguf_, *ti_oa, 1, r, W, sw, false, dl.w_o_a_groups[(size_t) gl], row_off, o_rank)) {
+                    return false;
+                }
+            }
+            if (!load_req(lp + "attn_output_b.weight", (W > 1) ? 0 : -1, sw, dl.w_o_b)) return false;
+
+            if (dl.is_kv_source) {
+                if (!load_req(lp + "attn_compressor_kv.weight",   -1, false, dl.comp_kv)) return false;
+                if (dl.compress_ratio > 1) {
+                    if (!load_req(lp + "attn_compressor_gate.weight", -1, false, dl.comp_gate)) return false;
+                }
+                if (!load_req(lp + "attn_compressor_norm.weight", -1, false, dl.comp_norm)) return false;
+                if (!load_req(lp + "indexer.attn_k.weight",       -1, false, dl.idx_k)) return false;
+                if (!load_req(lp + "indexer.k_norm.weight",       -1, false, dl.idx_k_norm)) return false;
+            }
+            if (dl.is_idx_source) {
+                if (!load_req(lp + "indexer.attn_q_b.weight", (W > 1) ? 1 : -1, false, dl.idx_q_b)) return false;
+                if (!load_req(lp + "indexer.proj.weight",     (W > 1) ? 1 : -1, false, dl.idx_proj)) return false;
+            }
+
+            if (!load_req(lp + "ffn_gate_inp.weight",    -1, false, dl.w_router)) return false;
+            if (!load_req(lp + "exp_probs_b.bias",       -1, false, dl.exp_probs_b)) return false;
+            if (!load_req(lp + "ffn_gate_shexp.weight",  (W > 1) ? 1 : -1, sw, dl.w_gate_shexp,
+                          (W > 1) ? dr.shexp_ff_off : -1, (W > 1) ? dr.shexp_ff_loc : -1)) return false;
+            if (!load_req(lp + "ffn_up_shexp.weight",    (W > 1) ? 1 : -1, sw, dl.w_up_shexp,
+                          (W > 1) ? dr.shexp_ff_off : -1, (W > 1) ? dr.shexp_ff_loc : -1)) return false;
+            if (!load_req(lp + "ffn_down_shexp.weight",  (W > 1) ? 0 : -1, sw, dl.w_down_shexp,
+                          (W > 1) ? dr.shexp_ff_off : -1, (W > 1) ? dr.shexp_ff_loc : -1)) return false;
+
+            // Record MoE expert types (experts themselves will be managed by 3-tier MoEExpertCache!)
+            const auto * tg = gguf_.find_tensor(lp + "ffn_gate_exps.weight");
+            const auto * tu = gguf_.find_tensor(lp + "ffn_up_exps.weight");
+            const auto * td = gguf_.find_tensor(lp + "ffn_down_exps.weight");
+            if (!tg || !tu || !td) {
+                std::fprintf(stderr, "rocmfpx[ds41]: missing MoE expert tensors on layer %d\n", il);
+                return false;
+            }
+            dl.exp_gate_type = tg->type;
+            dl.exp_up_type   = tu->type;
+            dl.exp_down_type = td->type;
+            dl.exp_is_swiz   = tg->is_preswizzled;
+
+            // Allocate KV caches & verify rollback buffers
+            dl.window_ring_f16 = (uint16_t *) mem_.alloc_vram(dev, (size_t) win_size * head_dim * sizeof(uint16_t));
+            (void) hipMemset(dl.window_ring_f16, 0, (size_t) win_size * head_dim * sizeof(uint16_t));
+            dl.verify_kv_buf   = (float *) mem_.alloc_vram(dev, (size_t) max_V * head_dim * sizeof(float));
+            if (dl.is_kv_source) {
+                const size_t ccap = (size_t) ((opts_.max_seq_len + 64) / std::max(1, dl.compress_ratio) + 4);
+                dl.compress_kv_f16 = (uint16_t *) mem_.alloc_vram(dev, ccap * head_dim * sizeof(uint16_t));
+                dl.index_k_f16     = (uint16_t *) mem_.alloc_vram(dev, ccap * idx_dim  * sizeof(uint16_t));
+                if (dl.compress_ratio > 1) {
+                    dl.comp_kv_state    = (float *) mem_.alloc_vram(dev, head_dim * sizeof(float));
+                    dl.comp_score_state = (float *) mem_.alloc_vram(dev, head_dim * sizeof(float));
+                    dl.snap_comp_kv     = (float *) mem_.alloc_vram(dev, head_dim * sizeof(float));
+                    dl.snap_comp_sc     = (float *) mem_.alloc_vram(dev, head_dim * sizeof(float));
+                    dl.verify_comp_kv_s = (float *) mem_.alloc_vram(dev, (size_t) max_V * head_dim * sizeof(float));
+                    dl.verify_comp_sc_s = (float *) mem_.alloc_vram(dev, (size_t) max_V * head_dim * sizeof(float));
+                    (void) hipMemset(dl.comp_kv_state, 0, head_dim * sizeof(float));
+                    (void) hipMemset(dl.comp_score_state, 0, head_dim * sizeof(float));
+                }
+            }
+        }
+
+        // Allocate per-rank activation scratch buffers
+        dr.d_embd       = (float *) mem_.alloc_vram(dev, (size_t) max_T * D * sizeof(float));
+        dr.d_h_hc       = (float *) mem_.alloc_vram(dev, (size_t) max_T * hc * D * sizeof(float));
+        dr.d_pre_mix    = (float *) mem_.alloc_vram(dev, (size_t) max_T * hc * sizeof(float));
+        dr.d_pre_next   = (float *) mem_.alloc_vram(dev, (size_t) max_T * hc * sizeof(float));
+        dr.d_post_mix   = (float *) mem_.alloc_vram(dev, (size_t) max_T * hc * sizeof(float));
+        dr.d_comb_mix   = (float *) mem_.alloc_vram(dev, (size_t) max_T * hc * hc * sizeof(float));
+        dr.d_norm       = (float *) mem_.alloc_vram(dev, (size_t) max_T * D * sizeof(float));
+        dr.d_qr         = (float *) mem_.alloc_vram(dev, (size_t) max_T * q_lora * sizeof(float));
+        dr.d_q          = (float *) mem_.alloc_vram(dev, (size_t) max_T * dr.n_head_loc * head_dim * sizeof(float));
+        dr.d_kv         = (float *) mem_.alloc_vram(dev, (size_t) max_T * head_dim * sizeof(float));
+        dr.d_attn_o     = (float *) mem_.alloc_vram(dev, (size_t) max_T * dr.n_head_loc * head_dim * sizeof(float));
+        dr.d_o_a        = (float *) mem_.alloc_vram(dev, (size_t) max_T * dr.n_groups_loc * o_rank * sizeof(float));
+        dr.d_sub_out    = (float *) mem_.alloc_vram(dev, (size_t) max_T * D * sizeof(float));
+        dr.d_shexp_g    = (float *) mem_.alloc_vram(dev, (size_t) max_T * dr.shexp_ff_loc * sizeof(float));
+        dr.d_shexp_u    = (float *) mem_.alloc_vram(dev, (size_t) max_T * dr.shexp_ff_loc * sizeof(float));
+        dr.d_router_log = (float *) mem_.alloc_vram(dev, (size_t) max_T * n_exp * sizeof(float));
+
+        dr.d_eng_in     = (float *) mem_.alloc_vram(dev, (size_t) max_T * 6144 * sizeof(float));
+        dr.d_eng_kv     = (float *) mem_.alloc_vram(dev, (size_t) max_T * 25600 * sizeof(float));
+
+        dr.d_comp_kv    = (float *)   mem_.alloc_vram(dev, (size_t) max_T * head_dim * sizeof(float));
+        dr.d_comp_gate  = (float *)   mem_.alloc_vram(dev, (size_t) max_T * head_dim * sizeof(float));
+        dr.d_comp_lat   = (float *)   mem_.alloc_vram(dev, (size_t) max_T * head_dim * sizeof(float));
+        dr.d_idx_k_tmp  = (float *)   mem_.alloc_vram(dev, (size_t) max_T * idx_dim  * sizeof(float));
+        dr.d_idx_q      = (float *)   mem_.alloc_vram(dev, (size_t) max_T * dr.idx_head_loc * idx_dim * sizeof(float));
+        dr.d_idx_w      = (float *)   mem_.alloc_vram(dev, (size_t) max_T * dr.idx_head_loc * sizeof(float));
+        dr.d_idx_scores = (float *)   mem_.alloc_vram(dev, (size_t) max_T * (size_t) (opts_.max_seq_len + 64) * sizeof(float));
+        dr.d_cand_mask  = (uint8_t *) mem_.alloc_vram(dev, (size_t) max_T * (size_t) (opts_.max_seq_len + 64));
+        dr.d_topk_idxs  = (int32_t *) mem_.alloc_vram(dev, (size_t) max_T * 512 * sizeof(int32_t));
+
+        dr.d_exp_g_ptrs   = (void **)   mem_.alloc_vram(dev, (size_t) max_V * top_k * sizeof(void *));
+        dr.d_exp_u_ptrs   = (void **)   mem_.alloc_vram(dev, (size_t) max_V * top_k * sizeof(void *));
+        dr.d_exp_d_ptrs   = (void **)   mem_.alloc_vram(dev, (size_t) max_V * top_k * sizeof(void *));
+        dr.h_exp_g_ptrs   = (void **)   mem_.alloc_pinned((size_t) max_V * top_k * sizeof(void *));
+        dr.h_exp_u_ptrs   = (void **)   mem_.alloc_pinned((size_t) max_V * top_k * sizeof(void *));
+        dr.h_exp_d_ptrs   = (void **)   mem_.alloc_pinned((size_t) max_V * top_k * sizeof(void *));
+        dr.d_exp_g_ptrs2  = (void **)   mem_.alloc_vram(dev, (size_t) max_V * top_k * sizeof(void *));
+        dr.d_exp_u_ptrs2  = (void **)   mem_.alloc_vram(dev, (size_t) max_V * top_k * sizeof(void *));
+        dr.d_exp_d_ptrs2  = (void **)   mem_.alloc_vram(dev, (size_t) max_V * top_k * sizeof(void *));
+        dr.h_exp_g_ptrs2  = (void **)   mem_.alloc_pinned((size_t) max_V * top_k * sizeof(void *));
+        dr.h_exp_u_ptrs2  = (void **)   mem_.alloc_pinned((size_t) max_V * top_k * sizeof(void *));
+        dr.h_exp_d_ptrs2  = (void **)   mem_.alloc_pinned((size_t) max_V * top_k * sizeof(void *));
+        dr.h_topk_ids     = (int32_t *) mem_.alloc_pinned((size_t) max_T * top_k * sizeof(int32_t));
+        dr.h_topk_weights = (float *)   mem_.alloc_pinned((size_t) max_T * top_k * sizeof(float));
+
+        dr.d_pf_x    = (float *)   mem_.alloc_vram(dev, (size_t) max_T * D * sizeof(float));
+        dr.d_pf_g    = (float *)   mem_.alloc_vram(dev, (size_t) max_T * d_ff_exp * sizeof(float));
+        dr.d_pf_u    = (float *)   mem_.alloc_vram(dev, (size_t) max_T * d_ff_exp * sizeof(float));
+        dr.d_pf_out  = (float *)   mem_.alloc_vram(dev, (size_t) max_T * D * sizeof(float));
+        dr.d_pf_tids     = (int32_t *) mem_.alloc_vram(dev, (size_t) max_T * top_k * sizeof(int32_t));
+        dr.d_pf_wts      = (float *)   mem_.alloc_vram(dev, (size_t) max_T * top_k * sizeof(float));
+        dr.h_pf_tids     = (int32_t *) mem_.alloc_pinned((size_t) max_T * top_k * sizeof(int32_t));
+        dr.h_pf_wts      = (float *)   mem_.alloc_pinned((size_t) max_T * top_k * sizeof(float));
+        dr.d_pf_topk_ids = (int32_t *) mem_.alloc_vram(dev, (size_t) max_T * top_k * sizeof(int32_t));
+        dr.d_pf_topk_wts = (float *)   mem_.alloc_vram(dev, (size_t) max_T * top_k * sizeof(float));
+        for (int pi = 0; pi < 2; ++pi) {
+            dr.d_uniq_descs[pi] = (Ds41MoeUniqDesc *) mem_.alloc_vram(dev, 96 * sizeof(Ds41MoeUniqDesc));
+            dr.h_uniq_descs[pi] = (Ds41MoeUniqDesc *) mem_.alloc_pinned(96 * sizeof(Ds41MoeUniqDesc));
+        }
+
+        dr.d_logits_loc = (r == 0 && W == 1)
+                            ? rs.d_logits
+                            : (float *) mem_.alloc_vram(dev, (size_t) max_V * (size_t) dr.vocab_loc * sizeof(float));
+        dr.d_am_id  = (int32_t *) mem_.alloc_vram(dev, (size_t) max_V * sizeof(int32_t));
+        dr.d_am_val = (float *)   mem_.alloc_vram(dev, (size_t) max_V * sizeof(float));
+        dr.h_am_id  = (int32_t *) mem_.alloc_pinned((size_t) max_V * sizeof(int32_t));
+        dr.h_am_val = (float *)   mem_.alloc_pinned((size_t) max_V * sizeof(float));
+        dr.d_oa_tmp     = (float *) mem_.alloc_vram(dev, (size_t) max_T * dr.n_head_loc * head_dim * sizeof(float));
+        dr.d_oa_out_tmp = (float *) mem_.alloc_vram(dev, (size_t) max_T * dr.n_groups_loc * o_rank * sizeof(float));
+        (void) hipEventCreateWithFlags(&dr.ev_router, hipEventDisableTiming);
+        if (W == 2 && L == 2 && comm_.p2p_enabled()) {
+            const size_t p2p_elems = (size_t) max_T * (size_t) D;
+            dr.d_p2p_recv[0] = (float *) mem_.alloc_vram(dev, p2p_elems * sizeof(float));
+            dr.d_p2p_recv[1] = (float *) mem_.alloc_vram(dev, p2p_elems * sizeof(float));
+            if (hipExtMallocWithFlags((void **) &dr.d_p2p_sig, 128 * 16 * sizeof(uint32_t),
+                                      hipDeviceMallocUncached) == hipSuccess && dr.d_p2p_sig) {
+                (void) hipMemset(dr.d_p2p_sig, 0, 128 * 16 * sizeof(uint32_t));
+            } else {
+                dr.d_p2p_sig = nullptr;
+            }
+        }
+    }
+    if (W == 2 && L == 2 && comm_.p2p_enabled() &&
+        ds41_->ranks[0].d_p2p_sig && ds41_->ranks[1].d_p2p_sig &&
+        ds41_->ranks[0].d_p2p_recv[0] && ds41_->ranks[1].d_p2p_recv[0] &&
+        ds41_->ranks[0].d_p2p_recv[1] && ds41_->ranks[1].d_p2p_recv[1]) {
+        const char * no_p2p = std::getenv("ROCMFPX_NO_P2P_AR");
+        ds41_->use_p2p_ar    = (!no_p2p || std::atoi(no_p2p) == 0);
+        ds41_->p2p_cap_elems = (size_t) max_T * (size_t) D;
+    }
+
+    // 2. Load DSpark 3-Layer Drafter on dspark_owner (GPU[1] on 2x R9700 -> ZERO AllReduce!)
+    if (has_dspark) {
+        auto & ds = ds41_->dspark;
+        const auto & dcfg = draft_gguf_.config();
+        ds.enabled       = true;
+        ds.owner_rank    = dspark_owner;
+        ds.n_layers      = (int) dcfg.n_layer;
+        ds.block_size    = (int) (dcfg.dspark_block_size > 0 ? dcfg.dspark_block_size : 5);
+        ds.noise_tok_id  = (cfg.dspark_noise_token_id >= 0) ? cfg.dspark_noise_token_id : 128799;
+        ds.n_expert      = (int) (dcfg.n_expert > 0 ? dcfg.n_expert : 128);
+        ds.n_expert_used = (int) (dcfg.n_expert_used > 0 ? dcfg.n_expert_used : 3);
+        ds.window_size   = (int) (dcfg.sliding_window > 0 ? dcfg.sliding_window : 128);
+        ds.target_layers = !dcfg.dspark_target_layers.empty() ? dcfg.dspark_target_layers : cfg.dspark_target_layers;
+        if (ds.target_layers.empty()) ds.target_layers = { 37, 38, 39 };
+        if (const char * ec = std::getenv("ROCMFPX_DSPARK_CONF")) {
+            ds.conf_threshold = (float) std::atof(ec);
+        }
+
+        const int dev = opts_.mem.device_ids[dspark_owner];
+        (void) hipSetDevice(dev);
+        const bool sw = opts_.mem.preswizzle_amd;
+        auto load_ds = [&](const std::string & name, bool allow_swiz, DeviceTensor & out) -> bool {
+            const auto * ti = draft_gguf_.find_tensor(name);
+            if (!ti) {
+                std::fprintf(stderr, "rocmfpx[dspark]: missing tensor %s\n", name.c_str());
+                return false;
+            }
+            return mem_.load_tensor(draft_gguf_, *ti, -1, dspark_owner, 1, allow_swiz, false, out);
+        };
+        if (!load_ds("fc.weight",              sw,    ds.fc)) return false;
+        if (!load_ds("enc.output_norm.weight", false, ds.enc_out_norm)) return false;
+        if (!load_ds("output_norm.weight",     false, ds.out_norm)) return false;
+        if (!load_ds("markov_w1.weight",       false, ds.markov_w1)) return false;
+        if (!load_ds("markov_w2.weight",       false, ds.markov_w2)) return false;
+        if (!load_ds("conf_proj.weight",       false, ds.conf_proj)) return false;
+
+        ds.layers.resize((size_t) ds.n_layers);
+        for (int l = 0; l < ds.n_layers; ++l) {
+            auto & dl = ds.layers[(size_t) l];
+            const std::string lp = "blk." + std::to_string(l) + ".";
+            if (!load_ds(lp + "attn_norm.weight",      false, dl.attn_norm)) return false;
+            if (!load_ds(lp + "ffn_norm.weight",       false, dl.ffn_norm)) return false;
+            if (!load_ds(lp + "hc_attn_fn.weight",     false, dl.hc_attn_fn)) return false;
+            if (!load_ds(lp + "hc_attn_scale.weight",  false, dl.hc_attn_scale)) return false;
+            if (!load_ds(lp + "hc_attn_base.weight",   false, dl.hc_attn_base)) return false;
+            if (!load_ds(lp + "hc_ffn_fn.weight",      false, dl.hc_ffn_fn)) return false;
+            if (!load_ds(lp + "hc_ffn_scale.weight",   false, dl.hc_ffn_scale)) return false;
+            if (!load_ds(lp + "hc_ffn_base.weight",    false, dl.hc_ffn_base)) return false;
+            if (!load_ds(lp + "attn_q_a.weight",       sw,    dl.w_q_a)) return false;
+            if (!load_ds(lp + "attn_q_a_norm.weight",  false, dl.q_a_norm)) return false;
+            if (!load_ds(lp + "attn_q_b.weight",       sw,    dl.w_q_b)) return false;
+            if (!load_ds(lp + "attn_kv.weight",        sw,    dl.w_kv)) return false;
+            if (!load_ds(lp + "attn_kv_a_norm.weight", false, dl.kv_a_norm)) return false;
+            if (!load_ds(lp + "attn_sinks.weight",     false, dl.attn_sinks)) return false;
+            const auto * ti_oa = draft_gguf_.find_tensor(lp + "attn_output_a.weight");
+            if (!ti_oa) return false;
+            dl.w_o_a_groups.resize((size_t) o_groups);
+            for (int g = 0; g < o_groups; ++g) {
+                if (!mem_.load_tensor(draft_gguf_, *ti_oa, 1, dspark_owner, 1, sw, false,
+                                      dl.w_o_a_groups[(size_t) g], (int64_t) g * o_rank, o_rank)) {
+                    return false;
+                }
+            }
+            if (!load_ds(lp + "attn_output_b.weight",  sw,    dl.w_o_b)) return false;
+            if (!load_ds(lp + "ffn_gate_inp.weight",   false, dl.w_router)) return false;
+            if (!load_ds(lp + "exp_probs_b.bias",      false, dl.exp_probs_b)) return false;
+            if (!load_ds(lp + "ffn_gate_exps.weight",  sw,    dl.w_gate_exps)) return false;
+            if (!load_ds(lp + "ffn_up_exps.weight",    sw,    dl.w_up_exps)) return false;
+            if (!load_ds(lp + "ffn_down_exps.weight",  sw,    dl.w_down_exps)) return false;
+            if (!load_ds(lp + "ffn_gate_shexp.weight", sw,    dl.w_gate_shexp)) return false;
+            if (!load_ds(lp + "ffn_up_shexp.weight",   sw,    dl.w_up_shexp)) return false;
+            if (!load_ds(lp + "ffn_down_shexp.weight", sw,    dl.w_down_shexp)) return false;
+            dl.window_ring_f16 = (uint16_t *) mem_.alloc_vram(dev, (size_t) ds.window_size * head_dim * sizeof(uint16_t));
+            (void) hipMemset(dl.window_ring_f16, 0, (size_t) ds.window_size * head_dim * sizeof(uint16_t));
+        }
+
+        const int Bmax = 8;
+        ds.d_feats       = (float *)   mem_.alloc_vram(dev, (size_t) max_T * ds.target_layers.size() * D * sizeof(float));
+        ds.d_main_x      = (float *)   mem_.alloc_vram(dev, (size_t) max_T * D * sizeof(float));
+        ds.d_main_kv     = (float *)   mem_.alloc_vram(dev, (size_t) max_T * head_dim * sizeof(float));
+        ds.d_blk_ids     = (int32_t *) mem_.alloc_vram(dev, (size_t) Bmax * sizeof(int32_t));
+        ds.d_embd        = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * D * sizeof(float));
+        ds.d_h_hc        = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * hc * D * sizeof(float));
+        ds.d_pre_mix     = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * hc * sizeof(float));
+        ds.d_pre_next    = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * hc * sizeof(float));
+        ds.d_post_mix    = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * hc * sizeof(float));
+        ds.d_comb_mix    = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * hc * hc * sizeof(float));
+        ds.d_norm        = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * D * sizeof(float));
+        ds.d_qr          = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * q_lora * sizeof(float));
+        ds.d_q           = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * n_head * head_dim * sizeof(float));
+        ds.d_kv          = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * head_dim * sizeof(float));
+        ds.d_attn_o      = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * n_head * head_dim * sizeof(float));
+        ds.d_o_a         = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * o_groups * o_rank * sizeof(float));
+        ds.d_sub_out     = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * D * sizeof(float));
+        ds.d_shexp_g     = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * d_ff_exp * sizeof(float));
+        ds.d_shexp_u     = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * d_ff_exp * sizeof(float));
+        ds.d_router_log  = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * ds.n_expert * sizeof(float));
+        ds.d_x_final     = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * D * sizeof(float));
+        ds.d_logits      = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * (size_t) vocab * sizeof(float));
+        ds.d_am_id       = (int32_t *) mem_.alloc_vram(dev, sizeof(int32_t));
+        ds.d_am_val      = (float *)   mem_.alloc_vram(dev, sizeof(float));
+        ds.d_conf_scalar = (float *)   mem_.alloc_vram(dev, sizeof(float));
+    }
+
+    // 3. Setup SSD-backed Engram (per_layer_token_embd.weight, 125.89 GiB Q5_K -> SsdRowCache!)
+    if (const auto * ti_ple = gguf_.find_tensor("per_layer_token_embd.weight")) {
+        if (!cfg.engram_token_map.empty() && !cfg.ple_layers.empty()) {
+            const int sfd = fpx::open_read(gguf_.shard_path(ti_ple->shard_idx).c_str());
+            if (sfd >= 0) {
+                ple_table_type_ = ti_ple->type;
+                ple_row_bytes_  = row_nbytes(ti_ple->type, ti_ple->ne[0]);
+                ple_n_rows_     = (size_t) ti_ple->ne[1];
+                const size_t ssd_mb = std::min<size_t>(opts_.mem.ssd_cache_mb > 0 ? opts_.mem.ssd_cache_mb : 512, 1024);
+                if (ple_ssd_cache_.init(sfd, ti_ple->abs_offset, ple_row_bytes_, ssd_mb * 1024ull * 1024ull)) {
+                    has_ple_cache_ = true;
+                    ds41_->has_engram = true;
+                    ds41_->engram_pad_compressed =
+                        (cfg.engram_pad_token_id >= 0 && (size_t) cfg.engram_pad_token_id < cfg.engram_token_map.size())
+                            ? cfg.engram_token_map[(size_t) cfg.engram_pad_token_id]
+                            : 0;
+                    ds41_->h_engram_pinned[0] = (float *) mem_.alloc_pinned((size_t) max_T * 6144 * sizeof(float));
+                    ds41_->h_engram_pinned[1] = (float *) mem_.alloc_pinned((size_t) max_T * 6144 * sizeof(float));
+                    std::fprintf(stderr, "rocmfpx[ds41]: Engram SSD LRU cache ready (%zu MiB, %zu rows, type=%s)\n",
+                                 ssd_mb, ple_n_rows_, get_type_traits(ple_table_type_).name);
+                }
+            }
+        }
+    } else if (!cfg.ple_layers.empty()) {
+        std::fprintf(stderr, "rocmfpx[ds41]: WARNING — per_layer_token_embd.weight not found (pass --ple <engram.gguf>)\n");
+    }
+
+    // 4. Desktop-Safe Sizing & Initialization of 3-Tier MoEExpertCache (Asymmetric EP=2!)
+    //    Measure EXACT free VRAM on each GPU AFTER trunk + DSpark + KV + scratch!
+    std::vector<size_t> l1_bytes_per_rank((size_t) L, 0);
+    size_t total_moe_bytes = 0;
+    for (int il = 0; il < n_layers; ++il) {
+        const std::string lp = "blk." + std::to_string(il) + ".";
+        const auto * tg = gguf_.find_tensor(lp + "ffn_gate_exps.weight");
+        const auto * tu = gguf_.find_tensor(lp + "ffn_up_exps.weight");
+        const auto * td = gguf_.find_tensor(lp + "ffn_down_exps.weight");
+        const size_t eg = (size_t) tg->ne[1] * row_nbytes(tg->type, tg->ne[0]);
+        const size_t eu = (size_t) tu->ne[1] * row_nbytes(tu->type, tu->ne[0]);
+        const size_t ed = (size_t) td->ne[1] * row_nbytes(td->type, td->ne[0]);
+        const size_t sb = ((eg + 63ULL) & ~63ULL) + ((eu + 63ULL) & ~63ULL) + ((ed + 63ULL) & ~63ULL);
+        total_moe_bytes += sb * (size_t) n_exp;
+    }
+
+    for (int r = 0; r < L; ++r) {
+        const int dev = opts_.mem.device_ids[r];
+        (void) hipSetDevice(dev);
+        size_t free_b = 0, total_b = 0;
+        (void) hipMemGetInfo(&free_b, &total_b);
+        // Desktop safety guard: preserve >= 5.8 GiB free on GPU[0] when desktop GPU, >= 1.5 GiB on dedicated GPU!
+        const size_t reserve_b = (dev == 0 && L >= 2) ? (5950ull * 1024 * 1024) : (1536ull * 1024 * 1024);
+        size_t avail_l1 = (free_b > reserve_b) ? (free_b - reserve_b) : (2048ull * 1024 * 1024);
+        if (opts_.mem.moe_vram_cache_mb > 0) {
+            avail_l1 = std::min<size_t>(avail_l1, (size_t) opts_.mem.moe_vram_cache_mb * 1024ull * 1024ull);
+        }
+        l1_bytes_per_rank[(size_t) r] = avail_l1;
+    }
+
+    // Asymmetric EP=2 expert partition balanced for EXACT 50/50 dual-PCIe Gen5 L2 miss rate!
+    const size_t ring_slots_cfg = 32;
+    const size_t avg_slot_bytes = std::max<size_t>(1, total_moe_bytes / ((size_t) n_layers * (size_t) n_exp));
+    const size_t ring_reserve_b = 2ull * ring_slots_cfg * (avg_slot_bytes + 512ull * 1024ull);
+    std::vector<size_t> est_l1_per_layer((size_t) L, 0);
+    for (int r = 0; r < L; ++r) {
+        const size_t pin_b = (l1_bytes_per_rank[(size_t) r] > ring_reserve_b)
+                                 ? (l1_bytes_per_rank[(size_t) r] - ring_reserve_b)
+                                 : 0ull;
+        est_l1_per_layer[(size_t) r] = pin_b / (avg_slot_bytes * (size_t) n_layers);
+    }
+
+    if (W == 1) {
+        ds41_->ranks[0].exp_start = 0;
+        ds41_->ranks[0].exp_end   = n_exp;
+    } else {
+        // Equalize (owned_r - L1_r) across GPU[0] and GPU[1] so BOTH PCIe Gen5 x16 links carry 50/50 miss traffic!
+        int split_e = (int) std::round(((double) n_exp + (double) est_l1_per_layer[0] - (double) est_l1_per_layer[1]) * 0.5);
+        split_e = std::max(64, std::min(n_exp - 64, (split_e + 7) & ~7));
+        ds41_->ranks[0].exp_start = 0;
+        ds41_->ranks[0].exp_end   = split_e;
+        ds41_->ranks[1].exp_start = split_e;
+        ds41_->ranks[1].exp_end   = n_exp;
+    }
+
+    // Desktop-safe bounded L2 Host RAM budget (NEVER mlocked, always preserves >= 14 GiB MemAvailable!)
+    const size_t mem_avail = ds41_read_mem_available_bytes();
+    const size_t os_reserve = 14ull * 1024 * 1024 * 1024; // 14 GiB desktop & OS headroom!
+    size_t total_l2_budget = (mem_avail > os_reserve) ? (mem_avail - os_reserve) : (32ull * 1024 * 1024 * 1024);
+    if (opts_.mem.moe_ram_cache_mb > 0) {
+        const size_t req_l2 = opts_.mem.moe_ram_cache_mb * 1024ull * 1024ull;
+        const size_t hard_cap = (mem_avail > 10ull * 1024 * 1024 * 1024) ? (mem_avail - 10ull * 1024 * 1024 * 1024) : req_l2;
+        total_l2_budget = std::min(req_l2, hard_cap);
+    }
+    const size_t total_l1_sum = std::accumulate(l1_bytes_per_rank.begin(), l1_bytes_per_rank.end(), (size_t) 0);
+    // In Zero-Duplication Exclusive mode, L2 ONLY holds non-L1 experts!
+    const bool use_exclusive = (total_l1_sum + total_l2_budget >= (size_t) ((double) total_moe_bytes * 0.80));
+    const size_t needed_l2   = (total_moe_bytes > total_l1_sum) ? (total_moe_bytes - total_l1_sum + 4096ull * 1024 * 1024) : (512ull * 1024 * 1024);
+    if (use_exclusive) {
+        total_l2_budget = std::min<size_t>(total_l2_budget, needed_l2);
+    } else {
+        total_l2_budget = std::min<size_t>(total_l2_budget, total_moe_bytes + (size_t) (512ull * 1024 * 1024));
+    }
+
+    // Split L2 RAM budget proportionally to EACH rank's post-L1 remaining experts so BOTH GPUs hit equal residency!
+    std::vector<double> l2_weight((size_t) L, 1.0);
+    double l2_weight_sum = 0.0;
+    for (int r = 0; r < L; ++r) {
+        const size_t n_own = (size_t) (ds41_->ranks[(size_t) r].exp_end - ds41_->ranks[(size_t) r].exp_start);
+        const size_t rem = (use_exclusive && n_own > est_l1_per_layer[(size_t) r])
+                               ? (n_own - est_l1_per_layer[(size_t) r])
+                               : n_own;
+        l2_weight[(size_t) r] = (double) std::max<size_t>(1, rem);
+        l2_weight_sum += l2_weight[(size_t) r];
+    }
+
+    for (int r = 0; r < L; ++r) {
+        Ds41Rank & dr = ds41_->ranks[r];
+        dr.moe_cache = std::make_unique<MoEExpertCache>();
+        const size_t rank_l2 = (size_t) ((double) total_l2_budget * (l2_weight[(size_t) r] / std::max(1.0, l2_weight_sum)));
+
+        // Open O_DIRECT FDs for each GGUF shard needed by this rank
+        dr.moe_direct_fds.assign(gguf_.num_shards(), -1);
+        std::vector<bool> shard_dio(gguf_.num_shards(), false);
+        for (size_t si = 0; si < gguf_.num_shards(); ++si) {
+            bool dio = false;
+            dr.moe_direct_fds[si] = fpx::open_read_direct(gguf_.shard_path((int) si).c_str(), dio);
+            shard_dio[si] = dio;
+        }
+        std::vector<MoEExpertBacking> backing((size_t) n_layers);
+        for (int il = 0; il < n_layers; ++il) {
+            const std::string lp = "blk." + std::to_string(il) + ".";
+            const GgufTensorInfo * tis[3] = {
+                gguf_.find_tensor(lp + "ffn_gate_exps.weight"),
+                gguf_.find_tensor(lp + "ffn_up_exps.weight"),
+                gguf_.find_tensor(lp + "ffn_down_exps.weight"),
+            };
+            for (int p = 0; p < 3; ++p) {
+                backing[(size_t) il].fd[p]        = dr.moe_direct_fds[(size_t) tis[p]->shard_idx];
+                backing[(size_t) il].base_off[p]  = tis[p]->abs_offset;
+                backing[(size_t) il].exp_bytes[p] = (size_t) tis[p]->ne[1] * row_nbytes(tis[p]->type, tis[p]->ne[0]);
+                backing[(size_t) il].direct_io[p] = shard_dio[(size_t) tis[p]->shard_idx];
+            }
+        }
+        const int n_io = (L > 1) ? 16 : 24;
+        const bool ok_init = use_exclusive
+            ? dr.moe_cache->init_exclusive(dr.device_id, backing, n_exp, dr.exp_start, dr.exp_end,
+                                           l1_bytes_per_rank[(size_t) r], rank_l2, ring_slots_cfg, n_io)
+            : dr.moe_cache->init(dr.device_id, backing, l1_bytes_per_rank[(size_t) r], rank_l2, 16, n_io);
+        if (!ok_init) {
+            std::fprintf(stderr, "rocmfpx[ds41]: MoEExpertCache init failed on GPU %d\n", dr.device_id);
+            return false;
+        }
+        const auto st_c = dr.moe_cache->stats();
+        const size_t total_owned_slots = (size_t) (dr.exp_end - dr.exp_start) * (size_t) n_layers;
+        const size_t res_slots = use_exclusive ? (st_c.l1_capacity_slots + st_c.l2_capacity_slots) : st_c.l2_capacity_slots;
+        std::fprintf(stderr,
+                     "rocmfpx[ds41]: GPU[%d] EP=[%d..%d) (%s) | L1=%.2f GiB (%zu) | L2=%.2f GiB (%zu) | Resident=%.1f%%\n",
+                     dr.device_id, dr.exp_start, dr.exp_end, use_exclusive ? "EXCLUSIVE" : "3-TIER",
+                     (double) l1_bytes_per_rank[(size_t) r] / (1024.0 * 1024.0 * 1024.0), st_c.l1_capacity_slots,
+                     (double) rank_l2 / (1024.0 * 1024.0 * 1024.0), st_c.l2_capacity_slots,
+                     100.0 * std::min<double>(1.0, (double) res_slots / (double) total_owned_slots));
+    }
+
+    if (L > 1) start_rank_pool(L);
+
+    // 5. Startup Parallel Sequential Preload into Exclusive L1 VRAM + L2 DDR5 RAM (0 NVMe misses during inference!)
+    const char * skip_pre = std::getenv("ROCMFPX_DS41_NO_PRELOAD");
+    if (!skip_pre || std::atoi(skip_pre) == 0) {
+        const double tp0 = ds41_now_ms();
+        std::fprintf(stderr, "rocmfpx[ds41]: Pre-warming MoE experts (%s) into L1 VRAM + L2 DDR5 RAM...\n",
+                     use_exclusive ? "Zero-Dup Exclusive" : "3-Tier");
+        auto load_rank_fn = [&](int r) {
+            auto & dr = ds41_->ranks[r];
+            for (int il = 0; il < n_layers; ++il) {
+                if (use_exclusive) {
+                    (void) dr.moe_cache->preload_layer_exclusive(il, dr.exp_start, dr.exp_end);
+                } else {
+                    const size_t l2_cap = dr.moe_cache->l2_capacity_for_layer(il);
+                    const size_t l1_cap = dr.moe_cache->l1_capacity_for_layer(il);
+                    const int32_t load_end = std::min<int32_t>(dr.exp_end, dr.exp_start + (int32_t) std::max(l2_cap, l1_cap));
+                    if (load_end > dr.exp_start) {
+                        (void) dr.moe_cache->preload_layer_range(il, dr.exp_start, load_end, l1_cap);
+                    }
+                }
+            }
+            dr.moe_cache->reset_stats();
+        };
+        if (L == 1) load_rank_fn(0);
+        else parallel_ranks(load_rank_fn);
+        std::fprintf(stderr, "rocmfpx[ds41]: MoE pre-warm complete in %.1f s\n", (ds41_now_ms() - tp0) / 1000.0);
+    }
+
+    load_time_ms_ = ds41_now_ms() - t0;
+    std::fprintf(stderr, "rocmfpx[ds41]: Loaded DeepSeek-V4.1-Flash-1214 (%d GPUs, ctx=%d, DSpark=%s, Engram=%s) in %.1f s\n",
+                 W, opts_.max_seq_len, has_dspark ? "ON" : "OFF",
+                 ds41_->has_engram ? "ON" : "OFF", load_time_ms_ / 1000.0);
+    return true;
+}
+
+// =============================================================================
+// Helper: DSpark Context Injection (main_hidden[0..n-1] -> 3-layer window ring)
+// =============================================================================
+
+void InferenceEngine::ds41_dspark_inject(int pos_start, int n_tokens, int feats_row_off) {
+    if (!ds41_) return;
+    auto & ds = ds41_->dspark;
+    if (!ds.enabled || n_tokens <= 0) return;
+    const ModelConfig & cfg = gguf_.config();
+    const int r   = ds.owner_rank;
+    const int D   = (int) cfg.n_embd;
+    const int hd  = (int) cfg.head_dim_k; // 512
+    const int rd  = (int) cfg.rope_dim;   // 64
+    const int fcK = (int) ds.target_layers.size() * D;
+    auto & rs     = ranks_[(size_t) r];
+    auto & dr     = ds41_->ranks[(size_t) r];
+    hipStream_t st = mem_.compute_stream(r);
+    (void) hipSetDevice(dr.device_id);
+
+    // main_x = enc_out_norm(fc(d_feats[feats_row_off .. feats_row_off + n_tokens]))
+    const float * feats_ptr = ds.d_feats + (int64_t) feats_row_off * fcK;
+    launch_linear(rs.kctx, ds.fc, feats_ptr, ds.d_main_x, n_tokens, nullptr, st, false, false, false);
+    launch_ds41_rmsnorm(ds.d_main_x, (const float *) ds.enc_out_norm.ptr, ds.d_main_x, n_tokens, D, cfg.rms_eps, st);
+
+    for (int l = 0; l < ds.n_layers; ++l) {
+        auto & dl = ds.layers[(size_t) l];
+        launch_linear(rs.kctx, dl.w_kv, ds.d_main_x, ds.d_main_kv, n_tokens, nullptr, st, false, false, false);
+        launch_ds41_rmsnorm(ds.d_main_kv, (const float *) dl.kv_a_norm.ptr, ds.d_main_kv, n_tokens, hd, cfg.rms_eps, st);
+        launch_ds41_rope_interleaved(ds.d_main_kv, dr.d_cos_swa, dr.d_sin_swa, n_tokens, 1, hd, rd, pos_start, 1, false, st);
+        launch_ds41_kv_ring_store(ds.d_main_kv, dl.window_ring_f16, n_tokens, hd, pos_start, ds.window_size, st);
+    }
+    ds.ring_end_pos = pos_start + n_tokens - 1;
+}
+
+// =============================================================================
+// Forward Pass: DeepSeek-V4.1-Flash-1214 (1-GPU & 2-GPU TP + Asymmetric EP=2!)
+// =============================================================================
+
+bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_tokens, int pos,
+                                               std::vector<int32_t> & out_argmax,
+                                               bool compute_all_logits, bool skip_argmax_sync) {
+    (void) skip_argmax_sync;
+    if (!ds41_ || n_tokens <= 0) return false;
+    const ModelConfig & cfg = gguf_.config();
+    const int W        = comm_.world_size();
+    const int L        = (int) ds41_->ranks.size();
+    const int D        = (int) cfg.n_embd;         // 5120
+    const int hc       = (int) cfg.hc_count;       // 4
+    const int n_layers = (int) cfg.n_layer;        // 40
+    const int hd       = (int) cfg.head_dim_k;     // 512
+    const int rd       = (int) cfg.rope_dim;       // 64
+    const int q_lora   = (int) cfg.q_lora_rank;    // 1280
+    const int o_rank   = (int) (cfg.o_lora_rank > 0 ? cfg.o_lora_rank : 1024);
+    const int idx_dim  = (int) (cfg.index_head_dim > 0 ? cfg.index_head_dim : 128);
+    const int idx_h_g  = (int) (cfg.index_n_heads > 0 ? cfg.index_n_heads : 32);
+    const int idx_topk = (int) (cfg.index_topk > 0 ? cfg.index_topk : 512);
+    const int n_exp    = (int) cfg.n_expert;       // 384
+    const int top_k    = (int) cfg.n_expert_used;  // 6
+    const int d_ff_exp = (int) cfg.n_ff_exp;       // 2304
+    const int win_size = (int) (cfg.sliding_window > 0 ? cfg.sliding_window : 128);
+    const int64_t vocab = (int64_t) cfg.n_vocab;
+    const float attn_scale = 1.0f / std::sqrt((float) hd);
+    const bool in_verify   = ds41_->verify_mode && (n_tokens <= ds41_->max_verify_T);
+    const bool do_commit   = !in_verify;
+
+    if (in_verify) {
+        ds41_->verify_start_pos = pos;
+        ds41_->verify_n_tokens  = n_tokens;
+    }
+
+    // 0. Wave 11E Async Overlapped Engram (layers [1, 14] on CPU background thread!):
+    //    Layer 1 embeddings compute in parallel with Embed + Layer 0 (~0 ms exposed latency!),
+    //    and Layer 14 embeddings compute in parallel with Layers 1..13 (~0 ms exposed latency!).
+    std::atomic<bool> engram_ready[2] = { false, false };
+    std::thread engram_thr;
+    struct EngramJoinGuard {
+        std::thread & t;
+        ~EngramJoinGuard() { if (t.joinable()) t.join(); }
+    } engram_guard{ engram_thr };
+
+    if (ds41_->has_engram) {
+        if (ds41_->engram_comp_hist.size() < (size_t) (pos + n_tokens)) {
+            ds41_->engram_comp_hist.resize((size_t) (pos + n_tokens), ds41_->engram_pad_compressed);
+        }
+        for (int t = 0; t < n_tokens; ++t) {
+            const int32_t tid = token_ids[t];
+            ds41_->engram_comp_hist[(size_t) (pos + t)] =
+                (tid >= 0 && (size_t) tid < cfg.engram_token_map.size())
+                    ? cfg.engram_token_map[(size_t) tid]
+                    : ds41_->engram_pad_compressed;
+        }
+        engram_thr = std::thread([&]() {
+            const double te0 = ds41_now_ms();
+            const int n_ng    = (int) cfg.ple_ngram_size;      // 4
+            const int n_h_ng  = (int) cfg.ple_heads_per_ngram; // 8
+            const int cols_pl = (n_ng - 1) * n_h_ng;           // 24
+            const int hdim    = (int) cfg.ple_head_dim;        // 256
+            std::vector<uint64_t> row_ids((size_t) n_tokens * (size_t) cols_pl);
+            std::vector<const void *> row_ptrs((size_t) n_tokens * (size_t) cols_pl, nullptr);
+
+            for (size_t li = 0; li < cfg.ple_layers.size() && li < 2; ++li) {
+                for (int t = 0; t < n_tokens; ++t) {
+                    const int p = pos + t;
+                    int64_t toks[8];
+                    for (int sh = 0; sh < n_ng; ++sh) {
+                        toks[sh] = (p >= sh) ? (int64_t) ds41_->engram_comp_hist[(size_t) (p - sh)]
+                                             : (int64_t) ds41_->engram_pad_compressed;
+                    }
+                    uint64_t rolling = (uint64_t) toks[0] * cfg.ple_multipliers[li * (size_t) n_ng + 0];
+                    for (int i = 1; i < n_ng; ++i) {
+                        rolling ^= (uint64_t) toks[i] * cfg.ple_multipliers[li * (size_t) n_ng + (size_t) i];
+                        for (int h = 0; h < n_h_ng; ++h) {
+                            const int col  = (i - 1) * n_h_ng + h;
+                            const int gcol = (int) li * cols_pl + col;
+                            const uint64_t pr  = cfg.ple_head_vocab_sizes[(size_t) gcol];
+                            const uint64_t off = cfg.ple_head_offsets[(size_t) gcol];
+                            row_ids[(size_t) t * cols_pl + col] = (rolling % pr) + off;
+                        }
+                    }
+                }
+                ple_ssd_cache_.get_rows_batch(row_ids.data(), row_ids.size(), row_ptrs.data());
+                float * dst_base = ds41_->h_engram_pinned[li];
+                for (size_t k = 0; k < row_ids.size(); ++k) {
+                    if (row_ptrs[k]) {
+                        ds41_dequant_engram_row(ple_table_type_, (const uint8_t *) row_ptrs[k],
+                                                dst_base + k * (size_t) hdim, hdim);
+                    } else {
+                        std::memset(dst_base + k * (size_t) hdim, 0, (size_t) hdim * sizeof(float));
+                    }
+                }
+                engram_ready[li].store(true, std::memory_order_release);
+            }
+            ds41_->prof_engram_ms += (ds41_now_ms() - te0);
+        });
+    } else {
+        engram_ready[0].store(true, std::memory_order_release);
+        engram_ready[1].store(true, std::memory_order_release);
+    }
+
+    // 1. Upload tokens, embed lookup, and expand to 4 mHC copies on all ranks
+    std::vector<hipStream_t> streams((size_t) L);
+    for (int r = 0; r < L; ++r) streams[(size_t) r] = mem_.compute_stream(r);
+
+    auto run_all_ranks = [&](const std::function<void(int)> & fn) {
+        if (L == 1) fn(0);
+        else parallel_ranks(fn);
+    };
+
+    const bool do_prof = (std::getenv("ROCMFPX_PROFILE") != nullptr);
+    const int n_logit_rows = compute_all_logits ? n_tokens : 1;
+    const int row_off      = compute_all_logits ? 0 : (n_tokens - 1);
+
+    // Monotonic P2P AllReduce epoch + sequential slot counter (guarantees strict double-buffer parity!)
+    const uint32_t ar_epoch = ++ds41_->p2p_epoch;
+    const bool use_single_loop =
+        !do_prof && (n_tokens <= 16) &&
+        ((W == 1) ||
+         (W == 2 && L == 2 && ds41_->use_p2p_ar &&
+          (size_t) n_tokens * (size_t) std::max(D, pos + n_tokens) <= ds41_->p2p_cap_elems));
+
+    // Shared helper for Split L1-Hit Compute + Overlapped L2 H2D MoE (T <= 16 decode/verify hot path!)
+    auto run_moe_decode_rank = [&](int r, int il, double * out_fetch_ms, double * out_moegpu_ms) {
+        auto & rs = ranks_[(size_t) r];
+        auto & dr = ds41_->ranks[(size_t) r];
+        auto & dl = dr.layers[(size_t) il];
+        hipStream_t st = streams[(size_t) r];
+
+        const int n_entries = n_tokens * top_k;
+        int32_t local_eids[96];
+        int     local_entry_idx[96];
+        int     n_loc = 0;
+        for (int e = 0; e < n_entries; ++e) {
+            const int32_t eid = dr.h_topk_ids[e];
+            if (eid >= dr.exp_start && eid < dr.exp_end) {
+                local_eids[n_loc]      = eid;
+                local_entry_idx[n_loc] = e;
+                ++n_loc;
+            }
+        }
+        if (n_loc == 0) return;
+
+        if (dr.moe_cache->is_exclusive()) {
+            // Wave 11C Overlapped Split L1/L2 Execution:
+            // 1) O(1) lookup L1 VRAM hits -> immediately launch L1 MoE on compute_stream (0 DMA wait!)
+            // 2) Simultaneously stream ONLY L2 misses over PCIe Gen5 on dma_stream_ while GPU runs Shared+L1!
+            // 3) Launch L2 MoE on compute_stream (reusing Q8 activations from Pass 1!)
+            MoEExpertPtrs l1_ptrs[96];
+            uint8_t       is_hit[96];
+            dr.moe_cache->lookup_l1_exclusive(il, local_eids, (size_t) n_loc, l1_ptrs, is_hit);
+
+            int n_l1 = 0, n_miss = 0;
+            int32_t miss_eids[96];
+            int     miss_entry_idx[96];
+            for (int e = 0; e < n_entries; ++e) {
+                dr.h_exp_g_ptrs[e]  = nullptr;
+                dr.h_exp_u_ptrs[e]  = nullptr;
+                dr.h_exp_d_ptrs[e]  = nullptr;
+                dr.h_exp_g_ptrs2[e] = nullptr;
+                dr.h_exp_u_ptrs2[e] = nullptr;
+                dr.h_exp_d_ptrs2[e] = nullptr;
+            }
+            for (int k = 0; k < n_loc; ++k) {
+                const int e = local_entry_idx[k];
+                if (is_hit[k]) {
+                    dr.h_exp_g_ptrs[e] = l1_ptrs[k].gate;
+                    dr.h_exp_u_ptrs[e] = l1_ptrs[k].up;
+                    dr.h_exp_d_ptrs[e] = l1_ptrs[k].down;
+                    ++n_l1;
+                } else {
+                    miss_eids[n_miss]      = local_eids[k];
+                    miss_entry_idx[n_miss] = e;
+                    ++n_miss;
+                }
+            }
+
+            const bool is_trellis_swiz = dl.exp_is_swiz &&
+                (dl.exp_gate_type == TensorType::Q1_5_ROCMFPX || dl.exp_gate_type == TensorType::Q2_T_ROCMFPX) &&
+                (dl.exp_down_type == TensorType::Q1_5_ROCMFPX || dl.exp_down_type == TensorType::Q2_T_ROCMFPX);
+
+            auto dispatch_dedup_trellis = [&](int pass_idx, const int32_t * eids, const int * ent_idxs,
+                                              const MoEExpertPtrs * ptrs, int n_items, bool reuse_q8_flag) {
+                Ds41MoeUniqDesc * h_u = dr.h_uniq_descs[pass_idx];
+                int32_t uniq_eid[96];
+                int n_uniq = 0;
+                for (int k = 0; k < n_items; ++k) {
+                    const int32_t eid = eids[k];
+                    const int ent     = ent_idxs[k];
+                    const int tok     = ent / top_k;
+                    int ui = -1;
+                    for (int u = 0; u < n_uniq; ++u) {
+                        if (uniq_eid[u] == eid && h_u[u].cnt < 16) { ui = u; break; }
+                    }
+                    if (ui < 0) {
+                        ui = n_uniq++;
+                        uniq_eid[ui] = eid;
+                        h_u[ui].gate = ptrs[k].gate;
+                        h_u[ui].up   = ptrs[k].up;
+                        h_u[ui].down = ptrs[k].down;
+                        h_u[ui].cnt  = 0;
+                        h_u[ui]._pad = 0;
+                    }
+                    const int c = h_u[ui].cnt++;
+                    h_u[ui].entries[c] = ent;
+                    h_u[ui].toks[c]    = tok;
+                }
+                if (n_uniq <= 0) return;
+                (void) hipMemcpyAsync(dr.d_uniq_descs[pass_idx], h_u, (size_t) n_uniq * sizeof(Ds41MoeUniqDesc),
+                                      hipMemcpyHostToDevice, st);
+                (void) launch_ds41_trellis_moe_dedup_gpu(rs.kctx, dl.exp_gate_type, dl.exp_down_type,
+                                                         dr.d_uniq_descs[pass_idx], n_uniq,
+                                                         dr.d_norm, dr.d_sub_out,
+                                                         n_tokens, D, d_ff_exp, top_k, st,
+                                                         reuse_q8_flag, /*accumulate_y=*/true, cfg.swiglu_limit);
+            };
+
+            int32_t l1_eids[96];
+            int     l1_ent[96];
+            MoEExpertPtrs l1_hit_ptrs[96];
+            int n_l1_d = 0;
+            if (is_trellis_swiz) {
+                for (int k = 0; k < n_loc; ++k) {
+                    if (is_hit[k]) {
+                        l1_eids[n_l1_d]     = local_eids[k];
+                        l1_ent[n_l1_d]      = local_entry_idx[k];
+                        l1_hit_ptrs[n_l1_d] = l1_ptrs[k];
+                        ++n_l1_d;
+                    }
+                }
+            }
+
+            bool q8_done = false;
+            if (n_l1 > 0) {
+                const double tg0 = out_moegpu_ms ? ds41_now_ms() : 0.0;
+                if (is_trellis_swiz) {
+                    dispatch_dedup_trellis(0, l1_eids, l1_ent, l1_hit_ptrs, n_l1_d, false);
+                } else {
+                    (void) hipMemcpyAsync(dr.d_exp_g_ptrs, dr.h_exp_g_ptrs, (size_t) n_entries * sizeof(void *), hipMemcpyHostToDevice, st);
+                    (void) hipMemcpyAsync(dr.d_exp_u_ptrs, dr.h_exp_u_ptrs, (size_t) n_entries * sizeof(void *), hipMemcpyHostToDevice, st);
+                    (void) hipMemcpyAsync(dr.d_exp_d_ptrs, dr.h_exp_d_ptrs, (size_t) n_entries * sizeof(void *), hipMemcpyHostToDevice, st);
+                    (void) launch_ggml_moe_experts_ptrs_gpu(rs.kctx, dl.exp_gate_type, dl.exp_down_type,
+                                                            dr.d_exp_g_ptrs, dr.d_exp_u_ptrs, dr.d_exp_d_ptrs,
+                                                            dr.d_norm, dr.d_sub_out, n_tokens, D, d_ff_exp, top_k, st,
+                                                            /*reuse_q8=*/false, /*accumulate_y=*/true,
+                                                            /*use_geglu=*/false, cfg.swiglu_limit);
+                }
+                q8_done = true;
+                if (out_moegpu_ms) { (void) hipStreamSynchronize(st); *out_moegpu_ms += ds41_now_ms() - tg0; }
+            }
+            if (n_miss > 0) {
+                MoEExpertPtrs miss_ptrs[96];
+                const double tf0 = out_fetch_ms ? ds41_now_ms() : 0.0;
+                const bool ok_f = dr.moe_cache->fetch_experts(il, miss_eids, (size_t) n_miss, st, miss_ptrs, /*skip_freq_inc=*/true);
+                if (out_fetch_ms) *out_fetch_ms += ds41_now_ms() - tf0;
+                if (ok_f) {
+                    const double tg0 = out_moegpu_ms ? ds41_now_ms() : 0.0;
+                    if (is_trellis_swiz) {
+                        dispatch_dedup_trellis(1, miss_eids, miss_entry_idx, miss_ptrs, n_miss, q8_done);
+                    } else {
+                        for (int k = 0; k < n_miss; ++k) {
+                            const int e = miss_entry_idx[k];
+                            dr.h_exp_g_ptrs2[e] = miss_ptrs[k].gate;
+                            dr.h_exp_u_ptrs2[e] = miss_ptrs[k].up;
+                            dr.h_exp_d_ptrs2[e] = miss_ptrs[k].down;
+                        }
+                        (void) hipMemcpyAsync(dr.d_exp_g_ptrs2, dr.h_exp_g_ptrs2, (size_t) n_entries * sizeof(void *), hipMemcpyHostToDevice, st);
+                        (void) hipMemcpyAsync(dr.d_exp_u_ptrs2, dr.h_exp_u_ptrs2, (size_t) n_entries * sizeof(void *), hipMemcpyHostToDevice, st);
+                        (void) hipMemcpyAsync(dr.d_exp_d_ptrs2, dr.h_exp_d_ptrs2, (size_t) n_entries * sizeof(void *), hipMemcpyHostToDevice, st);
+                        (void) launch_ggml_moe_experts_ptrs_gpu(rs.kctx, dl.exp_gate_type, dl.exp_down_type,
+                                                                dr.d_exp_g_ptrs2, dr.d_exp_u_ptrs2, dr.d_exp_d_ptrs2,
+                                                                dr.d_norm, dr.d_sub_out, n_tokens, D, d_ff_exp, top_k, st,
+                                                                q8_done, /*accumulate_y=*/true,
+                                                                /*use_geglu=*/false, cfg.swiglu_limit);
+                    }
+                    if (out_moegpu_ms) { (void) hipStreamSynchronize(st); *out_moegpu_ms += ds41_now_ms() - tg0; }
+                }
+            }
+            return;
+        }
+
+        // Non-exclusive 3-tier fallback
+        for (int e = 0; e < n_entries; ++e) {
+            dr.h_exp_g_ptrs[e] = nullptr;
+            dr.h_exp_u_ptrs[e] = nullptr;
+            dr.h_exp_d_ptrs[e] = nullptr;
+        }
+        MoEExpertPtrs ptrs[96];
+        const double tf0 = out_fetch_ms ? ds41_now_ms() : 0.0;
+        const bool ok_f = dr.moe_cache->fetch_experts(il, local_eids, (size_t) n_loc, st, ptrs);
+        if (out_fetch_ms) *out_fetch_ms += ds41_now_ms() - tf0;
+        if (ok_f) {
+            for (int k = 0; k < n_loc; ++k) {
+                const int e = local_entry_idx[k];
+                dr.h_exp_g_ptrs[e] = ptrs[k].gate;
+                dr.h_exp_u_ptrs[e] = ptrs[k].up;
+                dr.h_exp_d_ptrs[e] = ptrs[k].down;
+            }
+            const double tg0 = out_moegpu_ms ? ds41_now_ms() : 0.0;
+            (void) hipMemcpyAsync(dr.d_exp_g_ptrs, dr.h_exp_g_ptrs, (size_t) n_entries * sizeof(void *), hipMemcpyHostToDevice, st);
+            (void) hipMemcpyAsync(dr.d_exp_u_ptrs, dr.h_exp_u_ptrs, (size_t) n_entries * sizeof(void *), hipMemcpyHostToDevice, st);
+            (void) hipMemcpyAsync(dr.d_exp_d_ptrs, dr.h_exp_d_ptrs, (size_t) n_entries * sizeof(void *), hipMemcpyHostToDevice, st);
+            if (dl.exp_is_swiz &&
+                (dl.exp_gate_type == TensorType::Q1_5_ROCMFPX || dl.exp_gate_type == TensorType::Q2_T_ROCMFPX) &&
+                (dl.exp_down_type == TensorType::Q1_5_ROCMFPX || dl.exp_down_type == TensorType::Q2_T_ROCMFPX)) {
+                (void) launch_ds41_trellis_moe_ptrs_gpu(rs.kctx, dl.exp_gate_type, dl.exp_down_type,
+                                                        dr.d_exp_g_ptrs, dr.d_exp_u_ptrs, dr.d_exp_d_ptrs,
+                                                        dr.d_norm, dr.d_sub_out, n_tokens, D, d_ff_exp, top_k,
+                                                        st, /*reuse_q8=*/false, /*accumulate_y=*/true, cfg.swiglu_limit);
+            } else {
+                (void) launch_ggml_moe_experts_ptrs_gpu(rs.kctx, dl.exp_gate_type, dl.exp_down_type,
+                                                        dr.d_exp_g_ptrs, dr.d_exp_u_ptrs, dr.d_exp_d_ptrs,
+                                                        dr.d_norm, dr.d_sub_out, n_tokens, D, d_ff_exp, top_k,
+                                                        st, /*reuse_q8=*/false, /*accumulate_y=*/true,
+                                                        /*use_geglu=*/false, cfg.swiglu_limit);
+            }
+            if (out_moegpu_ms) { (void) hipStreamSynchronize(st); *out_moegpu_ms += ds41_now_ms() - tg0; }
+        }
+    };
+
+    if (use_single_loop) {
+        // Wave 11C Zero-Barrier Single-Loop Persistent Fast Path:
+        // Runs Embed + ALL 40 Transformer Layers + Direct PCIe P2P AllReduce + LM Head inside ONE run_all_ranks!
+        // Eliminates 159 mutex/condvar thread-pool wakeups per round!
+        run_all_ranks([&](int r) {
+            auto & rs = ranks_[(size_t) r];
+            auto & dr = ds41_->ranks[(size_t) r];
+            hipStream_t st = streams[(size_t) r];
+            (void) hipSetDevice(dr.device_id);
+
+            std::memcpy(rs.h_tok_ids, token_ids, (size_t) n_tokens * sizeof(int32_t));
+            (void) hipMemcpyAsync(rs.d_tok_ids, rs.h_tok_ids, (size_t) n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            launch_embed_lookup(dr.tok_embd, rs.d_tok_ids, dr.d_embd, n_tokens, st);
+            launch_ds41_hc_expand(dr.d_embd, dr.d_h_hc, dr.d_pre_mix, n_tokens, D, hc, st);
+
+            uint16_t * cur_comp_kv_r = nullptr;
+            uint16_t * cur_idx_k_r   = nullptr;
+            int cur_topk_r = 0;
+            int p2p_slot_r = 0;
+
+            auto p2p_ar_self = [&](float * local_buf, size_t count) {
+                if (W <= 1 || count == 0) return;
+                const int sl = p2p_slot_r++;
+                const int bi = sl & 1;
+                auto & peer  = ds41_->ranks[(size_t) (1 - r)];
+                launch_ds41_p2p_allreduce_f32(local_buf, peer.d_p2p_recv[bi], dr.d_p2p_recv[bi],
+                                              peer.d_p2p_sig, dr.d_p2p_sig,
+                                              (int) count, sl, ar_epoch, st);
+            };
+
+            for (int il = 0; il < n_layers; ++il) {
+                auto & dl = dr.layers[(size_t) il];
+                const int ratio      = dl.compress_ratio;
+                const int comp_len   = (ratio > 0) ? ((pos + n_tokens) / ratio) : 0;
+                const int n_comp_out = (ratio > 0) ? ((pos + n_tokens) / ratio - pos / ratio) : 0;
+
+                if (dl.engram_idx >= 0 && ds41_->has_engram) {
+                    while (!engram_ready[dl.engram_idx].load(std::memory_order_acquire)) { std::this_thread::yield(); }
+                    (void) hipMemcpyAsync(dr.d_eng_in, ds41_->h_engram_pinned[dl.engram_idx],
+                                          (size_t) n_tokens * 6144 * sizeof(float), hipMemcpyHostToDevice, st);
+                    launch_linear(rs.kctx, dl.engram_kv, dr.d_eng_in, dr.d_eng_kv, n_tokens, nullptr, st, false, false, false);
+                    launch_ds41_engram_gate_add(dr.d_h_hc, dr.d_eng_kv, (const float *) dl.engram_gate.ptr,
+                                                n_tokens, D, hc, cfg.rms_eps, st);
+                }
+
+                if (ds41_->dspark.enabled && r == ds41_->dspark.owner_rank) {
+                    const auto & tls = ds41_->dspark.target_layers;
+                    for (size_t si = 0; si < tls.size(); ++si) {
+                        if (tls[si] == il) {
+                            launch_ds41_hc_mean_capture(dr.d_h_hc, ds41_->dspark.d_feats, n_tokens, D, hc,
+                                                        (int) tls.size(), (int) si, st);
+                        }
+                    }
+                }
+
+                launch_ds41_hc_mixes_sinkhorn(dr.d_h_hc, (const float *) dl.hc_attn_fn.ptr,
+                                              (const float *) dl.hc_attn_scale.ptr, (const float *) dl.hc_attn_base.ptr,
+                                              dr.d_pre_next, dr.d_post_mix, dr.d_comb_mix,
+                                              n_tokens, D, hc, (int) cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, st);
+                launch_ds41_hc_pre_rmsnorm(dr.d_h_hc, dr.d_pre_mix, (const float *) dl.attn_norm.ptr,
+                                           dr.d_norm, n_tokens, D, hc, cfg.rms_eps, st);
+
+                const float * cos_t = (ratio > 0) ? dr.d_cos_yarn : dr.d_cos_swa;
+                const float * sin_t = (ratio > 0) ? dr.d_sin_yarn : dr.d_sin_swa;
+
+                // w_q_a + w_kv back-to-back so w_kv reuses Q8 quantization of dr.d_norm!
+                launch_linear(rs.kctx, dl.w_q_a, dr.d_norm, dr.d_qr, n_tokens, nullptr, st, false, false, false);
+                launch_linear(rs.kctx, dl.w_kv,  dr.d_norm, dr.d_kv, n_tokens, nullptr, st, false, true,  false);
+
+                launch_ds41_rmsnorm(dr.d_qr, (const float *) dl.q_a_norm.ptr, dr.d_qr, n_tokens, q_lora, cfg.rms_eps, st);
+                launch_linear(rs.kctx, dl.w_q_b, dr.d_qr, dr.d_q, n_tokens, nullptr, st, false, false, false);
+                launch_ds41_rope_interleaved(dr.d_q, cos_t, sin_t, n_tokens, dr.n_head_loc, hd, rd, pos, 1, false, st);
+
+                launch_ds41_rmsnorm(dr.d_kv, (const float *) dl.kv_a_norm.ptr, dr.d_kv, n_tokens, hd, cfg.rms_eps, st);
+                launch_ds41_rope_interleaved(dr.d_kv, cos_t, sin_t, n_tokens, 1, hd, rd, pos, 1, false, st);
+                if (in_verify) {
+                    (void) hipMemcpyAsync(dl.verify_kv_buf, dr.d_kv, (size_t) n_tokens * hd * sizeof(float), hipMemcpyDeviceToDevice, st);
+                }
+
+                if (dl.is_kv_source) {
+                    cur_comp_kv_r = dl.compress_kv_f16;
+                    cur_idx_k_r   = dl.index_k_f16;
+                    if (ratio == 1) {
+                        launch_linear(rs.kctx, dl.comp_kv, dr.d_norm, dr.d_comp_lat, n_tokens, nullptr, st, false, false, false);
+                        launch_ds41_rmsnorm(dr.d_comp_lat, (const float *) dl.comp_norm.ptr, dr.d_comp_lat, n_tokens, hd, cfg.rms_eps, st);
+                    } else {
+                        if (in_verify) {
+                            (void) hipMemcpyAsync(dl.snap_comp_kv, dl.comp_kv_state, hd * sizeof(float), hipMemcpyDeviceToDevice, st);
+                            (void) hipMemcpyAsync(dl.snap_comp_sc, dl.comp_score_state, hd * sizeof(float), hipMemcpyDeviceToDevice, st);
+                        }
+                        launch_linear(rs.kctx, dl.comp_kv,   dr.d_norm, dr.d_comp_kv,   n_tokens, nullptr, st, false, false, false);
+                        launch_linear(rs.kctx, dl.comp_gate, dr.d_norm, dr.d_comp_gate, n_tokens, nullptr, st, false, false, false);
+                        if (in_verify) {
+                            (void) hipMemcpyAsync(dl.verify_comp_kv_s, dr.d_comp_kv,   (size_t) n_tokens * hd * sizeof(float), hipMemcpyDeviceToDevice, st);
+                            (void) hipMemcpyAsync(dl.verify_comp_sc_s, dr.d_comp_gate, (size_t) n_tokens * hd * sizeof(float), hipMemcpyDeviceToDevice, st);
+                        }
+                        launch_ds41_compressor_pool2(dr.d_comp_kv, dr.d_comp_gate, dl.comp_kv_state, dl.comp_score_state,
+                                                     (const float *) dl.comp_norm.ptr, dr.d_comp_lat,
+                                                     n_tokens, hd, pos, cfg.rms_eps, do_commit, st);
+                    }
+                    if (n_comp_out > 0) {
+                        const int first_grp     = pos / ratio;
+                        const int first_grp_pos = first_grp * ratio;
+                        launch_linear(rs.kctx, dl.idx_k, dr.d_comp_lat, dr.d_idx_k_tmp, n_comp_out, nullptr, st, false, false, false);
+                        launch_ds41_rmsnorm(dr.d_idx_k_tmp, (const float *) dl.idx_k_norm.ptr, dr.d_idx_k_tmp, n_comp_out, idx_dim, cfg.rms_eps, st);
+                        launch_ds41_rope_interleaved(dr.d_idx_k_tmp, dr.d_cos_yarn, dr.d_sin_yarn, n_comp_out, 1, idx_dim, rd, first_grp_pos, ratio, false, st);
+                        launch_ds41_f32_to_f16_store(dr.d_idx_k_tmp, dl.index_k_f16, n_comp_out, idx_dim, first_grp, st);
+                        launch_ds41_rope_interleaved(dr.d_comp_lat, dr.d_cos_yarn, dr.d_sin_yarn, n_comp_out, 1, hd, rd, first_grp_pos, ratio, false, st);
+                        launch_ds41_f32_to_f16_store(dr.d_comp_lat, dl.compress_kv_f16, n_comp_out, hd, first_grp, st);
+                    }
+                }
+
+                if (dl.is_idx_source && comp_len > 0) {
+                    cur_topk_r = std::min(idx_topk, comp_len);
+                    launch_linear(rs.kctx, dl.idx_q_b,  dr.d_qr,   dr.d_idx_q, n_tokens, nullptr, st, false, false, false);
+                    launch_ds41_rope_interleaved(dr.d_idx_q, dr.d_cos_yarn, dr.d_sin_yarn, n_tokens, dr.idx_head_loc, idx_dim, rd, pos, 1, false, st);
+                    launch_linear(rs.kctx, dl.idx_proj, dr.d_norm, dr.d_idx_w, n_tokens, nullptr, st, false, false, false);
+                    launch_ds41_indexer_scores(dr.d_idx_q, cur_idx_k_r, dr.d_idx_w, dr.d_idx_scores,
+                                               n_tokens, comp_len, dr.idx_head_loc, idx_h_g, idx_dim, st);
+                    p2p_ar_self(dr.d_idx_scores, (size_t) n_tokens * (size_t) comp_len);
+                    if (dl.is_cand_source) {
+                        launch_ds41_indexer_candidates(dr.d_idx_scores, dr.d_cand_mask, n_tokens, comp_len, pos, ratio,
+                                                       (int) cfg.candidate_block_size, (int) cfg.candidate_topk_blocks, st);
+                    }
+                    const uint8_t * cm = dl.uses_cands ? dr.d_cand_mask : nullptr;
+                    launch_ds41_indexer_topk(dr.d_idx_scores, cm, dr.d_topk_idxs, n_tokens, comp_len, pos, ratio, cur_topk_r, st);
+                } else if (dl.is_idx_source) {
+                    cur_topk_r = 0;
+                }
+
+                const int n_tk = (ratio > 0) ? cur_topk_r : 0;
+                launch_ds41_sparse_swa_attn(dr.d_q, dr.d_kv, dl.window_ring_f16,
+                                            (ratio > 0) ? cur_comp_kv_r : nullptr,
+                                            (n_tk > 0) ? dr.d_topk_idxs : nullptr,
+                                            (const float *) dl.attn_sinks.ptr,
+                                            cos_t, sin_t, dr.d_attn_o,
+                                            n_tokens, dr.n_head_loc, hd, rd, pos, win_size, n_tk,
+                                            attn_scale, false, 0, st);
+                if (do_commit) {
+                    launch_ds41_kv_ring_store(dr.d_kv, dl.window_ring_f16, n_tokens, hd, pos, win_size, st);
+                }
+
+                const int g_in = (dr.n_head_loc / dr.n_groups_loc) * hd;
+                if (n_tokens == 1) {
+                    for (int gl = 0; gl < dr.n_groups_loc; ++gl) {
+                        launch_linear(rs.kctx, dl.w_o_a_groups[(size_t) gl],
+                                      dr.d_attn_o + (int64_t) gl * g_in,
+                                      dr.d_o_a    + (int64_t) gl * o_rank,
+                                      1, nullptr, st, false, false, false);
+                    }
+                } else {
+                    launch_ds41_transpose_groups(dr.d_attn_o, dr.d_oa_tmp, n_tokens, dr.n_groups_loc, g_in, true, st);
+                    for (int gl = 0; gl < dr.n_groups_loc; ++gl) {
+                        launch_linear(rs.kctx, dl.w_o_a_groups[(size_t) gl],
+                                      dr.d_oa_tmp     + (int64_t) gl * n_tokens * g_in,
+                                      dr.d_oa_out_tmp + (int64_t) gl * n_tokens * o_rank,
+                                      n_tokens, nullptr, st, false, false, false);
+                    }
+                    launch_ds41_transpose_groups(dr.d_oa_out_tmp, dr.d_o_a, n_tokens, dr.n_groups_loc, o_rank, false, st);
+                }
+                launch_linear(rs.kctx, dl.w_o_b, dr.d_o_a, dr.d_sub_out, n_tokens, nullptr, st, false, false, false);
+                p2p_ar_self(dr.d_sub_out, (size_t) n_tokens * (size_t) D);
+
+                // FFN mHC + Router + Shared Expert + Overlapped Split L1/L2 MoE!
+                launch_ds41_hc_post(dr.d_sub_out, dr.d_h_hc, dr.d_post_mix, dr.d_comb_mix, dr.d_h_hc, n_tokens, D, hc, st);
+                launch_ds41_hc_mixes_sinkhorn(dr.d_h_hc, (const float *) dl.hc_ffn_fn.ptr,
+                                              (const float *) dl.hc_ffn_scale.ptr, (const float *) dl.hc_ffn_base.ptr,
+                                              dr.d_pre_mix, dr.d_post_mix, dr.d_comb_mix,
+                                              n_tokens, D, hc, (int) cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, st);
+                launch_ds41_hc_pre_rmsnorm(dr.d_h_hc, dr.d_pre_next, (const float *) dl.ffn_norm.ptr,
+                                           dr.d_norm, n_tokens, D, hc, cfg.rms_eps, st);
+
+                launch_linear(rs.kctx, dl.w_router, dr.d_norm, dr.d_router_log, n_tokens, nullptr, st, false, false, false);
+                launch_ds41_router_sqrtsoftplus(dr.d_router_log, (const float *) dl.exp_probs_b.ptr,
+                                                rs.kctx.moe_topk_ids, rs.kctx.moe_topk_weights,
+                                                n_tokens, n_exp, top_k, cfg.moe_routed_scale, st);
+                (void) hipMemcpyAsync(dr.h_topk_ids, rs.kctx.moe_topk_ids,
+                                      (size_t) n_tokens * top_k * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+                (void) hipEventRecord(dr.ev_router, st);
+
+                launch_linear(rs.kctx, dl.w_gate_shexp, dr.d_norm, dr.d_shexp_g, n_tokens, nullptr, st, false, false, false);
+                launch_linear(rs.kctx, dl.w_up_shexp,   dr.d_norm, dr.d_shexp_u, n_tokens, nullptr, st, false, true,  false);
+                launch_ds41_clamped_swiglu(dr.d_shexp_g, dr.d_shexp_u, dr.d_shexp_g,
+                                           (int64_t) n_tokens * dr.shexp_ff_loc, cfg.swiglu_limit, st);
+                launch_linear(rs.kctx, dl.w_down_shexp, dr.d_shexp_g, dr.d_sub_out, n_tokens, nullptr, st, false, false, false);
+
+                (void) hipEventSynchronize(dr.ev_router);
+                run_moe_decode_rank(r, il, nullptr, nullptr);
+
+                p2p_ar_self(dr.d_sub_out, (size_t) n_tokens * (size_t) D);
+                launch_ds41_hc_post(dr.d_sub_out, dr.d_h_hc, dr.d_post_mix, dr.d_comb_mix, dr.d_h_hc, n_tokens, D, hc, st);
+            }
+
+            // Final hc_pre + output_norm + Sharded LM Head + Argmax inside same thread!
+            launch_ds41_hc_pre_rmsnorm(dr.d_h_hc + (int64_t) row_off * hc * D,
+                                       dr.d_pre_mix + (int64_t) row_off * hc,
+                                       (const float *) dr.output_norm.ptr,
+                                       dr.d_norm, n_logit_rows, D, hc, cfg.rms_eps, st);
+            for (int off = 0; off < n_logit_rows; off += 16) {
+                const int tc = std::min(16, n_logit_rows - off);
+                launch_linear(rs.kctx, dr.lm_head_shard, dr.d_norm + (int64_t) off * D,
+                              dr.d_logits_loc + (int64_t) off * dr.vocab_loc, tc, nullptr, st, false, false, false);
+            }
+            launch_argmax_f32(dr.d_logits_loc, dr.d_am_id, dr.d_am_val, n_logit_rows, dr.vocab_loc, st);
+            (void) hipMemcpyAsync(dr.h_am_id,  dr.d_am_id,  (size_t) n_logit_rows * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+            (void) hipMemcpyAsync(dr.h_am_val, dr.d_am_val, (size_t) n_logit_rows * sizeof(float),   hipMemcpyDeviceToHost, st);
+            (void) hipStreamSynchronize(st);
+        });
+    } else {
+    run_all_ranks([&](int r) {
+        auto & rs = ranks_[(size_t) r];
+        auto & dr = ds41_->ranks[(size_t) r];
+        hipStream_t st = streams[(size_t) r];
+        (void) hipSetDevice(dr.device_id);
+        std::memcpy(rs.h_tok_ids, token_ids, (size_t) n_tokens * sizeof(int32_t));
+        (void) hipMemcpyAsync(rs.d_tok_ids, rs.h_tok_ids, (size_t) n_tokens * sizeof(int32_t), hipMemcpyHostToDevice, st);
+        launch_embed_lookup(dr.tok_embd, rs.d_tok_ids, dr.d_embd, n_tokens, st);
+        launch_ds41_hc_expand(dr.d_embd, dr.d_h_hc, dr.d_pre_mix, n_tokens, D, hc, st);
+    });
+
+    // Shared attention cache pointers carried down the 40-layer stack (matches SharedAttentionRuntime!)
+    std::vector<uint16_t *> cur_comp_kv((size_t) L, nullptr);
+    std::vector<uint16_t *> cur_idx_k((size_t) L, nullptr);
+    int cur_topk_count = 0;
+
+    int p2p_slot = 0;
+    auto do_all_reduce_f32 = [&](float * b0, float * b1, size_t count) -> bool {
+        if (W <= 1 || count == 0) return true;
+        if (ds41_->use_p2p_ar && count <= ds41_->p2p_cap_elems && p2p_slot < 128) {
+            const int slot = p2p_slot++;
+            const int bi   = slot & 1;
+            auto & dr0 = ds41_->ranks[0];
+            auto & dr1 = ds41_->ranks[1];
+            (void) hipSetDevice(dr0.device_id);
+            launch_ds41_p2p_allreduce_f32(b0, dr1.d_p2p_recv[bi], dr0.d_p2p_recv[bi],
+                                          dr1.d_p2p_sig, dr0.d_p2p_sig,
+                                          (int) count, slot, ar_epoch, streams[0]);
+            (void) hipSetDevice(dr1.device_id);
+            launch_ds41_p2p_allreduce_f32(b1, dr0.d_p2p_recv[bi], dr1.d_p2p_recv[bi],
+                                          dr0.d_p2p_sig, dr1.d_p2p_sig,
+                                          (int) count, slot, ar_epoch, streams[1]);
+            return true;
+        }
+        std::vector<void *> bufs = { (void *) b0, (void *) b1 };
+        return comm_.all_reduce_sum(bufs, count, CommDtype::F32, streams);
+    };
+
+    // 2. Execute all 40 DeepSeek-V4.1 Transformer Blocks!
+    for (int il = 0; il < n_layers; ++il) {
+        const auto & dl0 = ds41_->ranks[0].layers[(size_t) il];
+        const int ratio  = dl0.compress_ratio;
+        const int comp_len = (ratio > 0) ? ((pos + n_tokens) / ratio) : 0;
+        const int n_comp_out = (ratio > 0) ? ((pos + n_tokens) / ratio - pos / ratio) : 0;
+
+        // 2a. Engram injection BEFORE layer (layers 1 & 14) + DSpark target layer capture (layers 37,38,39)
+        //     + mHC attn_mixes + hc_pre_rmsnorm + Q/KV projections + Compressor + Indexer scores!
+        const double ta0 = ds41_now_ms();
+        run_all_ranks([&](int r) {
+            auto & rs = ranks_[(size_t) r];
+            auto & dr = ds41_->ranks[(size_t) r];
+            auto & dl = dr.layers[(size_t) il];
+            hipStream_t st = streams[(size_t) r];
+            (void) hipSetDevice(dr.device_id);
+
+            if (dl.engram_idx >= 0 && ds41_->has_engram) {
+                while (!engram_ready[dl.engram_idx].load(std::memory_order_acquire)) { std::this_thread::yield(); }
+                (void) hipMemcpyAsync(dr.d_eng_in, ds41_->h_engram_pinned[dl.engram_idx],
+                                      (size_t) n_tokens * 6144 * sizeof(float), hipMemcpyHostToDevice, st);
+                if (n_tokens <= 16 || dl.engram_kv.type == TensorType::Q6_0_ROCMFPX) {
+                    launch_linear(rs.kctx, dl.engram_kv, dr.d_eng_in, dr.d_eng_kv, n_tokens, nullptr, st, false, false, false);
+                } else {
+                    for (int toff = 0; toff < n_tokens; toff += 16) {
+                        const int tc = std::min(16, n_tokens - toff);
+                        launch_linear(rs.kctx, dl.engram_kv, dr.d_eng_in + (int64_t) toff * 6144,
+                                      dr.d_eng_kv + (int64_t) toff * 25600, tc, nullptr, st, false, false, false);
+                    }
+                }
+                launch_ds41_engram_gate_add(dr.d_h_hc, dr.d_eng_kv, (const float *) dl.engram_gate.ptr,
+                                            n_tokens, D, hc, cfg.rms_eps, st);
+            }
+
+            // Capture DSpark target layer input h.mean(dim=hc) BEFORE attention (layers 37, 38, 39)!
+            if (ds41_->dspark.enabled && r == ds41_->dspark.owner_rank) {
+                const auto & tls = ds41_->dspark.target_layers;
+                for (size_t si = 0; si < tls.size(); ++si) {
+                    if (tls[si] == il) {
+                        launch_ds41_hc_mean_capture(dr.d_h_hc, ds41_->dspark.d_feats, n_tokens, D, hc,
+                                                    (int) tls.size(), (int) si, st);
+                    }
+                }
+            }
+
+            // Attention mHC mixes (produces attn_pre -> d_pre_next, attn_post, attn_comb) + hc_pre_rmsnorm(d_pre_mix)
+            launch_ds41_hc_mixes_sinkhorn(dr.d_h_hc, (const float *) dl.hc_attn_fn.ptr,
+                                          (const float *) dl.hc_attn_scale.ptr, (const float *) dl.hc_attn_base.ptr,
+                                          dr.d_pre_next, dr.d_post_mix, dr.d_comb_mix,
+                                          n_tokens, D, hc, (int) cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, st);
+            launch_ds41_hc_pre_rmsnorm(dr.d_h_hc, dr.d_pre_mix, (const float *) dl.attn_norm.ptr,
+                                       dr.d_norm, n_tokens, D, hc, cfg.rms_eps, st);
+
+            const float * cos_t = (ratio > 0) ? dr.d_cos_yarn : dr.d_cos_swa;
+            const float * sin_t = (ratio > 0) ? dr.d_sin_yarn : dr.d_sin_swa;
+
+            // Q = w_q_b(q_a_norm(w_q_a(x))) + tail interleaved RoPE
+            launch_linear(rs.kctx, dl.w_q_a, dr.d_norm, dr.d_qr, n_tokens, nullptr, st, false, false, false);
+            launch_ds41_rmsnorm(dr.d_qr, (const float *) dl.q_a_norm.ptr, dr.d_qr, n_tokens, q_lora, cfg.rms_eps, st);
+            launch_linear(rs.kctx, dl.w_q_b, dr.d_qr, dr.d_q, n_tokens, nullptr, st, false, false, false);
+            launch_ds41_rope_interleaved(dr.d_q, cos_t, sin_t, n_tokens, dr.n_head_loc, hd, rd, pos, 1, false, st);
+
+            // Sliding-window KV = kv_norm(w_kv(x)) + tail interleaved RoPE (saved in d_kv; ring written AFTER attn!)
+            launch_linear(rs.kctx, dl.w_kv, dr.d_norm, dr.d_kv, n_tokens, nullptr, st, false, false, false);
+            launch_ds41_rmsnorm(dr.d_kv, (const float *) dl.kv_a_norm.ptr, dr.d_kv, n_tokens, hd, cfg.rms_eps, st);
+            launch_ds41_rope_interleaved(dr.d_kv, cos_t, sin_t, n_tokens, 1, hd, rd, pos, 1, false, st);
+            if (in_verify) {
+                (void) hipMemcpyAsync(dl.verify_kv_buf, dr.d_kv, (size_t) n_tokens * hd * sizeof(float), hipMemcpyDeviceToDevice, st);
+            }
+
+            // CSA2 Compressor (only on kv_source_layers = [2, 8, 14, 20])
+            if (dl.is_kv_source) {
+                cur_comp_kv[(size_t) r] = dl.compress_kv_f16;
+                cur_idx_k[(size_t) r]   = dl.index_k_f16;
+                if (ratio == 1) {
+                    launch_linear(rs.kctx, dl.comp_kv, dr.d_norm, dr.d_comp_lat, n_tokens, nullptr, st, false, false, false);
+                    launch_ds41_rmsnorm(dr.d_comp_lat, (const float *) dl.comp_norm.ptr, dr.d_comp_lat, n_tokens, hd, cfg.rms_eps, st);
+                } else {
+                    if (in_verify) {
+                        (void) hipMemcpyAsync(dl.snap_comp_kv, dl.comp_kv_state, hd * sizeof(float), hipMemcpyDeviceToDevice, st);
+                        (void) hipMemcpyAsync(dl.snap_comp_sc, dl.comp_score_state, hd * sizeof(float), hipMemcpyDeviceToDevice, st);
+                    }
+                    launch_linear(rs.kctx, dl.comp_kv,   dr.d_norm, dr.d_comp_kv,   n_tokens, nullptr, st, false, false, false);
+                    launch_linear(rs.kctx, dl.comp_gate, dr.d_norm, dr.d_comp_gate, n_tokens, nullptr, st, false, false, false);
+                    if (in_verify) {
+                        (void) hipMemcpyAsync(dl.verify_comp_kv_s, dr.d_comp_kv,   (size_t) n_tokens * hd * sizeof(float), hipMemcpyDeviceToDevice, st);
+                        (void) hipMemcpyAsync(dl.verify_comp_sc_s, dr.d_comp_gate, (size_t) n_tokens * hd * sizeof(float), hipMemcpyDeviceToDevice, st);
+                    }
+                    launch_ds41_compressor_pool2(dr.d_comp_kv, dr.d_comp_gate, dl.comp_kv_state, dl.comp_score_state,
+                                                 (const float *) dl.comp_norm.ptr, dr.d_comp_lat,
+                                                 n_tokens, hd, pos, cfg.rms_eps, do_commit, st);
+                }
+                if (n_comp_out > 0) {
+                    const int first_grp     = pos / ratio;
+                    const int first_grp_pos = first_grp * ratio;
+                    // Indexer K uses UNROTATED latent first, then rotates!
+                    launch_linear(rs.kctx, dl.idx_k, dr.d_comp_lat, dr.d_idx_k_tmp, n_comp_out, nullptr, st, false, false, false);
+                    launch_ds41_rmsnorm(dr.d_idx_k_tmp, (const float *) dl.idx_k_norm.ptr, dr.d_idx_k_tmp, n_comp_out, idx_dim, cfg.rms_eps, st);
+                    launch_ds41_rope_interleaved(dr.d_idx_k_tmp, dr.d_cos_yarn, dr.d_sin_yarn, n_comp_out, 1, idx_dim, rd, first_grp_pos, ratio, false, st);
+                    launch_ds41_f32_to_f16_store(dr.d_idx_k_tmp, dl.index_k_f16, n_comp_out, idx_dim, first_grp, st);
+                    // Now rotate compressed KV latent and store into compress_kv_f16!
+                    launch_ds41_rope_interleaved(dr.d_comp_lat, dr.d_cos_yarn, dr.d_sin_yarn, n_comp_out, 1, hd, rd, first_grp_pos, ratio, false, st);
+                    launch_ds41_f32_to_f16_store(dr.d_comp_lat, dl.compress_kv_f16, n_comp_out, hd, first_grp, st);
+                }
+            }
+
+            // Lightning Indexer partial score over local heads (only on index_source_layers when comp_len > 0)
+            if (dl.is_idx_source && comp_len > 0) {
+                launch_linear(rs.kctx, dl.idx_q_b,  dr.d_qr,   dr.d_idx_q, n_tokens, nullptr, st, false, false, false);
+                launch_ds41_rope_interleaved(dr.d_idx_q, dr.d_cos_yarn, dr.d_sin_yarn, n_tokens, dr.idx_head_loc, idx_dim, rd, pos, 1, false, st);
+                launch_linear(rs.kctx, dl.idx_proj, dr.d_norm, dr.d_idx_w, n_tokens, nullptr, st, false, false, false);
+                launch_ds41_indexer_scores(dr.d_idx_q, cur_idx_k[(size_t) r], dr.d_idx_w, dr.d_idx_scores,
+                                           n_tokens, comp_len, dr.idx_head_loc, idx_h_g, idx_dim, st);
+            }
+        });
+
+        // AllReduce Lightning Indexer scores across TP=2 (ONLY on the 8 indexer layers when comp_len > 0)
+        if (dl0.is_idx_source && comp_len > 0) {
+            cur_topk_count = std::min(idx_topk, comp_len);
+            if (W > 1) {
+                if (!do_all_reduce_f32(ds41_->ranks[0].d_idx_scores, ds41_->ranks[1].d_idx_scores,
+                                       (size_t) n_tokens * (size_t) comp_len)) return false;
+            }
+        } else if (dl0.is_idx_source) {
+            cur_topk_count = 0;
+        }
+
+        // 2b. Indexer candidates/Top-K + Sparse+SWA Latent Attention (with FUSED inverse RoPE!) + Grouped O-LoRA + wo_b
+        run_all_ranks([&](int r) {
+            auto & rs = ranks_[(size_t) r];
+            auto & dr = ds41_->ranks[(size_t) r];
+            auto & dl = dr.layers[(size_t) il];
+            hipStream_t st = streams[(size_t) r];
+            (void) hipSetDevice(dr.device_id);
+
+            if (dl.is_idx_source && comp_len > 0) {
+                if (dl.is_cand_source) {
+                    launch_ds41_indexer_candidates(dr.d_idx_scores, dr.d_cand_mask, n_tokens, comp_len, pos, ratio,
+                                                   (int) cfg.candidate_block_size, (int) cfg.candidate_topk_blocks, st);
+                }
+                const uint8_t * cm = dl.uses_cands ? dr.d_cand_mask : nullptr;
+                launch_ds41_indexer_topk(dr.d_idx_scores, cm, dr.d_topk_idxs, n_tokens, comp_len, pos, ratio, cur_topk_count, st);
+            }
+
+            const float * cos_t = (ratio > 0) ? dr.d_cos_yarn : dr.d_cos_swa;
+            const float * sin_t = (ratio > 0) ? dr.d_sin_yarn : dr.d_sin_swa;
+            const int n_tk = (ratio > 0) ? cur_topk_count : 0;
+            launch_ds41_sparse_swa_attn(dr.d_q, dr.d_kv, dl.window_ring_f16,
+                                        (ratio > 0) ? cur_comp_kv[(size_t) r] : nullptr,
+                                        (n_tk > 0) ? dr.d_topk_idxs : nullptr,
+                                        (const float *) dl.attn_sinks.ptr,
+                                        cos_t, sin_t, dr.d_attn_o,
+                                        n_tokens, dr.n_head_loc, hd, rd, pos, win_size, n_tk,
+                                        attn_scale, false, 0, st);
+
+            // Commit sliding-window KV ring ONLY when not in speculative verify (deferred to ds41_commit_verify!)
+            if (do_commit) {
+                launch_ds41_kv_ring_store(dr.d_kv, dl.window_ring_f16, n_tokens, hd, pos, win_size, st);
+            }
+
+            // Grouped low-rank O projection: 1-launch group transpose (eliminates 320 hipMemcpy2D calls!)
+            const int g_in = (dr.n_head_loc / dr.n_groups_loc) * hd; // 4096
+            if (n_tokens == 1) {
+                for (int gl = 0; gl < dr.n_groups_loc; ++gl) {
+                    launch_linear(rs.kctx, dl.w_o_a_groups[(size_t) gl],
+                                  dr.d_attn_o + (int64_t) gl * g_in,
+                                  dr.d_o_a    + (int64_t) gl * o_rank,
+                                  1, nullptr, st, false, false, false);
+                }
+            } else {
+                launch_ds41_transpose_groups(dr.d_attn_o, dr.d_oa_tmp, n_tokens, dr.n_groups_loc, g_in, true, st);
+                for (int gl = 0; gl < dr.n_groups_loc; ++gl) {
+                    launch_linear(rs.kctx, dl.w_o_a_groups[(size_t) gl],
+                                  dr.d_oa_tmp     + (int64_t) gl * n_tokens * g_in,
+                                  dr.d_oa_out_tmp + (int64_t) gl * n_tokens * o_rank,
+                                  n_tokens, nullptr, st, false, false, false);
+                }
+                launch_ds41_transpose_groups(dr.d_oa_out_tmp, dr.d_o_a, n_tokens, dr.n_groups_loc, o_rank, false, st);
+            }
+            launch_linear(rs.kctx, dl.w_o_b, dr.d_o_a, dr.d_sub_out, n_tokens, nullptr, st, false, false, false);
+        });
+
+        // AllReduce attention output across TP=2 (1 Direct PCIe P2P AllReduce!)
+        if (W > 1) {
+            const double tar0 = do_prof ? ds41_now_ms() : 0.0;
+            if (!do_all_reduce_f32(ds41_->ranks[0].d_sub_out, ds41_->ranks[1].d_sub_out,
+                                   (size_t) n_tokens * (size_t) D)) return false;
+            if (do_prof) {
+                for (int r = 0; r < L; ++r) { (void) hipSetDevice(ds41_->ranks[(size_t) r].device_id); (void) hipStreamSynchronize(streams[(size_t) r]); }
+                ds41_->prof_ar_ms += (ds41_now_ms() - tar0);
+            }
+        }
+        ds41_->prof_attn_ms += (ds41_now_ms() - ta0);
+
+        // 2c. Attention hc_post + FFN mHC mixes + hc_pre_rmsnorm(attn_pre) + Router Top-6 + Shared Expert (overlapped with MoE DMA!)
+        const double tm0 = ds41_now_ms();
+        double max_router_ms = 0.0, max_fetch_ms = 0.0, max_moegpu_ms = 0.0;
+        double rank_router_ms[2] = { 0.0, 0.0 }, rank_fetch_ms[2] = { 0.0, 0.0 }, rank_moegpu_ms[2] = { 0.0, 0.0 };
+        run_all_ranks([&](int r) {
+            auto & rs = ranks_[(size_t) r];
+            auto & dr = ds41_->ranks[(size_t) r];
+            auto & dl = dr.layers[(size_t) il];
+            hipStream_t st = streams[(size_t) r];
+            (void) hipSetDevice(dr.device_id);
+
+            // Attention hc_post (in-place on d_h_hc!)
+            launch_ds41_hc_post(dr.d_sub_out, dr.d_h_hc, dr.d_post_mix, dr.d_comb_mix, dr.d_h_hc, n_tokens, D, hc, st);
+
+            // FFN mHC mixes: produces ffn_pre (written into d_pre_mix for next layer!), ffn_post, ffn_comb
+            // Note: FFN itself uses attn_pre which is currently in d_pre_next!
+            launch_ds41_hc_mixes_sinkhorn(dr.d_h_hc, (const float *) dl.hc_ffn_fn.ptr,
+                                          (const float *) dl.hc_ffn_scale.ptr, (const float *) dl.hc_ffn_base.ptr,
+                                          dr.d_pre_mix, dr.d_post_mix, dr.d_comb_mix,
+                                          n_tokens, D, hc, (int) cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, st);
+            launch_ds41_hc_pre_rmsnorm(dr.d_h_hc, dr.d_pre_next, (const float *) dl.ffn_norm.ptr,
+                                       dr.d_norm, n_tokens, D, hc, cfg.rms_eps, st);
+            if (!ds41_->imatrix_out_path.empty() && r == 0) {
+                std::vector<float> h_xn((size_t) n_tokens * D);
+                (void) hipMemcpyAsync(h_xn.data(), dr.d_norm, h_xn.size() * sizeof(float), hipMemcpyDeviceToHost, st);
+                (void) hipStreamSynchronize(st);
+                double * gd = ds41_->im_gu.data() + (size_t) il * D;
+                for (int t = 0; t < n_tokens; ++t) {
+                    const float * row = h_xn.data() + (size_t) t * D;
+                    for (int c = 0; c < D; ++c) gd[c] += (double) row[c] * (double) row[c];
+                }
+                ds41_->im_gu_cnt[(size_t) il] += (uint64_t) n_tokens;
+            }
+
+            // Router logits -> sqrt(softplus) + exp_probs_b Top-6 -> copy tiny topk_ids to pinned host!
+            launch_linear(rs.kctx, dl.w_router, dr.d_norm, dr.d_router_log, n_tokens, nullptr, st, false, false, false);
+            int32_t * rtr_ids = (n_tokens > 16) ? dr.d_pf_topk_ids : rs.kctx.moe_topk_ids;
+            float *   rtr_wts = (n_tokens > 16) ? dr.d_pf_topk_wts : rs.kctx.moe_topk_weights;
+            launch_ds41_router_sqrtsoftplus(dr.d_router_log, (const float *) dl.exp_probs_b.ptr,
+                                            rtr_ids, rtr_wts,
+                                            n_tokens, n_exp, top_k, cfg.moe_routed_scale, st);
+            (void) hipMemcpyAsync(dr.h_topk_ids, rtr_ids,
+                                  (size_t) n_tokens * top_k * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+            if (n_tokens > 16) {
+                (void) hipMemcpyAsync(dr.h_topk_weights, rtr_wts,
+                                      (size_t) n_tokens * top_k * sizeof(float), hipMemcpyDeviceToHost, st);
+            }
+            // Persistent router sync event (ZERO hipEventCreate/Destroy in hot loop!)
+            (void) hipEventRecord(dr.ev_router, st);
+
+            // Launch Shared Expert on compute_stream CONCURRENTLY while CPU fetches L1-miss MoE experts!
+            launch_linear(rs.kctx, dl.w_gate_shexp, dr.d_norm, dr.d_shexp_g, n_tokens, nullptr, st, false, false, false);
+            launch_linear(rs.kctx, dl.w_up_shexp,   dr.d_norm, dr.d_shexp_u, n_tokens, nullptr, st, false, false, false);
+            launch_ds41_clamped_swiglu(dr.d_shexp_g, dr.d_shexp_u, dr.d_shexp_g,
+                                       (int64_t) n_tokens * dr.shexp_ff_loc, cfg.swiglu_limit, st);
+            launch_linear(rs.kctx, dl.w_down_shexp, dr.d_shexp_g, dr.d_sub_out, n_tokens, nullptr, st, false, false, false);
+
+            // Wait for router IDs (completes immediately since router ran before shared expert!)
+            const double tr0 = do_prof ? ds41_now_ms() : 0.0;
+            (void) hipEventSynchronize(dr.ev_router);
+            if (do_prof) rank_router_ms[r] = ds41_now_ms() - tr0;
+
+            if (n_tokens <= 16) {
+                run_moe_decode_rank(r, il, do_prof ? &rank_fetch_ms[r] : nullptr, do_prof ? &rank_moegpu_ms[r] : nullptr);
+            } else {
+                // Wave 11E Zero-Stall Overlapped L1/L2 Prefill MoE (T > 16):
+                // 1) Pack ALL active experts' (tids, wts) into ONE pinned H2D transfer per layer (0 pageable stalls!).
+                // 2) Execute ALL L1-resident experts FIRST on compute_stream (0 DMA wait!).
+                // 3) Double-buffer L2 misses in 16-expert batches so PCIe Gen5 H2D overlaps 100% with GPU MoE compute!
+                std::vector<std::vector<std::pair<int32_t, float>>> exp_toks((size_t) n_exp);
+                std::vector<int32_t> active_eids;
+                active_eids.reserve(256);
+                for (int t = 0; t < n_tokens; ++t) {
+                    for (int k = 0; k < top_k; ++k) {
+                        const int32_t eid = dr.h_topk_ids[t * top_k + k];
+                        const float   wt  = dr.h_topk_weights[t * top_k + k];
+                        if (eid >= dr.exp_start && eid < dr.exp_end) {
+                            if (exp_toks[(size_t) eid].empty()) active_eids.push_back(eid);
+                            exp_toks[(size_t) eid].push_back({ t, wt });
+                        }
+                    }
+                }
+                if (!active_eids.empty()) {
+                    // Pack all (tids, wts) contiguously into pinned buffer and issue ONE H2D copy!
+                    std::vector<int> exp_off((size_t) n_exp, 0);
+                    int total_pairs = 0;
+                    for (int32_t eid : active_eids) {
+                        exp_off[(size_t) eid] = total_pairs;
+                        for (const auto & pr : exp_toks[(size_t) eid]) {
+                            dr.h_pf_tids[total_pairs] = pr.first;
+                            dr.h_pf_wts[total_pairs]  = pr.second;
+                            ++total_pairs;
+                        }
+                    }
+                    (void) hipMemcpyAsync(dr.d_pf_tids, dr.h_pf_tids, (size_t) total_pairs * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                    (void) hipMemcpyAsync(dr.d_pf_wts,  dr.h_pf_wts,  (size_t) total_pairs * sizeof(float),   hipMemcpyHostToDevice, st);
+
+                    const WeightLayout elay = dl.exp_is_swiz ? WeightLayout::AMD_TILE16_SWIZ : WeightLayout::GGUF_ROW_MAJOR;
+                    auto run_one_pf_expert = [&](int32_t eid, const MoEExpertPtrs & ep) {
+                        const int m_e = (int) exp_toks[(size_t) eid].size();
+                        const int pof = exp_off[(size_t) eid];
+                        const int32_t * d_tids_e = dr.d_pf_tids + pof;
+                        const float *   d_wts_e  = dr.d_pf_wts  + pof;
+                        launch_ds41_gather_rows(dr.d_norm, d_tids_e, dr.d_pf_x, m_e, D, st);
+
+                        DeviceTensor wg{}, wu{}, wd{};
+                        wg.ptr = ep.gate; wg.type = dl.exp_gate_type; wg.layout = elay; wg.tier = MemoryTier::VRAM; wg.ne[0] = D; wg.ne[1] = d_ff_exp;
+                        wu.ptr = ep.up;   wu.type = dl.exp_up_type;   wu.layout = elay; wu.tier = MemoryTier::VRAM; wu.ne[0] = D; wu.ne[1] = d_ff_exp;
+                        wd.ptr = ep.down; wd.type = dl.exp_down_type; wd.layout = elay; wd.tier = MemoryTier::VRAM; wd.ne[0] = d_ff_exp; wd.ne[1] = D;
+
+                        launch_linear(rs.kctx, wg, dr.d_pf_x, dr.d_pf_g, m_e, nullptr, st, false, false, false);
+                        launch_linear(rs.kctx, wu, dr.d_pf_x, dr.d_pf_u, m_e, nullptr, st, false, true,  false);
+                        launch_ds41_clamped_swiglu(dr.d_pf_g, dr.d_pf_u, dr.d_pf_g, (int64_t) m_e * d_ff_exp, cfg.swiglu_limit, st);
+                        if (!ds41_->imatrix_out_path.empty()) {
+                            std::vector<float> h_sw((size_t) m_e * d_ff_exp);
+                            (void) hipMemcpyAsync(h_sw.data(), dr.d_pf_g, h_sw.size() * sizeof(float), hipMemcpyDeviceToHost, st);
+                            (void) hipStreamSynchronize(st);
+                            double * dd = ds41_->im_dn.data() + ((size_t) il * n_exp + eid) * d_ff_exp;
+                            for (int i = 0; i < m_e; ++i) {
+                                const float * row = h_sw.data() + (size_t) i * d_ff_exp;
+                                for (int c = 0; c < d_ff_exp; ++c) dd[c] += (double) row[c] * (double) row[c];
+                            }
+                            ds41_->im_dn_cnt[(size_t) il * n_exp + eid] += (uint64_t) m_e;
+                        }
+                        launch_linear(rs.kctx, wd, dr.d_pf_g, dr.d_pf_out, m_e, nullptr, st, false, false, false);
+                        launch_ds41_scatter_add_rows(dr.d_pf_out, d_tids_e, d_wts_e, dr.d_sub_out, m_e, D, st);
+                    };
+
+                    if (dr.moe_cache->is_exclusive()) {
+                        std::vector<MoEExpertPtrs> l1_ptrs(active_eids.size());
+                        std::vector<uint8_t>       is_hit(active_eids.size(), 0);
+                        dr.moe_cache->lookup_l1_exclusive(il, active_eids.data(), active_eids.size(), l1_ptrs.data(), is_hit.data());
+                        std::vector<int32_t> miss_eids;
+                        miss_eids.reserve(active_eids.size());
+                        for (size_t i = 0; i < active_eids.size(); ++i) {
+                            if (is_hit[i]) run_one_pf_expert(active_eids[i], l1_ptrs[i]);
+                            else           miss_eids.push_back(active_eids[i]);
+                        }
+                        // Double-buffer L2 misses in 16-expert batches (overlaps PCIe Gen5 H2D with L1 & prev-batch GPU compute!)
+                        const size_t batch_e = 16;
+                        MoEExpertPtrs ptrs[16];
+                        for (size_t off = 0; off < miss_eids.size(); off += batch_e) {
+                            const size_t cnt = std::min(batch_e, miss_eids.size() - off);
+                            if (!dr.moe_cache->fetch_experts(il, miss_eids.data() + off, cnt, st, ptrs, /*skip_freq_inc=*/true)) continue;
+                            for (size_t bi = 0; bi < cnt; ++bi) {
+                                run_one_pf_expert(miss_eids[off + bi], ptrs[bi]);
+                            }
+                        }
+                    } else {
+                        const size_t batch_e = std::max<size_t>(1, std::min<size_t>(24, dr.moe_cache->l1_capacity_for_layer(il)));
+                        std::vector<MoEExpertPtrs> ptrs(batch_e);
+                        for (size_t off = 0; off < active_eids.size(); off += batch_e) {
+                            const size_t cnt = std::min(batch_e, active_eids.size() - off);
+                            if (!dr.moe_cache->fetch_experts(il, active_eids.data() + off, cnt, st, ptrs.data())) continue;
+                            for (size_t bi = 0; bi < cnt; ++bi) {
+                                run_one_pf_expert(active_eids[off + bi], ptrs[bi]);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        if (do_prof) {
+            max_router_ms = std::max(rank_router_ms[0], rank_router_ms[1]);
+            max_fetch_ms  = std::max(rank_fetch_ms[0],  rank_fetch_ms[1]);
+            max_moegpu_ms = std::max(rank_moegpu_ms[0], rank_moegpu_ms[1]);
+            ds41_->prof_router_ms  += max_router_ms;
+            ds41_->prof_fetch_ms   += max_fetch_ms;
+            ds41_->prof_moe_gpu_ms += max_moegpu_ms;
+        }
+
+        // 1 Combined Direct PCIe P2P AllReduce for (MoE Routed + Shared Expert) across TP/EP=2!
+        if (W > 1) {
+            const double tar0 = do_prof ? ds41_now_ms() : 0.0;
+            if (!do_all_reduce_f32(ds41_->ranks[0].d_sub_out, ds41_->ranks[1].d_sub_out,
+                                   (size_t) n_tokens * (size_t) D)) return false;
+            if (do_prof) {
+                for (int r = 0; r < L; ++r) { (void) hipSetDevice(ds41_->ranks[(size_t) r].device_id); (void) hipStreamSynchronize(streams[(size_t) r]); }
+                ds41_->prof_ar_ms += (ds41_now_ms() - tar0);
+            }
+        }
+
+        // FFN hc_post (in-place on d_h_hc! Next layer reads d_pre_mix which already holds ffn_pre!)
+        run_all_ranks([&](int r) {
+            auto & dr = ds41_->ranks[(size_t) r];
+            hipStream_t st = streams[(size_t) r];
+            (void) hipSetDevice(dr.device_id);
+            launch_ds41_hc_post(dr.d_sub_out, dr.d_h_hc, dr.d_post_mix, dr.d_comb_mix, dr.d_h_hc, n_tokens, D, hc, st);
+        });
+        ds41_->prof_moe_ms += (ds41_now_ms() - tm0);
+    }
+
+    // 3. Final hc_pre + output_norm + Sharded LM Head + Argmax (and populate ranks_[0].d_logits!)
+    run_all_ranks([&](int r) {
+        auto & rs = ranks_[(size_t) r];
+        auto & dr = ds41_->ranks[(size_t) r];
+        hipStream_t st = streams[(size_t) r];
+        (void) hipSetDevice(dr.device_id);
+        launch_ds41_hc_pre_rmsnorm(dr.d_h_hc + (int64_t) row_off * hc * D,
+                                   dr.d_pre_mix + (int64_t) row_off * hc,
+                                   (const float *) dr.output_norm.ptr,
+                                   dr.d_norm, n_logit_rows, D, hc, cfg.rms_eps, st);
+        // Compute sharded LM head rows [n_logit_rows, vocab_loc] (chunk <= 16 if compute_all_logits & large T!)
+        for (int off = 0; off < n_logit_rows; off += 16) {
+            const int tc = std::min(16, n_logit_rows - off);
+            launch_linear(rs.kctx, dr.lm_head_shard, dr.d_norm + (int64_t) off * D,
+                          dr.d_logits_loc + (int64_t) off * dr.vocab_loc, tc, nullptr, st, false, false, false);
+        }
+        launch_argmax_f32(dr.d_logits_loc, dr.d_am_id, dr.d_am_val, n_logit_rows, dr.vocab_loc, st);
+        (void) hipMemcpyAsync(dr.h_am_id,  dr.d_am_id,  (size_t) n_logit_rows * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(dr.h_am_val, dr.d_am_val, (size_t) n_logit_rows * sizeof(float),   hipMemcpyDeviceToHost, st);
+        (void) hipStreamSynchronize(st);
+    });
+    } // end else (!use_single_loop)
+
+    // Populate ranks_[0].d_logits when TP=2 so copy_logits_row / sampling / eval_perplexity work seamlessly!
+    if (W > 1 && n_logit_rows <= ds41_->max_verify_T) {
+        auto & rs0 = ranks_[0];
+        auto & dr0 = ds41_->ranks[0];
+        auto & dr1 = ds41_->ranks[1];
+        (void) hipSetDevice(dr0.device_id);
+        hipStream_t st0 = streams[0];
+        (void) hipMemcpy2DAsync(rs0.d_logits, (size_t) vocab * sizeof(float),
+                                dr0.d_logits_loc, (size_t) dr0.vocab_loc * sizeof(float),
+                                (size_t) dr0.vocab_loc * sizeof(float), (size_t) n_logit_rows,
+                                hipMemcpyDeviceToDevice, st0);
+        // P2P copy rank 1's vocab half into ranks_[0].d_logits + vocab_off!
+        for (int row = 0; row < n_logit_rows; ++row) {
+            (void) hipMemcpyPeerAsync(rs0.d_logits + (int64_t) row * vocab + dr1.vocab_off, dr0.device_id,
+                                      dr1.d_logits_loc + (int64_t) row * dr1.vocab_loc, dr1.device_id,
+                                      (size_t) dr1.vocab_loc * sizeof(float), st0);
+        }
+        (void) hipStreamSynchronize(st0);
+    }
+
+    // Merge global argmax across TP ranks
+    out_argmax.resize((size_t) n_logit_rows);
+    for (int i = 0; i < n_logit_rows; ++i) {
+        int32_t best_id = ds41_->ranks[0].h_am_id[i] + (int32_t) ds41_->ranks[0].vocab_off;
+        float   best_v  = ds41_->ranks[0].h_am_val[i];
+        for (int r = 1; r < L; ++r) {
+            if (ds41_->ranks[(size_t) r].h_am_val[i] > best_v) {
+                best_v  = ds41_->ranks[(size_t) r].h_am_val[i];
+                best_id = ds41_->ranks[(size_t) r].h_am_id[i] + (int32_t) ds41_->ranks[(size_t) r].vocab_off;
+            }
+        }
+        out_argmax[(size_t) i] = best_id;
+    }
+
+    // 4. Inject committed context into DSpark window KV ring (deferred during speculative verify!)
+    if (ds41_->dspark.enabled && do_commit) {
+        ds41_dspark_inject(pos, n_tokens, 0);
+        (void) hipSetDevice(ds41_->ranks[ds41_->dspark.owner_rank].device_id);
+        (void) hipStreamSynchronize(mem_.compute_stream(ds41_->dspark.owner_rank));
+    }
+
+    ++ds41_->prof_steps;
+    // Dynamic Hot-Expert Frequency L1 Promotion (after prompt prefill & early/periodic decode checkpoints!)
+    const char * no_hot_l1 = std::getenv("ROCMFPX_NO_HOT_L1");
+    if ((!no_hot_l1 || std::atoi(no_hot_l1) == 0) &&
+        (n_tokens > 16 || ds41_->prof_steps == 6 || ds41_->prof_steps == 20 || (ds41_->prof_steps % 64 == 0))) {
+        const int max_sw = (n_tokens > 16) ? 24 : 8;
+        run_all_ranks([&](int r) {
+            auto & dr = ds41_->ranks[(size_t) r];
+            if (dr.moe_cache && dr.moe_cache->is_exclusive()) {
+                (void) dr.moe_cache->rebalance_l1_hot(max_sw);
+            }
+        });
+    }
+    if (std::getenv("ROCMFPX_PROFILE") && (ds41_->prof_steps % 10 == 0 || n_tokens > 16)) {
+        std::fprintf(stderr, "[PROF ds41 step=%llu T=%d] eng=%.1f attn=%.1f rtr=%.1f fetch=%.1f moegpu=%.1f ar=%.1f moe=%.1f dspk=%.1f",
+                     (unsigned long long) ds41_->prof_steps, n_tokens,
+                     ds41_->prof_engram_ms, ds41_->prof_attn_ms, ds41_->prof_router_ms,
+                     ds41_->prof_fetch_ms, ds41_->prof_moe_gpu_ms, ds41_->prof_ar_ms,
+                     ds41_->prof_moe_ms, ds41_->prof_dspark_ms);
+        for (int r = 0; r < L; ++r) {
+            const auto stc = ds41_->ranks[(size_t) r].moe_cache->stats();
+            std::fprintf(stderr, " | G%d(L1=%llu L2=%llu L3=%llu dma=%.1f io=%.1f)",
+                         ds41_->ranks[(size_t) r].device_id,
+                         (unsigned long long) stc.l1_hits, (unsigned long long) stc.l2_hits, (unsigned long long) stc.l3_misses,
+                         stc.l2_dma_ms, stc.l3_io_ms);
+        }
+        std::fprintf(stderr, "\n");
+    }
+    return true;
+}
+
+// =============================================================================
+// Speculative Verify Commit (Zero-Replay Exact Rollback for Ring KV + Compressor + DSpark!)
+// =============================================================================
+
+bool InferenceEngine::ds41_commit_verify(int pos_start, int n_accepted_total) {
+    if (!ds41_) return false;
+    const ModelConfig & cfg = gguf_.config();
+    const int L        = (int) ds41_->ranks.size();
+    const int n_layers = (int) cfg.n_layer;
+    const int hd       = (int) cfg.head_dim_k;
+    const int win_size = (int) (cfg.sliding_window > 0 ? cfg.sliding_window : 128);
+    const int n_acc    = std::max(1, std::min(n_accepted_total, ds41_->verify_n_tokens));
+
+    for (int r = 0; r < L; ++r) {
+        auto & dr = ds41_->ranks[(size_t) r];
+        hipStream_t st = mem_.compute_stream(r);
+        (void) hipSetDevice(dr.device_id);
+        for (int il = 0; il < n_layers; ++il) {
+            auto & dl = dr.layers[(size_t) il];
+            // Commit ONLY the accepted tokens [0..n_acc-1] into window_ring_f16!
+            launch_ds41_kv_ring_store(dl.verify_kv_buf, dl.window_ring_f16, n_acc, hd, pos_start, win_size, st);
+            // For ratio==2 kv_source_layers, restore pre-verify state and update tail if (pos_start + n_acc) is odd!
+            if (dl.is_kv_source && dl.compress_ratio > 1) {
+                (void) hipMemcpyAsync(dl.comp_kv_state,    dl.snap_comp_kv, hd * sizeof(float), hipMemcpyDeviceToDevice, st);
+                (void) hipMemcpyAsync(dl.comp_score_state, dl.snap_comp_sc, hd * sizeof(float), hipMemcpyDeviceToDevice, st);
+                if (((pos_start + n_acc) & 1) != 0) {
+                    const int tail = n_acc - 1;
+                    (void) hipMemcpyAsync(dl.comp_kv_state,    dl.verify_comp_kv_s + (int64_t) tail * hd, hd * sizeof(float), hipMemcpyDeviceToDevice, st);
+                    (void) hipMemcpyAsync(dl.comp_score_state, dl.verify_comp_sc_s + (int64_t) tail * hd, hd * sizeof(float), hipMemcpyDeviceToDevice, st);
+                }
+            }
+        }
+    }
+    if (ds41_->has_engram && (int) ds41_->engram_comp_hist.size() > pos_start + n_acc) {
+        ds41_->engram_comp_hist.resize((size_t) (pos_start + n_acc));
+    }
+    if (ds41_->dspark.enabled) {
+        ds41_dspark_inject(pos_start, n_acc, 0);
+    }
+    for (int r = 0; r < L; ++r) {
+        (void) hipSetDevice(ds41_->ranks[(size_t) r].device_id);
+        (void) hipStreamSynchronize(mem_.compute_stream(r));
+    }
+    ds41_->verify_mode = false;
+    return true;
+}
+
+// =============================================================================
+// DSpark 3-Layer Parallel Block Drafter (100% Resident on GPU[last], ZERO AllReduce!)
+// =============================================================================
+
+bool InferenceEngine::ds41_dspark_draft(int32_t anchor_tok, int pos_anchor,
+                                        std::vector<int32_t> & out_tokens,
+                                        std::vector<float> & out_probs) {
+    out_tokens.clear();
+    out_probs.clear();
+    if (!ds41_ || !ds41_->dspark.enabled) return false;
+    auto & ds = ds41_->dspark;
+    if (ds.ring_end_pos < 0 || pos_anchor <= 0) return false;
+
+    const double td0 = ds41_now_ms();
+    const ModelConfig & cfg = gguf_.config();
+    const int r       = ds.owner_rank;
+    const int B       = ds.block_size; // 5
+    const int D       = (int) cfg.n_embd;
+    const int hc      = (int) cfg.hc_count;
+    const int n_head  = (int) cfg.n_head;
+    const int hd      = (int) cfg.head_dim_k;
+    const int rd      = (int) cfg.rope_dim;
+    const int q_lora  = (int) cfg.q_lora_rank;
+    const int o_groups = (int) (cfg.o_groups > 0 ? cfg.o_groups : 8);
+    const int o_rank  = (int) (cfg.o_lora_rank > 0 ? cfg.o_lora_rank : 1024);
+    const int64_t vocab = (int64_t) cfg.n_vocab;
+    const float attn_scale = 1.0f / std::sqrt((float) hd);
+
+    auto & rs = ranks_[(size_t) r];
+    auto & dr = ds41_->ranks[(size_t) r];
+    hipStream_t st = mem_.compute_stream(r);
+    (void) hipSetDevice(dr.device_id);
+
+    // 1. Build draft_input_ids = [anchor_tok, noise, noise, noise, noise], embed, expand to 4 mHC copies!
+    int32_t h_ids[8];
+    h_ids[0] = anchor_tok;
+    for (int i = 1; i < B; ++i) h_ids[i] = ds.noise_tok_id;
+    (void) hipMemcpyAsync(ds.d_blk_ids, h_ids, (size_t) B * sizeof(int32_t), hipMemcpyHostToDevice, st);
+    launch_embed_lookup(dr.tok_embd, ds.d_blk_ids, ds.d_embd, B, st);
+    launch_ds41_hc_expand(ds.d_embd, ds.d_h_hc, ds.d_pre_mix, B, D, hc, st);
+
+    // 2. Run all 3 DSpark layers (bidirectional attention over window_ring[..ring_end_pos] + B draft tokens,
+    //    128 preswizzled MXFP4 experts top-3 + 1 Q8_0 shared expert — ZERO AllReduce!)
+    for (int l = 0; l < ds.n_layers; ++l) {
+        auto & dl = ds.layers[(size_t) l];
+        launch_ds41_hc_mixes_sinkhorn(ds.d_h_hc, (const float *) dl.hc_attn_fn.ptr,
+                                      (const float *) dl.hc_attn_scale.ptr, (const float *) dl.hc_attn_base.ptr,
+                                      ds.d_pre_next, ds.d_post_mix, ds.d_comb_mix,
+                                      B, D, hc, (int) cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, st);
+        launch_ds41_hc_pre_rmsnorm(ds.d_h_hc, ds.d_pre_mix, (const float *) dl.attn_norm.ptr,
+                                   ds.d_norm, B, D, hc, cfg.rms_eps, st);
+
+        launch_linear(rs.kctx, dl.w_q_a, ds.d_norm, ds.d_qr, B, nullptr, st, false, false, false);
+        launch_ds41_rmsnorm(ds.d_qr, (const float *) dl.q_a_norm.ptr, ds.d_qr, B, q_lora, cfg.rms_eps, st);
+        launch_linear(rs.kctx, dl.w_q_b, ds.d_qr, ds.d_q, B, nullptr, st, false, false, false);
+        launch_ds41_rope_interleaved(ds.d_q, dr.d_cos_swa, dr.d_sin_swa, B, n_head, hd, rd, pos_anchor, 1, false, st);
+
+        launch_linear(rs.kctx, dl.w_kv, ds.d_norm, ds.d_kv, B, nullptr, st, false, false, false);
+        launch_ds41_rmsnorm(ds.d_kv, (const float *) dl.kv_a_norm.ptr, ds.d_kv, B, hd, cfg.rms_eps, st);
+        launch_ds41_rope_interleaved(ds.d_kv, dr.d_cos_swa, dr.d_sin_swa, B, 1, hd, rd, pos_anchor, 1, false, st);
+
+        // Bidirectional DSpark attention + FUSED inverse interleaved tail RoPE!
+        launch_ds41_sparse_swa_attn(ds.d_q, ds.d_kv, dl.window_ring_f16, nullptr, nullptr,
+                                    (const float *) dl.attn_sinks.ptr, dr.d_cos_swa, dr.d_sin_swa,
+                                    ds.d_attn_o, B, n_head, hd, rd, pos_anchor, ds.window_size, 0,
+                                    attn_scale, /*is_dspark_draft=*/true, ds.ring_end_pos, st);
+
+        const int g_in = (n_head / o_groups) * hd; // 4096
+        launch_ds41_transpose_groups(ds.d_attn_o, dr.d_oa_tmp, B, o_groups, g_in, true, st);
+        for (int g = 0; g < o_groups; ++g) {
+            launch_linear(rs.kctx, dl.w_o_a_groups[(size_t) g],
+                          dr.d_oa_tmp     + (int64_t) g * B * g_in,
+                          dr.d_oa_out_tmp + (int64_t) g * B * o_rank,
+                          B, nullptr, st, false, false, false);
+        }
+        launch_ds41_transpose_groups(dr.d_oa_out_tmp, ds.d_o_a, B, o_groups, o_rank, false, st);
+        launch_linear(rs.kctx, dl.w_o_b, ds.d_o_a, ds.d_sub_out, B, nullptr, st, false, false, false);
+        launch_ds41_hc_post(ds.d_sub_out, ds.d_h_hc, ds.d_post_mix, ds.d_comb_mix, ds.d_h_hc, B, D, hc, st);
+
+        // FFN mHC + Router (128 -> 3) + VRAM-resident MXFP4 Fused MoE + Shared Expert!
+        launch_ds41_hc_mixes_sinkhorn(ds.d_h_hc, (const float *) dl.hc_ffn_fn.ptr,
+                                      (const float *) dl.hc_ffn_scale.ptr, (const float *) dl.hc_ffn_base.ptr,
+                                      ds.d_pre_mix, ds.d_post_mix, ds.d_comb_mix,
+                                      B, D, hc, (int) cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, st);
+        launch_ds41_hc_pre_rmsnorm(ds.d_h_hc, ds.d_pre_next, (const float *) dl.ffn_norm.ptr,
+                                   ds.d_norm, B, D, hc, cfg.rms_eps, st);
+
+        launch_linear(rs.kctx, dl.w_router, ds.d_norm, ds.d_router_log, B, nullptr, st, false, false, false);
+        launch_ds41_router_sqrtsoftplus(ds.d_router_log, (const float *) dl.exp_probs_b.ptr,
+                                        rs.kctx.moe_topk_ids, rs.kctx.moe_topk_weights,
+                                        B, ds.n_expert, ds.n_expert_used, cfg.moe_routed_scale, st);
+        // Zero-host-sync GPU Fused MoE on 128 preswizzled MXFP4 experts!
+        (void) launch_ggml_moe_experts_gpu(rs.kctx, dl.w_gate_exps, dl.w_up_exps, dl.w_down_exps,
+                                           ds.d_norm, ds.d_sub_out, B, ds.n_expert_used, st,
+                                           /*reuse_q8=*/false, /*use_geglu=*/false, cfg.swiglu_limit);
+        // Accumulate Shared Expert directly onto d_sub_out!
+        launch_linear(rs.kctx, dl.w_gate_shexp, ds.d_norm, ds.d_shexp_g, B, nullptr, st, false, false, false);
+        launch_linear(rs.kctx, dl.w_up_shexp,   ds.d_norm, ds.d_shexp_u, B, nullptr, st, false, false, false);
+        launch_ds41_clamped_swiglu(ds.d_shexp_g, ds.d_shexp_u, ds.d_shexp_g, (int64_t) B * (int) cfg.n_ff_exp, cfg.swiglu_limit, st);
+        launch_linear(rs.kctx, dl.w_down_shexp, ds.d_shexp_g, ds.d_sub_out, B, nullptr, st, /*accumulate=*/true, false, false);
+        launch_ds41_hc_post(ds.d_sub_out, ds.d_h_hc, ds.d_post_mix, ds.d_comb_mix, ds.d_h_hc, B, D, hc, st);
+    }
+
+    // 3. Final hc_pre (un-normed -> d_x_final for conf_proj!), out_norm -> shared LM head -> [B, vocab]!
+    launch_ds41_hc_pre(ds.d_h_hc, ds.d_pre_mix, ds.d_x_final, B, D, hc, st);
+    launch_ds41_rmsnorm(ds.d_x_final, (const float *) ds.out_norm.ptr, ds.d_norm, B, D, cfg.rms_eps, st);
+    launch_linear(rs.kctx, dr.lm_head_full, ds.d_norm, ds.d_logits, B, nullptr, st, false, false, false);
+
+    // 4. Autoregressive Markov Refinement + Confidence-Scheduled Truncation over i = 0..B-1!
+    int32_t prev_tok = anchor_tok;
+    float cum_conf = 1.0f;
+    for (int i = 0; i < B; ++i) {
+        float * lrow = ds.d_logits + (int64_t) i * vocab;
+        launch_ds41_dspark_markov_bias_and_conf((const uint16_t *) ds.markov_w1.ptr,
+                                                (const uint16_t *) ds.markov_w2.ptr,
+                                                (const float *) ds.conf_proj.ptr,
+                                                ds.d_x_final + (int64_t) i * D,
+                                                prev_tok, lrow, ds.d_conf_scalar,
+                                                (int) vocab, D, ds.markov_rank, st);
+        launch_argmax_f32(lrow, ds.d_am_id, ds.d_am_val, 1, vocab, st);
+        int32_t nxt = 0;
+        float conf_raw = 0.0f;
+        (void) hipMemcpyAsync(&nxt,      ds.d_am_id,       sizeof(int32_t), hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(&conf_raw, ds.d_conf_scalar, sizeof(float),   hipMemcpyDeviceToHost, st);
+        (void) hipStreamSynchronize(st);
+
+        const float p_conf = 1.0f / (1.0f + std::exp(-conf_raw));
+        cum_conf *= p_conf;
+        // Always propose at least 1 token, then stop early when cumulative confidence falls below threshold!
+        if (i >= 1 && ds.conf_threshold > 0.0f && cum_conf < ds.conf_threshold) {
+            break;
+        }
+        out_tokens.push_back(nxt);
+        out_probs.push_back(p_conf);
+        prev_tok = nxt;
+    }
+
+    ds41_->prof_dspark_ms += (ds41_now_ms() - td0);
+    return !out_tokens.empty();
+}
+
+} // namespace rocmfpx

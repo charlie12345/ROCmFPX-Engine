@@ -7,16 +7,31 @@
 
 namespace rocmfpx {
 
-// Standard GGUF / GGML tensor types including original ROCmFPX & ROCmTrellis formats.
+// Standard GGUF / GGML tensor types including Unsloth Dynamic (UD) & native ROCmFPX / ROCmTrellis formats.
 enum class TensorType : uint32_t {
     F32               = 0,
     F16               = 1,
     Q4_0              = 2,
+    Q4_1              = 3,
+    Q5_0              = 6,
+    Q5_1              = 7,
     Q8_0              = 8,
+    Q2_K              = 10,
+    Q3_K              = 11,
     Q4_K              = 12,
     Q5_K              = 13,
     Q6_K              = 14,
+    IQ2_XXS           = 16,
+    IQ2_XS            = 17,
+    IQ3_XXS           = 18,
+    IQ1_S             = 19,
+    IQ4_NL            = 20,
+    IQ3_S             = 21,
+    IQ2_S             = 22,
+    IQ4_XS            = 23,
+    IQ1_M             = 29,
     BF16              = 30,
+    MXFP4             = 39,
     // ROCmFPX native AMD formats (exact ggml_type IDs 100..117)
     Q4_0_ROCMFP4      = 100,
     Q4_0_ROCMFP4_FAST = 101,
@@ -35,6 +50,7 @@ enum class TensorType : uint32_t {
     Q2_T_ROCMFPX      = 115,
     Q3_T_ROCMFPX      = 116,
     Q4_T_ROCMFPX      = 117,
+    Q1_5_ROCMFPX      = 118, // 1.625 bpw 2D Vector Trellis (13 x u32 = 52B / 256 weights, AMD Tile-16 swizzlable!)
     UNKNOWN           = 0xFFFFFFFFu,
 };
 
@@ -52,11 +68,26 @@ inline TypeTraits get_type_traits(TensorType t) {
         case TensorType::F32:               return { "F32",               1,   4,   false, false, false };
         case TensorType::F16:               return { "F16",               1,   2,   false, false, false };
         case TensorType::BF16:              return { "BF16",              1,   2,   false, false, false };
-        case TensorType::Q4_0:              return { "Q4_0",              32,  18,  false, false, false };
-        case TensorType::Q8_0:              return { "Q8_0",              32,  34,  false, false, false };
-        case TensorType::Q4_K:              return { "Q4_K",              256, 144, false, false, false };
-        case TensorType::Q5_K:              return { "Q5_K",              256, 176, false, false, false };
-        case TensorType::Q6_K:              return { "Q6_K",              256, 210, false, false, false };
+        case TensorType::Q4_0:              return { "Q4_0",              32,  18,  false, false, true  };
+        case TensorType::Q4_1:              return { "Q4_1",              32,  20,  false, false, false };
+        case TensorType::Q5_0:              return { "Q5_0",              32,  22,  false, false, false };
+        case TensorType::Q5_1:              return { "Q5_1",              32,  24,  false, false, false };
+        case TensorType::Q8_0:              return { "Q8_0",              32,  34,  false, false, true  };
+        case TensorType::Q2_K:              return { "Q2_K",              256, 84,  false, false, false };
+        case TensorType::Q3_K:              return { "Q3_K",              256, 110, false, false, false };
+        case TensorType::Q4_K:              return { "Q4_K",              256, 144, false, false, true  };
+        case TensorType::Q5_K:              return { "Q5_K",              256, 176, false, false, true  };
+        case TensorType::Q6_K:              return { "Q6_K",              256, 210, false, false, true  };
+        case TensorType::IQ2_XXS:           return { "IQ2_XXS",           256, 66,  false, false, false };
+        case TensorType::IQ2_XS:            return { "IQ2_XS",            256, 74,  false, false, false };
+        case TensorType::IQ3_XXS:           return { "IQ3_XXS",           256, 98,  false, false, false };
+        case TensorType::IQ1_S:             return { "IQ1_S",             256, 50,  false, false, false };
+        case TensorType::IQ4_NL:            return { "IQ4_NL",            32,  18,  false, false, true  };
+        case TensorType::IQ3_S:             return { "IQ3_S",             256, 110, false, false, false };
+        case TensorType::IQ2_S:             return { "IQ2_S",             256, 82,  false, false, false };
+        case TensorType::IQ4_XS:            return { "IQ4_XS",            256, 136, false, false, false };
+        case TensorType::IQ1_M:             return { "IQ1_M",             256, 56,  false, false, false };
+        case TensorType::MXFP4:             return { "MXFP4",             32,  17,  false, false, true  };
         case TensorType::Q4_0_ROCMFP4:      return { "Q4_0_ROCMFP4",      32,  18,  true,  false, true  };
         case TensorType::Q4_0_ROCMFP4_FAST: return { "Q4_0_ROCMFP4_FAST", 32,  17,  true,  false, true  };
         case TensorType::Q2_0_ROCMFPX:      return { "Q2_0_ROCMFPX",      32,  10,  true,  false, true  };
@@ -72,8 +103,41 @@ inline TypeTraits get_type_traits(TensorType t) {
         case TensorType::Q2_T_ROCMFPX:      return { "Q2_T_ROCMFPX",      256, 68,  true,  true,  true  };
         case TensorType::Q3_T_ROCMFPX:      return { "Q3_T_ROCMFPX",      256, 100, true,  true,  true  };
         case TensorType::Q4_T_ROCMFPX:      return { "Q4_T_ROCMFPX",      256, 132, true,  true,  true  };
+        case TensorType::Q1_5_ROCMFPX:      return { "Q1_5_ROCMFPX",      256, 52,  true,  true,  true  };
         default:                            return { "UNKNOWN",           1,   1,   false, false, false };
     }
+}
+
+inline bool is_ggml_ext_quant(TensorType t) {
+    switch (t) {
+        case TensorType::Q4_0:
+        case TensorType::Q2_K:
+        case TensorType::Q3_K:
+        case TensorType::Q4_K:
+        case TensorType::Q5_K:
+        case TensorType::IQ2_XXS:
+        case TensorType::IQ2_XS:
+        case TensorType::IQ3_XXS:
+        case TensorType::IQ1_S:
+        case TensorType::IQ4_NL:
+        case TensorType::IQ3_S:
+        case TensorType::IQ2_S:
+        case TensorType::IQ4_XS:
+        case TensorType::IQ1_M:
+        case TensorType::MXFP4:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool is_ggml_swiz_quant(TensorType t) {
+    return t == TensorType::MXFP4 || t == TensorType::Q4_0 || t == TensorType::IQ4_NL ||
+           t == TensorType::Q4_K  || t == TensorType::Q5_K;
+}
+
+inline bool is_ggml_moe_quant(TensorType t) {
+    return is_ggml_ext_quant(t) || t == TensorType::Q6_K || t == TensorType::Q8_0;
 }
 
 inline size_t row_nbytes(TensorType t, int64_t ne0) {
@@ -88,6 +152,9 @@ static constexpr uint32_t TRELLIS_MASK    = (1u << TRELLIS_L) - 1u;
 static constexpr uint32_t TRELLIS_MUL_C   = 0x625F3B4Fu;
 static constexpr uint32_t TRELLIS_MUL_LO  = 0x005F3B4Fu;
 static constexpr uint32_t TRELLIS_MUL_HI  = 0x62u;
+static constexpr uint32_t TRELLIS_MUL_C2  = 0x9E3779B1u;
+static constexpr uint32_t TRELLIS_MUL2_LO = 0x003779B1u;
+static constexpr uint32_t TRELLIS_MUL2_HI = 0x9Eu;
 
 // Q2_0_ROCME8 2.25 bpw 8D spherical/E8 magnitude table (MIT, Carlo Pasquale).
 static constexpr float ROCME8_SCALE_SHIFT = 0.0625f;
@@ -214,6 +281,12 @@ inline float ue4m3_to_f32_host(uint8_t x) {
 
 inline int8_t trellis_decode_i8_host(uint32_t state14) {
     const uint32_t u = (state14 & TRELLIS_MASK) * TRELLIS_MUL_C;
+    const uint32_t bs = (u & 0xFFu) + ((u >> 8) & 0xFFu) + ((u >> 16) & 0xFFu) + ((u >> 24) & 0xFFu);
+    return (int8_t) ((int32_t) ((bs + 3u) >> 2) - 128);
+}
+
+inline int8_t trellis_decode_i8_c2_host(uint32_t state14) {
+    const uint32_t u = (state14 & TRELLIS_MASK) * TRELLIS_MUL_C2;
     const uint32_t bs = (u & 0xFFu) + ((u >> 8) & 0xFFu) + ((u >> 16) & 0xFFu) + ((u >> 24) & 0xFFu);
     return (int8_t) ((int32_t) ((bs + 3u) >> 2) - 128);
 }

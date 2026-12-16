@@ -3,11 +3,16 @@
 #include "rocmfpx/memory.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <unordered_set>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace rocmfpx {
 
@@ -289,6 +294,1124 @@ void SsdRowCache::get_rows_batch(const uint64_t * row_ids, size_t n, const void 
     }
 }
 
+// =============================================================================
+// Wave 11B: 3-Tier MoEExpertCache (L1 VRAM -> L2 Bounded Host RAM -> L3 O_DIRECT NVMe)
+// =============================================================================
+
+MoEExpertCache::~MoEExpertCache() {
+    destroy();
+}
+
+void MoEExpertCache::stop_io_pool() {
+    if (!workers_.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(pool_mtx_);
+            stop_flag_ = true;
+            ++cur_gen_;
+        }
+        pool_cv_.notify_all();
+        for (auto & th : workers_) {
+            if (th.joinable()) th.join();
+        }
+        workers_.clear();
+        stop_flag_ = false;
+    }
+}
+
+void MoEExpertCache::read_proj_l3(int layer_id, int32_t expert_id, int proj, uint8_t * dst,
+                                  uint8_t * aligned_bounce, size_t bounce_cap) const {
+    const auto & b = layers_[(size_t) layer_id];
+    const size_t len = b.exp_bytes[proj];
+    if (len == 0) return;
+    const uint64_t abs_off = b.base_off[proj] + (uint64_t) (uint32_t) expert_id * (uint64_t) len;
+    if (b.direct_io[proj] && aligned_bounce && len + 8192 <= bounce_cap) {
+        const uint64_t al_off = abs_off & ~4095ULL;
+        const size_t   lead   = (size_t) (abs_off - al_off);
+        const size_t   al_len = (lead + len + 4095ULL) & ~4095ULL;
+        size_t done = 0;
+        while (done < al_len && done < lead + len) {
+            const ssize_t r = fpx::pread_some(b.fd[proj], aligned_bounce + done, al_len - done, (int64_t) (al_off + done));
+            if (r <= 0) break;
+            done += (size_t) r;
+        }
+        std::memcpy(dst, aligned_bounce + lead, len);
+    } else {
+        size_t done = 0;
+        while (done < len) {
+            const ssize_t r = fpx::pread_some(b.fd[proj], dst + done, len - done, (int64_t) (abs_off + done));
+            if (r <= 0) break;
+            done += (size_t) r;
+        }
+    }
+}
+
+void MoEExpertCache::start_io_pool(int n_threads) {
+    stop_io_pool();
+    if (n_threads <= 0) return;
+    size_t max_proj = 0;
+    for (const auto & l : layers_) {
+        for (int p = 0; p < 3; ++p) max_proj = std::max(max_proj, l.exp_bytes[p]);
+    }
+    const size_t bounce_cap = ((max_proj + 8192ULL + 4095ULL) & ~4095ULL);
+
+    workers_.reserve((size_t) n_threads);
+    for (int tw = 0; tw < n_threads; ++tw) {
+        workers_.emplace_back([this, bounce_cap]() {
+            uint8_t * bounce = (uint8_t *) fpx::aligned_alloc_bytes(4096, std::max<size_t>(4096, bounce_cap));
+            uint64_t seen_gen = 0;
+            for (;;) {
+                const IoTask * tasks = nullptr;
+                size_t cnt = 0;
+                {
+                    std::unique_lock<std::mutex> lk(pool_mtx_);
+                    pool_cv_.wait(lk, [&]() { return stop_flag_ || cur_gen_ != seen_gen; });
+                    if (stop_flag_) break;
+                    seen_gen = cur_gen_;
+                    tasks = cur_tasks_;
+                    cnt   = cur_count_;
+                }
+                for (;;) {
+                    const size_t j = cur_next_.fetch_add(1, std::memory_order_relaxed);
+                    if (j >= cnt) break;
+                    const IoTask & t = tasks[j];
+                    if (t.kind == 1) {
+                        // Per-projection parallel O_DIRECT NVMe read (3x QD per cold expert miss!)
+                        // Writes to cached DDR5 L2 slot (when admitted) and mirrors write-only to H2D staging while L3-cache-hot!
+                        // CPU NEVER reads from hipHostMalloc pinned staging (avoids ROCm WC uncached read penalty!).
+                        read_proj_l3(t.layer_id, t.expert_id, t.proj, t.dst, bounce, bounce_cap);
+                        if (t.dst_stage) {
+                            std::memcpy(t.dst_stage, t.dst, t.nbytes);
+                        }
+                    } else {
+                        // Parallel DDR5 memcpy (cached L2 RAM -> write-only H2D pinned staging)
+                        std::memcpy(t.dst, t.src, t.nbytes);
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(pool_mtx_);
+                    if (--active_cnt_ == 0) {
+                        pool_done_cv_.notify_one();
+                    }
+                }
+            }
+            fpx::aligned_free_bytes(bounce);
+        });
+    }
+}
+
+void MoEExpertCache::dispatch_io_tasks(const std::vector<IoTask> & tasks) {
+    if (tasks.empty()) return;
+    if (tasks.size() == 1 && tasks[0].kind != 1) {
+        std::memcpy(tasks[0].dst, tasks[0].src, tasks[0].nbytes);
+        return;
+    }
+    if (workers_.empty()) {
+        for (const auto & t : tasks) {
+            if (t.kind == 1) read_proj_l3(t.layer_id, t.expert_id, t.proj, t.dst, nullptr, 0);
+            else             std::memcpy(t.dst, t.src, t.nbytes);
+        }
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(pool_mtx_);
+        cur_tasks_  = tasks.data();
+        cur_count_  = tasks.size();
+        cur_next_.store(0, std::memory_order_relaxed);
+        active_cnt_ = (int) workers_.size();
+        ++cur_gen_;
+    }
+    pool_cv_.notify_all();
+    {
+        std::unique_lock<std::mutex> lk(pool_mtx_);
+        pool_done_cv_.wait(lk, [&]() { return active_cnt_ == 0; });
+    }
+}
+
+bool MoEExpertCache::init(int device_id,
+                          const std::vector<MoEExpertBacking> & layers,
+                          size_t vram_l1_bytes,
+                          size_t ram_l2_bytes,
+                          size_t staging_slots,
+                          int n_io_threads) {
+    destroy();
+    device_id_ = device_id;
+    layers_    = layers;
+    if (layers_.empty()) return false;
+
+    const size_t n_layers = layers_.size();
+    std::vector<size_t> layer_slot_b(n_layers, 0);
+    size_t max_slot = 0;
+    double sum_slot = 0.0;
+    for (size_t l = 0; l < n_layers; ++l) {
+        const size_t t = ((layers_[l].exp_bytes[0] + 63ULL) & ~63ULL) +
+                         ((layers_[l].exp_bytes[1] + 63ULL) & ~63ULL) +
+                         ((layers_[l].exp_bytes[2] + 63ULL) & ~63ULL);
+        layer_slot_b[l] = (t + 4095ULL) & ~4095ULL;
+        max_slot = std::max(max_slot, layer_slot_b[l]);
+        sum_slot += (double) layer_slot_b[l];
+    }
+    if (max_slot == 0) return false;
+    max_slot_bytes_ = max_slot;
+
+    // Use exact per-layer compact packing when budget accommodates >= 8 experts/layer (eliminates mixed-UD waste!).
+    // Otherwise (tiny test budgets) use a single shared partition across layers.
+    per_layer_mode_ = (n_layers > 1) && (vram_l1_bytes / max_slot >= n_layers * 8ULL);
+    const size_t n_parts = per_layer_mode_ ? n_layers : 1ULL;
+    parts_.assign(n_parts, Partition{});
+
+    size_t total_l1_bytes = 0, total_l2_bytes = 0;
+    size_t total_l1_slots = 0, total_l2_slots = 0;
+    size_t min_l1_part    = SIZE_MAX;
+
+    if (!per_layer_mode_) {
+        parts_[0].slot_bytes   = max_slot;
+        parts_[0].l1_max_slots = vram_l1_bytes / max_slot;
+        parts_[0].l2_max_slots = ram_l2_bytes  / max_slot;
+        if (parts_[0].l1_max_slots == 0) return false;
+        total_l1_slots = parts_[0].l1_max_slots;
+        total_l2_slots = parts_[0].l2_max_slots;
+        total_l1_bytes = total_l1_slots * max_slot;
+        total_l2_bytes = total_l2_slots * max_slot;
+        min_l1_part    = total_l1_slots;
+    } else {
+        for (size_t l = 0; l < n_layers; ++l) {
+            const double w = (double) layer_slot_b[l] / sum_slot;
+            parts_[l].slot_bytes   = layer_slot_b[l];
+            parts_[l].l1_max_slots = std::max<size_t>(1, (size_t) ((double) vram_l1_bytes * w) / layer_slot_b[l]);
+            parts_[l].l2_max_slots = (ram_l2_bytes > 0) ? ((size_t) ((double) ram_l2_bytes * w) / layer_slot_b[l]) : 0;
+            total_l1_slots += parts_[l].l1_max_slots;
+            total_l2_slots += parts_[l].l2_max_slots;
+            total_l1_bytes += parts_[l].l1_max_slots * layer_slot_b[l];
+            total_l2_bytes += parts_[l].l2_max_slots * layer_slot_b[l];
+            min_l1_part = std::min(min_l1_part, parts_[l].l1_max_slots);
+        }
+    }
+
+    stage_slots_ = std::max<size_t>(1, std::min(staging_slots, min_l1_part));
+
+    if (hipSetDevice(device_id_) != hipSuccess) return false;
+    if (hipMalloc(&vram_l1_pool_, total_l1_bytes) != hipSuccess) {
+        vram_l1_pool_ = nullptr;
+        destroy();
+        return false;
+    }
+    for (int b = 0; b < 2; ++b) {
+        if (hipHostMalloc(&stage_pinned_[b], stage_slots_ * max_slot_bytes_, hipHostMallocDefault) != hipSuccess) {
+            stage_pinned_[b] = nullptr;
+            destroy();
+            return false;
+        }
+        bank_busy_[b] = false;
+    }
+    cur_bank_ = 0;
+    if (total_l2_bytes > 0) {
+        // Bounded normal aligned host RAM (NEVER mlocked, NEVER hipHostRegistered -> desktop-safe!)
+        ram_l2_pool_ = (uint8_t *) fpx::aligned_alloc_bytes(4096, total_l2_bytes);
+        if (!ram_l2_pool_) {
+            destroy();
+            return false;
+        }
+    }
+    if (hipStreamCreateWithFlags(&dma_stream_, hipStreamNonBlocking) != hipSuccess ||
+        hipEventCreateWithFlags(&comp_event_, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&bank_event_[0], hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&bank_event_[1], hipEventDisableTiming) != hipSuccess) {
+        destroy();
+        return false;
+    }
+
+    size_t v_off = 0, r_off = 0;
+    for (auto & pt : parts_) {
+        pt.vram_base = vram_l1_pool_ + v_off;
+        v_off += pt.l1_max_slots * pt.slot_bytes;
+        pt.l1_idx.reserve(pt.l1_max_slots * 2 + 8);
+        pt.freq.reserve(512);
+        if (pt.l2_max_slots > 0 && ram_l2_pool_) {
+            pt.ram_base = ram_l2_pool_ + r_off;
+            r_off += pt.l2_max_slots * pt.slot_bytes;
+            pt.l2_idx.reserve(pt.l2_max_slots * 2 + 8);
+        }
+    }
+
+    stats_ = MoEExpertCacheStats{};
+    stats_.l1_capacity_slots = total_l1_slots;
+    stats_.l2_capacity_slots = total_l2_slots;
+    stats_.slot_bytes        = total_l1_bytes / std::max<size_t>(1, total_l1_slots);
+
+    const int hw = (int) std::thread::hardware_concurrency();
+    const int n_thr = (n_io_threads > 0) ? n_io_threads : std::min(16, std::max(4, hw > 0 ? hw : 8));
+    start_io_pool(n_thr);
+    return true;
+}
+
+void MoEExpertCache::destroy() {
+    stop_io_pool();
+    (void) hipSetDevice(device_id_);
+    if (dma_stream_) { (void) hipStreamSynchronize(dma_stream_); }
+    for (int b = 0; b < 2; ++b) {
+        if (bank_event_[b])       { (void) hipEventDestroy(bank_event_[b]);       bank_event_[b] = nullptr; }
+        if (ring_comp_ev_[b])     { (void) hipEventDestroy(ring_comp_ev_[b]);     ring_comp_ev_[b] = nullptr; }
+        if (stage_pinned_[b])     { (void) hipHostFree(stage_pinned_[b]);         stage_pinned_[b] = nullptr; }
+        if (vram_stream_ring_[b]) { (void) hipFree(vram_stream_ring_[b]);         vram_stream_ring_[b] = nullptr; }
+        bank_busy_[b]      = false;
+        ring_comp_armed_[b] = false;
+    }
+    last_ring_bank_ = -1;
+    exclusive_mode_ = false;
+    excl_l1_ptr_.clear();
+    excl_l2_ptr_.clear();
+    excl_freq_.clear();
+    excl_l1_used_.clear();
+    excl_l2_used_.clear();
+    if (swap_bounce_) {
+        fpx::aligned_free_bytes(swap_bounce_);
+        swap_bounce_ = nullptr;
+    }
+    if (comp_event_) { (void) hipEventDestroy(comp_event_);  comp_event_ = nullptr; }
+    if (dma_stream_) { (void) hipStreamDestroy(dma_stream_); dma_stream_ = nullptr; }
+    if (vram_l1_pool_) {
+        (void) hipFree(vram_l1_pool_);
+        vram_l1_pool_ = nullptr;
+    }
+    if (ram_l2_pool_) {
+        fpx::aligned_free_bytes(ram_l2_pool_);
+        ram_l2_pool_ = nullptr;
+    }
+    parts_.clear();
+    cur_bank_ = 0;
+}
+
+void MoEExpertCache::reset_stats() {
+    const size_t l1c = stats_.l1_capacity_slots;
+    const size_t l2c = stats_.l2_capacity_slots;
+    const size_t sb  = stats_.slot_bytes;
+    stats_ = MoEExpertCacheStats{};
+    stats_.l1_capacity_slots = l1c;
+    stats_.l2_capacity_slots = l2c;
+    stats_.slot_bytes        = sb;
+}
+
+bool MoEExpertCache::fetch_experts(int layer_id,
+                                   const int32_t * expert_ids,
+                                   size_t n_experts,
+                                   hipStream_t compute_stream,
+                                   MoEExpertPtrs * out_ptrs,
+                                   bool skip_freq_inc) {
+    if (n_experts == 0) return true;
+    if (layer_id < 0 || (size_t) layer_id >= layers_.size()) return false;
+    const auto & b = layers_[(size_t) layer_id];
+    const size_t off1 = (b.exp_bytes[0] + 63ULL) & ~63ULL;
+    const size_t off2 = off1 + ((b.exp_bytes[1] + 63ULL) & ~63ULL);
+    const size_t tot_bytes = off2 + ((b.exp_bytes[2] + 63ULL) & ~63ULL);
+
+    // Wave 11C Fast Path: Zero-Duplication Exclusive Tiering (O(1) flat-array lookup + double-buffered ring!)
+    if (exclusive_mode_) {
+        const auto & l1_row = excl_l1_ptr_[(size_t) layer_id];
+        const auto & l2_row = excl_l2_ptr_[(size_t) layer_id];
+        auto & freq_row     = excl_freq_[(size_t) layer_id];
+        uint8_t * resolved_base[64];
+        std::vector<uint8_t *> resolved_vec;
+        uint8_t ** res_ptr = (n_experts <= 64) ? resolved_base : (resolved_vec.assign(n_experts, nullptr), resolved_vec.data());
+
+        int32_t uniq_miss[64];
+        size_t  n_miss = 0;
+        uint8_t miss_idx_for_i[64];
+
+        for (size_t i = 0; i < n_experts; ++i) {
+            const int32_t eid = expert_ids[i];
+            if (!skip_freq_inc && eid >= 0 && eid < excl_n_experts_) {
+                ++freq_row[(size_t) eid];
+            }
+            uint8_t * p1 = (eid >= 0 && eid < excl_n_experts_) ? l1_row[(size_t) eid] : nullptr;
+            if (p1) {
+                ++stats_.l1_hits;
+                res_ptr[i] = p1;
+            } else {
+                res_ptr[i] = nullptr;
+                size_t found = n_miss;
+                for (size_t u = 0; u < n_miss; ++u) {
+                    if (uniq_miss[u] == eid) { found = u; break; }
+                }
+                if (found == n_miss) {
+                    if (n_miss >= excl_ring_slots_) return false;
+                    uniq_miss[n_miss++] = eid;
+                }
+                if (i < 64) miss_idx_for_i[i] = (uint8_t) found;
+            }
+        }
+
+        if (n_miss > 0) {
+            (void) hipSetDevice(device_id_);
+            // Mark previous layer's ring bank as done on compute_stream (FIFO after prev layer MoE!)
+            if (compute_stream && last_ring_bank_ >= 0) {
+                (void) hipEventRecord(ring_comp_ev_[last_ring_bank_], compute_stream);
+                ring_comp_armed_[last_ring_bank_] = true;
+            }
+            const int bank = cur_bank_;
+            cur_bank_ ^= 1;
+            if (bank_busy_[bank]) {
+                (void) hipEventSynchronize(bank_event_[bank]);
+                bank_busy_[bank] = false;
+            }
+            if (compute_stream && ring_comp_armed_[bank]) {
+                (void) hipStreamWaitEvent(dma_stream_, ring_comp_ev_[bank], 0);
+                ring_comp_armed_[bank] = false;
+            }
+
+            uint8_t * stage_base = stage_pinned_[bank];
+            uint8_t * ring_base  = vram_stream_ring_[bank];
+            std::vector<IoTask> l3_tasks;
+            struct DirectH2D { uint8_t * dst; const uint8_t * src; size_t nbytes; };
+            std::vector<DirectH2D> l2_copies;
+            std::vector<DirectH2D> l3_copies;
+            l2_copies.reserve(n_miss);
+            l3_copies.reserve(n_miss);
+
+            for (size_t m = 0; m < n_miss; ++m) {
+                const int32_t eid = uniq_miss[m];
+                uint8_t * dst_ring = ring_base + m * max_slot_bytes_;
+                uint8_t * p2 = (eid >= 0 && eid < excl_n_experts_) ? l2_row[(size_t) eid] : nullptr;
+                if (p2) {
+                    ++stats_.l2_hits;
+                    stats_.l2_to_l1_bytes += tot_bytes;
+                    // Wave 11C Zero-Copy Direct H2D from pageable DDR5 RAM -> VRAM (85+ GB/s agg across 2x R9700, 0 CPU memcpy!)
+                    l2_copies.push_back({ dst_ring, p2, tot_bytes });
+                } else {
+                    ++stats_.l3_misses;
+                    stats_.l3_nvme_bytes  += tot_bytes;
+                    stats_.l2_to_l1_bytes += tot_bytes;
+                    uint8_t * dst_stage = stage_base + m * max_slot_bytes_;
+                    const size_t p_offs[3] = { 0, off1, off2 };
+                    for (int p = 0; p < 3; ++p) {
+                        if (b.exp_bytes[p] > 0) {
+                            l3_tasks.push_back({ 1, layer_id, eid, p, nullptr, dst_stage + p_offs[p], nullptr, b.exp_bytes[p] });
+                        }
+                    }
+                    l3_copies.push_back({ dst_ring, dst_stage, tot_bytes });
+                }
+            }
+
+            // 1. Launch direct zero-copy PCIe Gen5 H2D for all L2 RAM hits FIRST (ZERO CPU memcpy, ZERO WC staging!)
+            if (!l2_copies.empty()) {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (const auto & cp : l2_copies) {
+                    (void) hipMemcpyAsync(cp.dst, cp.src, cp.nbytes, hipMemcpyHostToDevice, dma_stream_);
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                stats_.l2_dma_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            }
+
+            // 2. Only read NVMe via O_DIRECT + stage_pinned_ for true L3 misses!
+            if (!l3_tasks.empty()) {
+                const auto t0 = std::chrono::steady_clock::now();
+                dispatch_io_tasks(l3_tasks);
+                const auto t1 = std::chrono::steady_clock::now();
+                stats_.l3_io_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                for (const auto & cp : l3_copies) {
+                    (void) hipMemcpyAsync(cp.dst, cp.src, cp.nbytes, hipMemcpyHostToDevice, dma_stream_);
+                }
+            }
+
+            (void) hipEventRecord(bank_event_[bank], dma_stream_);
+            bank_busy_[bank] = true;
+            last_ring_bank_  = bank;
+
+            if (compute_stream) {
+                (void) hipStreamWaitEvent(compute_stream, bank_event_[bank], 0);
+            } else {
+                (void) hipEventSynchronize(bank_event_[bank]);
+                bank_busy_[bank] = false;
+            }
+
+            for (size_t i = 0; i < n_experts; ++i) {
+                if (!res_ptr[i]) {
+                    size_t m = 0;
+                    if (i < 64) {
+                        m = miss_idx_for_i[i];
+                    } else {
+                        for (size_t u = 0; u < n_miss; ++u) {
+                            if (uniq_miss[u] == expert_ids[i]) { m = u; break; }
+                        }
+                    }
+                    res_ptr[i] = ring_base + m * max_slot_bytes_;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < n_experts; ++i) {
+            uint8_t * base = res_ptr[i];
+            out_ptrs[i].gate = base;
+            out_ptrs[i].up   = base + off1;
+            out_ptrs[i].down = base + off2;
+        }
+        return true;
+    }
+
+    auto & pt = parts_[per_layer_mode_ ? (size_t) layer_id : 0ULL];
+
+    auto get_freq = [&](uint64_t key) -> uint16_t {
+        auto it = pt.freq.find(key);
+        return (it != pt.freq.end()) ? it->second : (uint16_t) 0;
+    };
+
+    // Update scan-resistant TinyLFU frequency counters (with periodic halving for smooth topic adaptation).
+    pt.access_clock += n_experts;
+    if (pt.access_clock >= 16384ULL) {
+        pt.access_clock = 0;
+        for (auto & kv : pt.freq) kv.second = (uint16_t) (kv.second >> 1);
+    }
+
+    // Phase 1: Deduplicate requested experts, update freq, and pin all L1 hits to front of l1_lru BEFORE any eviction!
+    std::vector<int32_t> uniq_miss;
+    uniq_miss.reserve(n_experts);
+    std::vector<uint8_t *> resolved_base(n_experts, nullptr);
+    std::unordered_map<int32_t, size_t> miss_pos;
+    std::unordered_map<uint64_t, uint8_t> batch_keys;
+    miss_pos.reserve(n_experts * 2);
+    batch_keys.reserve(n_experts * 2);
+
+    size_t uniq_l1_hits = 0;
+    for (size_t i = 0; i < n_experts; ++i) {
+        const int32_t eid  = expert_ids[i];
+        const uint64_t key = make_key(layer_id, eid);
+        uint16_t & f = pt.freq[key];
+        if (f < 65535u) ++f;
+        batch_keys[key] = 1;
+
+        auto it1 = pt.l1_idx.find(key);
+        if (it1 != pt.l1_idx.end()) {
+            ++stats_.l1_hits;
+            pt.l1_lru.splice(pt.l1_lru.begin(), pt.l1_lru, it1->second);
+            resolved_base[i] = pt.vram_base + it1->second->slot * pt.slot_bytes;
+            if (batch_keys[key] == 1) { batch_keys[key] = 2; ++uniq_l1_hits; }
+        } else {
+            if (miss_pos.find(eid) == miss_pos.end()) {
+                miss_pos[eid] = uniq_miss.size();
+                uniq_miss.push_back(eid);
+            }
+        }
+    }
+
+    // Helper: pick minimum-frequency victim among bottom `window` entries of an LRU list (skipping protected keys).
+    auto pick_victim = [&](std::list<LruEntry> & lru, size_t window, bool skip_batch) -> std::list<LruEntry>::iterator {
+        auto it = std::prev(lru.end());
+        auto best = lru.end();
+        uint16_t best_f = UINT16_MAX;
+        size_t scanned = 0;
+        for (;;) {
+            if (!skip_batch || batch_keys.find(it->key) == batch_keys.end()) {
+                const uint16_t fv = get_freq(it->key);
+                if (best == lru.end() || fv < best_f) {
+                    best = it;
+                    best_f = fv;
+                    if (fv <= 1) break; // Coldest possible one-hit tail slot — stop immediately!
+                }
+                if (++scanned >= window) break;
+            }
+            if (it == lru.begin()) break;
+            --it;
+        }
+        return best;
+    };
+
+    // Helper: pick L2 victim among bottom `window` entries — L1-RESIDENT-FIRST RECLAMATION (Zero-D2H)!
+    // Reclaims redundant L2 copies of permanently-hot L1 experts (freq >= 4) FIRST to unlock near-exclusive
+    // L1+L2 capacity (~94 GiB unique) with ZERO PCIe D2H and ZERO CPU-GPU sync stalls!
+    auto pick_l2_victim = [&](size_t window, const std::unordered_set<uint64_t> & skip_keys,
+                              bool & out_is_l1_dup) -> std::list<LruEntry>::iterator {
+        out_is_l1_dup = false;
+        if (pt.l2_lru.empty()) return pt.l2_lru.end();
+        auto it = std::prev(pt.l2_lru.end());
+        auto best_non_dup = pt.l2_lru.end();
+        uint16_t best_f = UINT16_MAX;
+        size_t scanned = 0;
+        for (;;) {
+            if (batch_keys.find(it->key) == batch_keys.end() && skip_keys.find(it->key) == skip_keys.end()) {
+                const uint16_t fv = get_freq(it->key);
+                // Priority 1: Permanently-hot expert already pinned in L1 VRAM -> reclaim redundant L2 slot (ZERO D2H!)
+                if (fv >= 4 && pt.l1_idx.find(it->key) != pt.l1_idx.end()) {
+                    out_is_l1_dup = true;
+                    return it;
+                }
+                if (best_non_dup == pt.l2_lru.end() || fv < best_f) {
+                    best_non_dup = it;
+                    best_f = fv;
+                }
+                if (++scanned >= window) break;
+            }
+            if (it == pt.l2_lru.begin()) break;
+            --it;
+        }
+        return best_non_dup;
+    };
+
+    // Phase 2: Resolve all unique L1 misses with Zero-WC-Read, Zero-D2H, W-TinyLFU + 3x Parallel O_DIRECT!
+    int last_dma_bank = -1;
+    std::vector<uint64_t> demote_l1_tail; // Newly loaded cold scans demoted to L1 tail after batch completes
+
+    if (!uniq_miss.empty()) {
+        if (uniq_l1_hits + uniq_miss.size() > pt.l1_max_slots) return false;
+        (void) hipSetDevice(device_id_);
+
+        // Process L2 hits BEFORE L3 misses so L3 insertions never evict an unread L2 hit in multi-chunk batches.
+        if (pt.l2_max_slots > 0 && uniq_miss.size() > 1) {
+            std::stable_partition(uniq_miss.begin(), uniq_miss.end(), [&](int32_t eid) {
+                return pt.l2_idx.find(make_key(layer_id, eid)) != pt.l2_idx.end();
+            });
+            for (size_t i = 0; i < uniq_miss.size(); ++i) miss_pos[uniq_miss[i]] = i;
+        }
+
+        std::vector<uint8_t *> miss_l1_ptrs(uniq_miss.size(), nullptr);
+
+        // Wait until compute_stream finishes any prior work reading L1 victim slots before H2D overwrites L1!
+        if (compute_stream) {
+            (void) hipEventRecord(comp_event_, compute_stream);
+            (void) hipStreamWaitEvent(dma_stream_, comp_event_, 0);
+        }
+
+        struct H2DMove {
+            uint8_t * dst_l1;
+            uint8_t * src_stage;
+            size_t    nbytes;
+        };
+
+        for (size_t chunk_off = 0; chunk_off < uniq_miss.size(); chunk_off += stage_slots_) {
+            const size_t chunk_n = std::min(stage_slots_, uniq_miss.size() - chunk_off);
+            const int bank = cur_bank_;
+            cur_bank_ ^= 1;
+            if (bank_busy_[bank]) {
+                (void) hipEventSynchronize(bank_event_[bank]);
+                bank_busy_[bank] = false;
+            }
+            uint8_t * bank_base = stage_pinned_[bank];
+
+            std::vector<IoTask>  stage_tasks;
+            std::vector<H2DMove> h2d_moves;
+            std::unordered_set<uint64_t> chunk_l2_pins;
+            stage_tasks.reserve(chunk_n * 3);
+            h2d_moves.reserve(chunk_n);
+            bool has_l3 = false;
+
+            for (size_t ci = 0; ci < chunk_n; ++ci) {
+                const int32_t eid    = uniq_miss[chunk_off + ci];
+                const uint64_t key   = make_key(layer_id, eid);
+                const uint16_t new_f = get_freq(key);
+
+                // Step A: Claim an L1 VRAM slot (free or TinyLFU-LRU tail victim).
+                size_t l1_slot = 0;
+                if (pt.l1_used < pt.l1_max_slots) {
+                    l1_slot = pt.l1_used++;
+                    pt.l1_lru.push_front({ key, l1_slot });
+                    pt.l1_idx[key] = pt.l1_lru.begin();
+                } else {
+                    auto vic = pick_victim(pt.l1_lru, 24, /*skip_batch=*/true);
+                    if (vic == pt.l1_lru.end()) return false;
+                    l1_slot = vic->slot;
+                    const uint64_t evicted_key = vic->key;
+                    const uint16_t evicted_f   = get_freq(evicted_key);
+                    pt.l1_idx.erase(evicted_key);
+                    // Protect evicted L1 expert in L2 MRU if still mirrored there!
+                    auto ev2 = pt.l2_idx.find(evicted_key);
+                    if (ev2 != pt.l2_idx.end()) {
+                        pt.l2_lru.splice(pt.l2_lru.begin(), pt.l2_lru, ev2->second);
+                    }
+                    vic->key = key;
+                    pt.l1_lru.splice(pt.l1_lru.begin(), pt.l1_lru, vic);
+                    pt.l1_idx[key] = pt.l1_lru.begin();
+                    if (new_f < evicted_f) {
+                        demote_l1_tail.push_back(key);
+                    }
+                }
+                uint8_t * dst_l1    = pt.vram_base + l1_slot * pt.slot_bytes;
+                uint8_t * dst_stage = bank_base + ci * max_slot_bytes_;
+                miss_l1_ptrs[chunk_off + ci] = dst_l1;
+
+                // Step B: Check L2 RAM (cached DDR5 -> write-only H2D staging)!
+                auto it2 = (pt.l2_max_slots > 0) ? pt.l2_idx.find(key) : pt.l2_idx.end();
+                if (it2 != pt.l2_idx.end()) {
+                    ++stats_.l2_hits;
+                    stats_.l2_to_l1_bytes += tot_bytes;
+                    uint8_t * src_l2 = pt.ram_base + it2->second->slot * pt.slot_bytes;
+                    stage_tasks.push_back({ 0, -1, eid, 0, src_l2, dst_stage, nullptr, tot_bytes });
+                    chunk_l2_pins.insert(key);
+                    // Now resident in L1 -> move duplicate L2 entry toward tail so permanently-hot L1 slots can be reclaimed!
+                    pt.l2_lru.splice(pt.l2_lru.end(), pt.l2_lru, it2->second);
+                } else {
+                    ++stats_.l3_misses;
+                    stats_.l3_nvme_bytes  += tot_bytes;
+                    stats_.l2_to_l1_bytes += tot_bytes;
+                    has_l3 = true;
+
+                    // Decide L2 admission BEFORE reading NVMe so O_DIRECT lands in CACHED DDR5 RAM (`dst_l2`),
+                    // then mirrors write-only to `dst_stage` while L3-cache-hot (ZERO CPU reads from WC pinned memory!).
+                    uint8_t * dst_l2 = nullptr;
+                    if (pt.l2_max_slots > 0) {
+                        if (pt.l2_used < pt.l2_max_slots) {
+                            const size_t l2_slot = pt.l2_used++;
+                            pt.l2_lru.push_front({ key, l2_slot });
+                            pt.l2_idx[key] = pt.l2_lru.begin();
+                            dst_l2 = pt.ram_base + l2_slot * pt.slot_bytes;
+                            chunk_l2_pins.insert(key);
+                        } else {
+                            bool is_l1_dup = false;
+                            auto vic2 = pick_l2_victim(48, chunk_l2_pins, is_l1_dup);
+                            if (vic2 != pt.l2_lru.end() && (is_l1_dup || new_f >= get_freq(vic2->key))) {
+                                const size_t l2_slot = vic2->slot;
+                                pt.l2_idx.erase(vic2->key);
+                                vic2->key = key;
+                                pt.l2_lru.splice(pt.l2_lru.begin(), pt.l2_lru, vic2);
+                                pt.l2_idx[key] = pt.l2_lru.begin();
+                                dst_l2 = pt.ram_base + l2_slot * pt.slot_bytes;
+                                chunk_l2_pins.insert(key);
+                            }
+                        }
+                    }
+
+                    const size_t p_offs[3] = { 0, off1, off2 };
+                    for (int p = 0; p < 3; ++p) {
+                        if (b.exp_bytes[p] > 0) {
+                            if (dst_l2) {
+                                stage_tasks.push_back({ 1, layer_id, eid, p, nullptr, dst_l2 + p_offs[p], dst_stage + p_offs[p], b.exp_bytes[p] });
+                            } else {
+                                stage_tasks.push_back({ 1, layer_id, eid, p, nullptr, dst_stage + p_offs[p], nullptr, b.exp_bytes[p] });
+                            }
+                        }
+                    }
+                }
+                h2d_moves.push_back({ dst_l1, dst_stage, tot_bytes });
+            }
+
+            // Single parallel work-stealing dispatch: L2->stage memcpy + 3x per-projection O_DIRECT NVMe reads!
+            const auto t0 = std::chrono::steady_clock::now();
+            dispatch_io_tasks(stage_tasks);
+            const auto t1 = std::chrono::steady_clock::now();
+            const double io_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            if (has_l3) stats_.l3_io_ms  += io_ms;
+            else        stats_.l2_dma_ms += io_ms;
+
+            // Launch async H2D DMAs on dma_stream_ (ZERO CPU-GPU sync stall, ZERO D2H!)
+            for (const auto & mv : h2d_moves) {
+                (void) hipMemcpyAsync(mv.dst_l1, mv.src_stage, mv.nbytes, hipMemcpyHostToDevice, dma_stream_);
+            }
+            (void) hipEventRecord(bank_event_[bank], dma_stream_);
+            bank_busy_[bank] = true;
+            last_dma_bank = bank;
+        }
+
+        // Demote cold one-hit scans to L1 tail so future misses reuse tail slots instead of evicting hot experts!
+        for (uint64_t k : demote_l1_tail) {
+            auto it = pt.l1_idx.find(k);
+            if (it != pt.l1_idx.end()) {
+                pt.l1_lru.splice(pt.l1_lru.end(), pt.l1_lru, it->second);
+            }
+        }
+
+        // Fill resolved_base for every miss (including duplicates in the batch!)
+        for (size_t i = 0; i < n_experts; ++i) {
+            if (!resolved_base[i]) {
+                resolved_base[i] = miss_l1_ptrs[miss_pos[expert_ids[i]]];
+            }
+        }
+    }
+
+    if (last_dma_bank >= 0) {
+        if (compute_stream) {
+            (void) hipStreamWaitEvent(compute_stream, bank_event_[last_dma_bank], 0);
+        } else {
+            (void) hipEventSynchronize(bank_event_[last_dma_bank]);
+            bank_busy_[last_dma_bank] = false;
+        }
+    }
+
+    for (size_t i = 0; i < n_experts; ++i) {
+        uint8_t * base = resolved_base[i];
+        out_ptrs[i].gate = base;
+        out_ptrs[i].up   = base + off1;
+        out_ptrs[i].down = base + off2;
+    }
+    return true;
+}
+
+size_t MoEExpertCache::l1_capacity_for_layer(int layer_id) const {
+    if (parts_.empty() || layer_id < 0 || (size_t) layer_id >= layers_.size()) return 0;
+    return parts_[per_layer_mode_ ? (size_t) layer_id : 0ULL].l1_max_slots;
+}
+
+size_t MoEExpertCache::l2_capacity_for_layer(int layer_id) const {
+    if (parts_.empty() || layer_id < 0 || (size_t) layer_id >= layers_.size()) return 0;
+    return parts_[per_layer_mode_ ? (size_t) layer_id : 0ULL].l2_max_slots;
+}
+
+bool MoEExpertCache::init_exclusive(int device_id,
+                                    const std::vector<MoEExpertBacking> & layers,
+                                    int n_experts_total,
+                                    int32_t exp_start,
+                                    int32_t exp_end,
+                                    size_t vram_l1_bytes,
+                                    size_t ram_l2_bytes,
+                                    size_t stream_ring_slots,
+                                    int n_io_threads) {
+    destroy();
+    if (layers.empty() || n_experts_total <= 0 || exp_start >= exp_end) return false;
+    device_id_      = device_id;
+    layers_         = layers;
+    exclusive_mode_ = true;
+    per_layer_mode_ = true;
+    excl_n_experts_ = n_experts_total;
+    excl_exp_start_ = exp_start;
+    excl_exp_end_   = exp_end;
+
+    const size_t n_layers = layers_.size();
+    const size_t n_owned  = (size_t) (exp_end - exp_start);
+    std::vector<size_t> layer_slot_b(n_layers, 0);
+    max_slot_bytes_ = 0;
+    double sum_slot_b = 0.0;
+    for (size_t l = 0; l < n_layers; ++l) {
+        const auto & b = layers_[l];
+        const size_t sb = ((b.exp_bytes[0] + 63ULL) & ~63ULL)
+                        + ((b.exp_bytes[1] + 63ULL) & ~63ULL)
+                        + ((b.exp_bytes[2] + 63ULL) & ~63ULL);
+        if (sb == 0) return false;
+        layer_slot_b[l] = sb;
+        max_slot_bytes_ = std::max(max_slot_bytes_, sb);
+        sum_slot_b += (double) sb;
+    }
+
+    excl_ring_slots_ = std::max<size_t>(16, stream_ring_slots);
+    stage_slots_     = excl_ring_slots_;
+    const size_t ring_bytes_total = 2ULL * excl_ring_slots_ * max_slot_bytes_;
+    const size_t pin_vram_budget  = (vram_l1_bytes > ring_bytes_total) ? (vram_l1_bytes - ring_bytes_total) : 0ULL;
+
+    parts_.resize(n_layers);
+    size_t total_l1_slots = 0, total_l2_slots = 0;
+    size_t total_l1_bytes = 0, total_l2_bytes = 0;
+
+    for (size_t l = 0; l < n_layers; ++l) {
+        const double w = (double) layer_slot_b[l] / std::max(1.0, sum_slot_b);
+        parts_[l].slot_bytes   = layer_slot_b[l];
+        const size_t l1_s = std::min(n_owned, (size_t) ((double) pin_vram_budget * w) / layer_slot_b[l]);
+        const size_t rem_after_l1 = (n_owned > l1_s) ? (n_owned - l1_s) : 0ULL;
+        const size_t l2_s = std::min(rem_after_l1, (size_t) ((double) ram_l2_bytes * w) / layer_slot_b[l]);
+        parts_[l].l1_max_slots = l1_s;
+        parts_[l].l2_max_slots = l2_s;
+        total_l1_slots += l1_s;
+        total_l2_slots += l2_s;
+        total_l1_bytes += l1_s * layer_slot_b[l];
+        total_l2_bytes += l2_s * layer_slot_b[l];
+    }
+
+    if (hipSetDevice(device_id_) != hipSuccess) return false;
+    if (total_l1_bytes > 0) {
+        if (hipMalloc(&vram_l1_pool_, total_l1_bytes) != hipSuccess) {
+            vram_l1_pool_ = nullptr;
+            destroy();
+            return false;
+        }
+    }
+    for (int b = 0; b < 2; ++b) {
+        if (hipMalloc(&vram_stream_ring_[b], excl_ring_slots_ * max_slot_bytes_) != hipSuccess ||
+            hipHostMalloc(&stage_pinned_[b], excl_ring_slots_ * max_slot_bytes_, hipHostMallocDefault) != hipSuccess) {
+            destroy();
+            return false;
+        }
+        bank_busy_[b]      = false;
+        ring_comp_armed_[b] = false;
+    }
+    if (total_l2_bytes > 0) {
+        const size_t align2m = 2ull * 1024 * 1024;
+        const size_t padded_l2 = (total_l2_bytes + align2m - 1ull) & ~(align2m - 1ull);
+        ram_l2_pool_ = (uint8_t *) fpx::aligned_alloc_bytes(align2m, padded_l2);
+        if (!ram_l2_pool_) {
+            destroy();
+            return false;
+        }
+#if defined(__linux__)
+        (void) madvise(ram_l2_pool_, padded_l2, MADV_HUGEPAGE);
+#endif
+    }
+    swap_bounce_ = (uint8_t *) fpx::aligned_alloc_bytes(4096, max_slot_bytes_);
+    if (hipStreamCreateWithFlags(&dma_stream_, hipStreamNonBlocking) != hipSuccess ||
+        hipEventCreateWithFlags(&comp_event_, hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&bank_event_[0], hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&bank_event_[1], hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&ring_comp_ev_[0], hipEventDisableTiming) != hipSuccess ||
+        hipEventCreateWithFlags(&ring_comp_ev_[1], hipEventDisableTiming) != hipSuccess) {
+        destroy();
+        return false;
+    }
+
+    size_t v_off = 0, r_off = 0;
+    for (auto & pt : parts_) {
+        pt.vram_base = (pt.l1_max_slots > 0 && vram_l1_pool_) ? (vram_l1_pool_ + v_off) : nullptr;
+        v_off += pt.l1_max_slots * pt.slot_bytes;
+        pt.ram_base  = (pt.l2_max_slots > 0 && ram_l2_pool_)  ? (ram_l2_pool_ + r_off)  : nullptr;
+        r_off += pt.l2_max_slots * pt.slot_bytes;
+    }
+
+    excl_l1_ptr_.assign(n_layers, std::vector<uint8_t *>((size_t) n_experts_total, nullptr));
+    excl_l2_ptr_.assign(n_layers, std::vector<uint8_t *>((size_t) n_experts_total, nullptr));
+    excl_freq_.assign(n_layers, std::vector<uint32_t>((size_t) n_experts_total, 0u));
+    excl_l1_used_.assign(n_layers, 0);
+    excl_l2_used_.assign(n_layers, 0);
+    cur_bank_       = 0;
+    last_ring_bank_ = -1;
+
+    stats_ = MoEExpertCacheStats{};
+    stats_.l1_capacity_slots = total_l1_slots;
+    stats_.l2_capacity_slots = total_l2_slots;
+    stats_.slot_bytes        = max_slot_bytes_;
+
+    const int hw = (int) std::thread::hardware_concurrency();
+    const int n_thr = (n_io_threads > 0) ? n_io_threads : std::min(16, std::max(4, hw > 0 ? hw : 8));
+    start_io_pool(n_thr);
+    return true;
+}
+
+bool MoEExpertCache::preload_layer_exclusive(int layer_id, int32_t exp_start, int32_t exp_end) {
+    if (!exclusive_mode_ || layer_id < 0 || (size_t) layer_id >= layers_.size() || exp_start >= exp_end) return true;
+    const auto & b = layers_[(size_t) layer_id];
+    const size_t off1 = (b.exp_bytes[0] + 63ULL) & ~63ULL;
+    const size_t off2 = off1 + ((b.exp_bytes[1] + 63ULL) & ~63ULL);
+    const size_t tot_bytes = off2 + ((b.exp_bytes[2] + 63ULL) & ~63ULL);
+    auto & pt = parts_[(size_t) layer_id];
+
+    const size_t p_offs[3] = { 0, off1, off2 };
+    std::vector<IoTask> tasks;
+    tasks.reserve(64 * 3);
+
+    int32_t eid = exp_start;
+    // Phase 1: Load first l1_max_slots experts EXCLUSIVELY into permanent L1 VRAM (ZERO L2 duplication!)
+    (void) hipSetDevice(device_id_);
+    while (eid < exp_end && excl_l1_used_[(size_t) layer_id] < pt.l1_max_slots) {
+        const size_t rem_l1 = pt.l1_max_slots - excl_l1_used_[(size_t) layer_id];
+        const size_t cnt = std::min({ excl_ring_slots_, rem_l1, (size_t) (exp_end - eid) });
+        const int bank = cur_bank_;
+        cur_bank_ ^= 1;
+        if (bank_busy_[bank]) {
+            (void) hipEventSynchronize(bank_event_[bank]);
+            bank_busy_[bank] = false;
+        }
+        uint8_t * bank_base = stage_pinned_[bank];
+        tasks.clear();
+        struct H2DMv { uint8_t * dst; uint8_t * src; size_t n; };
+        std::vector<H2DMv> moves;
+        moves.reserve(cnt);
+        for (size_t ci = 0; ci < cnt; ++ci, ++eid) {
+            const size_t sl = excl_l1_used_[(size_t) layer_id]++;
+            uint8_t * dst_vram  = pt.vram_base + sl * pt.slot_bytes;
+            uint8_t * dst_stage = bank_base + ci * max_slot_bytes_;
+            excl_l1_ptr_[(size_t) layer_id][(size_t) eid] = dst_vram;
+            moves.push_back({ dst_vram, dst_stage, tot_bytes });
+            for (int p = 0; p < 3; ++p) {
+                if (b.exp_bytes[p] > 0) {
+                    tasks.push_back({ 1, layer_id, eid, p, nullptr, dst_stage + p_offs[p], nullptr, b.exp_bytes[p] });
+                }
+            }
+        }
+        if (!tasks.empty()) dispatch_io_tasks(tasks);
+        for (const auto & mv : moves) {
+            (void) hipMemcpyAsync(mv.dst, mv.src, mv.n, hipMemcpyHostToDevice, dma_stream_);
+        }
+        (void) hipEventRecord(bank_event_[bank], dma_stream_);
+        bank_busy_[bank] = true;
+    }
+    if (dma_stream_) {
+        (void) hipStreamSynchronize(dma_stream_);
+        bank_busy_[0] = bank_busy_[1] = false;
+    }
+
+    // Phase 2: Load remaining experts EXCLUSIVELY into permanent L2 DDR5 RAM (ZERO mlock, ZERO L1 duplication!)
+    while (eid < exp_end && excl_l2_used_[(size_t) layer_id] < pt.l2_max_slots) {
+        const size_t rem_l2 = pt.l2_max_slots - excl_l2_used_[(size_t) layer_id];
+        const size_t cnt = std::min({ (size_t) 32, rem_l2, (size_t) (exp_end - eid) });
+        tasks.clear();
+        for (size_t ci = 0; ci < cnt; ++ci, ++eid) {
+            const size_t sl = excl_l2_used_[(size_t) layer_id]++;
+            uint8_t * dst_ram = pt.ram_base + sl * pt.slot_bytes;
+            excl_l2_ptr_[(size_t) layer_id][(size_t) eid] = dst_ram;
+            for (int p = 0; p < 3; ++p) {
+                if (b.exp_bytes[p] > 0) {
+                    tasks.push_back({ 1, layer_id, eid, p, nullptr, dst_ram + p_offs[p], nullptr, b.exp_bytes[p] });
+                }
+            }
+        }
+        if (!tasks.empty()) dispatch_io_tasks(tasks);
+    }
+    return true;
+}
+
+bool MoEExpertCache::lookup_l1_exclusive(int layer_id,
+                                         const int32_t * expert_ids,
+                                         size_t n_experts,
+                                         MoEExpertPtrs * out_ptrs,
+                                         uint8_t * out_is_hit) {
+    if (!exclusive_mode_ || layer_id < 0 || (size_t) layer_id >= layers_.size()) return false;
+    const auto & b = layers_[(size_t) layer_id];
+    const size_t off1 = (b.exp_bytes[0] + 63ULL) & ~63ULL;
+    const size_t off2 = off1 + ((b.exp_bytes[1] + 63ULL) & ~63ULL);
+    const auto & l1_row = excl_l1_ptr_[(size_t) layer_id];
+    auto & freq_row     = excl_freq_[(size_t) layer_id];
+    for (size_t i = 0; i < n_experts; ++i) {
+        const int32_t eid = expert_ids[i];
+        if (eid >= 0 && eid < excl_n_experts_) {
+            ++freq_row[(size_t) eid];
+            uint8_t * p1 = l1_row[(size_t) eid];
+            if (p1) {
+                ++stats_.l1_hits;
+                out_ptrs[i].gate = p1;
+                out_ptrs[i].up   = p1 + off1;
+                out_ptrs[i].down = p1 + off2;
+                out_is_hit[i]    = 1;
+                continue;
+            }
+        }
+        out_ptrs[i]   = {};
+        out_is_hit[i] = 0;
+    }
+    return true;
+}
+
+size_t MoEExpertCache::rebalance_l1_hot(int max_swaps_per_layer) {
+    if (!exclusive_mode_ || !swap_bounce_ || max_swaps_per_layer <= 0) return 0;
+    (void) hipSetDevice(device_id_);
+    size_t total_swapped = 0;
+    struct Cand { int32_t eid; uint32_t freq; };
+    std::vector<Cand> l1_cands, l2_cands;
+    l1_cands.reserve((size_t) (excl_exp_end_ - excl_exp_start_));
+    l2_cands.reserve((size_t) (excl_exp_end_ - excl_exp_start_));
+
+    for (size_t l = 0; l < layers_.size(); ++l) {
+        auto & l1_row   = excl_l1_ptr_[l];
+        auto & l2_row   = excl_l2_ptr_[l];
+        const auto & fr = excl_freq_[l];
+        l1_cands.clear();
+        l2_cands.clear();
+        for (int32_t eid = excl_exp_start_; eid < excl_exp_end_; ++eid) {
+            if (l1_row[(size_t) eid])      l1_cands.push_back({ eid, fr[(size_t) eid] });
+            else if (l2_row[(size_t) eid]) l2_cands.push_back({ eid, fr[(size_t) eid] });
+        }
+        if (l1_cands.empty() || l2_cands.empty()) continue;
+        std::sort(l1_cands.begin(), l1_cands.end(), [](const Cand & a, const Cand & b) { return a.freq < b.freq; });
+        std::sort(l2_cands.begin(), l2_cands.end(), [](const Cand & a, const Cand & b) { return a.freq > b.freq; });
+
+        const auto & b = layers_[l];
+        const size_t tot_bytes = ((b.exp_bytes[0] + 63ULL) & ~63ULL)
+                               + ((b.exp_bytes[1] + 63ULL) & ~63ULL)
+                               + ((b.exp_bytes[2] + 63ULL) & ~63ULL);
+        const size_t lim = std::min({ (size_t) max_swaps_per_layer, l1_cands.size(), l2_cands.size() });
+        for (size_t k = 0; k < lim; ++k) {
+            // Require strictly higher frequency (+2 hysteresis, min freq >= 3) to avoid swapping 1-hit scans!
+            if (l2_cands[k].freq < 3u || l2_cands[k].freq < l1_cands[k].freq + 2u) break;
+            const int32_t cold_e = l1_cands[k].eid;
+            const int32_t hot_e  = l2_cands[k].eid;
+            uint8_t * p_vram = l1_row[(size_t) cold_e];
+            uint8_t * p_ram  = l2_row[(size_t) hot_e];
+            // 1. Copy cold_e VRAM -> bounce host buffer
+            (void) hipMemcpyAsync(swap_bounce_, p_vram, tot_bytes, hipMemcpyDeviceToHost, dma_stream_);
+            (void) hipStreamSynchronize(dma_stream_);
+            // 2. Copy hot_e RAM -> VRAM (overlapped with bounce -> RAM copy? Wait: p_ram is source of H2D!
+            //    Since pageable H2D completes synchronously on dma_stream_, H2D reads p_ram BEFORE returning!)
+            (void) hipMemcpyAsync(p_vram, p_ram, tot_bytes, hipMemcpyHostToDevice, dma_stream_);
+            (void) hipStreamSynchronize(dma_stream_);
+            std::memcpy(p_ram, swap_bounce_, tot_bytes);
+
+            l1_row[(size_t) cold_e] = nullptr;
+            l1_row[(size_t) hot_e]  = p_vram;
+            l2_row[(size_t) hot_e]  = nullptr;
+            l2_row[(size_t) cold_e] = p_ram;
+            ++total_swapped;
+        }
+    }
+    return total_swapped;
+}
+
+bool MoEExpertCache::preload_layer_range(int layer_id, int32_t exp_start, int32_t exp_end, size_t max_l1_preload) {
+    if (layer_id < 0 || (size_t) layer_id >= layers_.size() || exp_start >= exp_end) return true;
+    const auto & b = layers_[(size_t) layer_id];
+    const size_t off1 = (b.exp_bytes[0] + 63ULL) & ~63ULL;
+    const size_t off2 = off1 + ((b.exp_bytes[1] + 63ULL) & ~63ULL);
+    const size_t tot_bytes = off2 + ((b.exp_bytes[2] + 63ULL) & ~63ULL);
+    auto & pt = parts_[per_layer_mode_ ? (size_t) layer_id : 0ULL];
+
+    const size_t n_range = (size_t) (exp_end - exp_start);
+    const size_t l1_avail = (pt.l1_max_slots > pt.l1_used) ? (pt.l1_max_slots - pt.l1_used) : 0;
+    const size_t n_l1 = std::min(n_range, (max_l1_preload > 0) ? std::min(max_l1_preload, l1_avail) : l1_avail);
+
+    // 1. Pre-populate L2 DDR5 RAM in parallel batches (Zero-WC-Read, NEVER mlocked!)
+    //    For experts that also fit in L1, stream into L1 VRAM simultaneously so startup leaves BOTH L1 & L2 warm!
+    std::vector<IoTask> tasks;
+    tasks.reserve(64 * 3);
+
+    size_t l1_loaded = 0;
+    for (int32_t eid = exp_start; eid < exp_end; ) {
+        const size_t batch_cap = (l1_loaded < n_l1) ? std::min(stage_slots_, n_l1 - l1_loaded) : 32ULL;
+        const size_t cnt = std::min(batch_cap, (size_t) (exp_end - eid));
+        const bool do_l1 = (l1_loaded < n_l1);
+        int bank = 0;
+        uint8_t * bank_base = nullptr;
+        if (do_l1) {
+            (void) hipSetDevice(device_id_);
+            bank = cur_bank_;
+            cur_bank_ ^= 1;
+            if (bank_busy_[bank]) {
+                (void) hipEventSynchronize(bank_event_[bank]);
+                bank_busy_[bank] = false;
+            }
+            bank_base = stage_pinned_[bank];
+        }
+
+        tasks.clear();
+        struct H2DMove { uint8_t * dst_l1; uint8_t * src_stage; size_t nbytes; };
+        std::vector<H2DMove> moves;
+
+        for (size_t ci = 0; ci < cnt; ++ci, ++eid) {
+            const uint64_t key = make_key(layer_id, eid);
+            uint8_t * dst_l2 = nullptr;
+            if (pt.l2_used < pt.l2_max_slots && pt.l2_idx.find(key) == pt.l2_idx.end()) {
+                const size_t l2_slot = pt.l2_used++;
+                pt.l2_lru.push_back({ key, l2_slot });
+                pt.l2_idx[key] = std::prev(pt.l2_lru.end());
+                dst_l2 = pt.ram_base + l2_slot * pt.slot_bytes;
+            }
+            uint8_t * dst_stage = nullptr;
+            if (do_l1 && pt.l1_used < pt.l1_max_slots && pt.l1_idx.find(key) == pt.l1_idx.end()) {
+                const size_t l1_slot = pt.l1_used++;
+                pt.l1_lru.push_back({ key, l1_slot });
+                pt.l1_idx[key] = std::prev(pt.l1_lru.end());
+                dst_stage = bank_base + ci * max_slot_bytes_;
+                moves.push_back({ pt.vram_base + l1_slot * pt.slot_bytes, dst_stage, tot_bytes });
+                ++l1_loaded;
+            }
+            if (!dst_l2 && !dst_stage) continue;
+            const size_t p_offs[3] = { 0, off1, off2 };
+            for (int p = 0; p < 3; ++p) {
+                if (b.exp_bytes[p] > 0) {
+                    if (dst_l2) {
+                        tasks.push_back({ 1, layer_id, eid, p, nullptr, dst_l2 + p_offs[p],
+                                          dst_stage ? (dst_stage + p_offs[p]) : nullptr, b.exp_bytes[p] });
+                    } else {
+                        tasks.push_back({ 1, layer_id, eid, p, nullptr, dst_stage + p_offs[p], nullptr, b.exp_bytes[p] });
+                    }
+                }
+            }
+        }
+        if (!tasks.empty()) dispatch_io_tasks(tasks);
+        if (!moves.empty()) {
+            for (const auto & mv : moves) {
+                (void) hipMemcpyAsync(mv.dst_l1, mv.src_stage, mv.nbytes, hipMemcpyHostToDevice, dma_stream_);
+            }
+            (void) hipEventRecord(bank_event_[bank], dma_stream_);
+            bank_busy_[bank] = true;
+        }
+    }
+    if (dma_stream_) {
+        (void) hipSetDevice(device_id_);
+        (void) hipStreamSynchronize(dma_stream_);
+        bank_busy_[0] = bank_busy_[1] = false;
+    }
+    return true;
+}
+
 MemoryManager::~MemoryManager() {
     release_all();
 }
@@ -558,6 +1681,127 @@ void MemoryManager::preswizzle_tile16(const uint8_t * src, uint8_t * dst,
         return;
     }
 
+    // For MXFP4 (17B = 1B E8M0 + 16B qs): 16 rows x 1 K-block = 272B (q32[4][16] + e[16]).
+    if (type == TensorType::MXFP4) {
+        const size_t tile_blk_bytes = 16 * 17;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            uint8_t * dt = dst + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                uint8_t *  db  = dt + (size_t) bk * tile_blk_bytes;
+                uint32_t * q32 = (uint32_t *) db;
+                uint8_t *  sc  = db + 256;
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        const uint8_t * sb = src + (size_t) rr * row_bytes + (size_t) bk * 17;
+                        sc[r] = sb[0];
+                        uint32_t w[4]; std::memcpy(w, sb + 1, 16);
+                        for (int k = 0; k < 4; ++k) q32[k * 16 + r] = w[k];
+                    } else {
+                        sc[r] = 0;
+                        for (int k = 0; k < 4; ++k) q32[k * 16 + r] = 0;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // For Q4_0 / IQ4_NL (18B = 2B fp16 d + 16B qs): 16 rows x 1 K-block = 288B (q32[4][16] + d16[16]).
+    if (type == TensorType::Q4_0 || type == TensorType::IQ4_NL) {
+        const size_t tile_blk_bytes = 16 * 18;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            uint8_t * dt = dst + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                uint8_t *  db  = dt + (size_t) bk * tile_blk_bytes;
+                uint32_t * q32 = (uint32_t *) db;
+                uint16_t * d16 = (uint16_t *) (db + 256);
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        const uint8_t * sb = src + (size_t) rr * row_bytes + (size_t) bk * 18;
+                        uint16_t d; std::memcpy(&d, sb, 2);
+                        d16[r] = d;
+                        uint32_t w[4]; std::memcpy(w, sb + 2, 16);
+                        for (int k = 0; k < 4; ++k) q32[k * 16 + r] = w[k];
+                    } else {
+                        d16[r] = 0;
+                        for (int k = 0; k < 4; ++k) q32[k * 16 + r] = 0;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // For Q4_K (144B = 4B dm + 12B scales + 128B qs): 16 rows x 1 K-block = 2304B (q32[32][16] + sc32[3][16] + dm32[16]).
+    if (type == TensorType::Q4_K) {
+        const size_t tile_blk_bytes = 16 * 144;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            uint8_t * dt = dst + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                uint8_t *  db   = dt + (size_t) bk * tile_blk_bytes;
+                uint32_t * q32  = (uint32_t *) db;
+                uint32_t * sc32 = (uint32_t *) (db + 2048);
+                uint32_t * dm32 = (uint32_t *) (db + 2240);
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        const uint8_t * sb = src + (size_t) rr * row_bytes + (size_t) bk * 144;
+                        uint32_t dm, sc[3], qs[32];
+                        std::memcpy(&dm, sb,      4);
+                        std::memcpy(sc,  sb + 4,  12);
+                        std::memcpy(qs,  sb + 16, 128);
+                        for (int k = 0; k < 32; ++k) q32[k * 16 + r] = qs[k];
+                        for (int k = 0; k <  3; ++k) sc32[k * 16 + r] = sc[k];
+                        dm32[r] = dm;
+                    } else {
+                        for (int k = 0; k < 32; ++k) q32[k * 16 + r] = 0;
+                        for (int k = 0; k <  3; ++k) sc32[k * 16 + r] = 0;
+                        dm32[r] = 0;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // For Q5_K (176B = 4B dm + 12B scales + 32B qh + 128B qs): 16 rows x 1 K-block = 2816B.
+    if (type == TensorType::Q5_K) {
+        const size_t tile_blk_bytes = 16 * 176;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            uint8_t * dt = dst + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                uint8_t *  db   = dt + (size_t) bk * tile_blk_bytes;
+                uint32_t * q32  = (uint32_t *) db;
+                uint32_t * qh32 = (uint32_t *) (db + 2048);
+                uint32_t * sc32 = (uint32_t *) (db + 2560);
+                uint32_t * dm32 = (uint32_t *) (db + 2752);
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        const uint8_t * sb = src + (size_t) rr * row_bytes + (size_t) bk * 176;
+                        uint32_t dm, sc[3], qh[8], qs[32];
+                        std::memcpy(&dm, sb,      4);
+                        std::memcpy(sc,  sb + 4,  12);
+                        std::memcpy(qh,  sb + 16, 32);
+                        std::memcpy(qs,  sb + 48, 128);
+                        for (int k = 0; k < 32; ++k) q32[k * 16 + r]  = qs[k];
+                        for (int k = 0; k <  8; ++k) qh32[k * 16 + r] = qh[k];
+                        for (int k = 0; k <  3; ++k) sc32[k * 16 + r] = sc[k];
+                        dm32[r] = dm;
+                    } else {
+                        for (int k = 0; k < 32; ++k) q32[k * 16 + r]  = 0;
+                        for (int k = 0; k <  8; ++k) qh32[k * 16 + r] = 0;
+                        for (int k = 0; k <  3; ++k) sc32[k * 16 + r] = 0;
+                        dm32[r] = 0;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     // For Q6_K (210B): 16 rows x 1 K-block = 3360 bytes (zero-padding tail rows if needed).
     if (type == TensorType::Q6_K) {
         const size_t tile_blk_bytes = 16 * 210;
@@ -735,6 +1979,106 @@ void MemoryManager::unswizzle_tile16(const uint8_t * src, uint8_t * dst,
                         uint32_t w[8];
                         for (int k = 0; k < 8; ++k) w[k] = q32[k * 16 + r];
                         std::memcpy(db + 2, w, 32);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (type == TensorType::MXFP4) {
+        const size_t tile_blk_bytes = 16 * 17;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            const uint8_t * st = src + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                const uint8_t *  sb  = st + (size_t) bk * tile_blk_bytes;
+                const uint32_t * q32 = (const uint32_t *) sb;
+                const uint8_t *  sc  = sb + 256;
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        uint8_t * db = dst + (size_t) rr * row_bytes + (size_t) bk * 17;
+                        db[0] = sc[r];
+                        uint32_t w[4] = { q32[0 * 16 + r], q32[1 * 16 + r], q32[2 * 16 + r], q32[3 * 16 + r] };
+                        std::memcpy(db + 1, w, 16);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (type == TensorType::Q4_0 || type == TensorType::IQ4_NL) {
+        const size_t tile_blk_bytes = 16 * 18;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            const uint8_t * st = src + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                const uint8_t *  sb  = st + (size_t) bk * tile_blk_bytes;
+                const uint32_t * q32 = (const uint32_t *) sb;
+                const uint16_t * d16 = (const uint16_t *) (sb + 256);
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        uint8_t * db = dst + (size_t) rr * row_bytes + (size_t) bk * 18;
+                        uint16_t d = d16[r];
+                        std::memcpy(db, &d, 2);
+                        uint32_t w[4] = { q32[0 * 16 + r], q32[1 * 16 + r], q32[2 * 16 + r], q32[3 * 16 + r] };
+                        std::memcpy(db + 2, w, 16);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (type == TensorType::Q4_K) {
+        const size_t tile_blk_bytes = 16 * 144;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            const uint8_t * st = src + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                const uint8_t *  sb   = st + (size_t) bk * tile_blk_bytes;
+                const uint32_t * q32  = (const uint32_t *) sb;
+                const uint32_t * sc32 = (const uint32_t *) (sb + 2048);
+                const uint32_t * dm32 = (const uint32_t *) (sb + 2240);
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        uint8_t * db = dst + (size_t) rr * row_bytes + (size_t) bk * 144;
+                        uint32_t dm = dm32[r], sc[3], qs[32];
+                        for (int k = 0; k <  3; ++k) sc[k] = sc32[k * 16 + r];
+                        for (int k = 0; k < 32; ++k) qs[k] = q32[k * 16 + r];
+                        std::memcpy(db,      &dm, 4);
+                        std::memcpy(db + 4,  sc,  12);
+                        std::memcpy(db + 16, qs,  128);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (type == TensorType::Q5_K) {
+        const size_t tile_blk_bytes = 16 * 176;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            const uint8_t * st = src + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                const uint8_t *  sb   = st + (size_t) bk * tile_blk_bytes;
+                const uint32_t * q32  = (const uint32_t *) sb;
+                const uint32_t * qh32 = (const uint32_t *) (sb + 2048);
+                const uint32_t * sc32 = (const uint32_t *) (sb + 2560);
+                const uint32_t * dm32 = (const uint32_t *) (sb + 2752);
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        uint8_t * db = dst + (size_t) rr * row_bytes + (size_t) bk * 176;
+                        uint32_t dm = dm32[r], sc[3], qh[8], qs[32];
+                        for (int k = 0; k <  3; ++k) sc[k] = sc32[k * 16 + r];
+                        for (int k = 0; k <  8; ++k) qh[k] = qh32[k * 16 + r];
+                        for (int k = 0; k < 32; ++k) qs[k] = q32[k * 16 + r];
+                        std::memcpy(db,      &dm, 4);
+                        std::memcpy(db + 4,  sc,  12);
+                        std::memcpy(db + 16, qh,  32);
+                        std::memcpy(db + 48, qs,  128);
                     }
                 }
             }
@@ -956,12 +2300,12 @@ bool MemoryManager::load_tensor(const GgufFile & file,
     bool already_swizzled = false;
 
     const bool want_swiz = allow_preswizzle && policy_.preswizzle_amd &&
-        (ti.type == TensorType::Q2_T_ROCMFPX || ti.type == TensorType::Q3_T_ROCMFPX ||
+        (ti.type == TensorType::Q1_5_ROCMFPX || ti.type == TensorType::Q2_T_ROCMFPX || ti.type == TensorType::Q3_T_ROCMFPX ||
          ti.type == TensorType::Q4_T_ROCMFPX || ti.type == TensorType::Q4_0_ROCMI4 ||
          ti.type == TensorType::Q4_0_ROCMFP4_FAST ||
          ti.type == TensorType::Q2_0_ROCME8 || ti.type == TensorType::Q2_0_ROCMFPX ||
          ti.type == TensorType::Q6_0_ROCMFPX ||
-         ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K) &&
+         ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K || is_ggml_swiz_quant(ti.type)) &&
         ((ti.n_dims == 2 && ti.ne[1] >= 16) || (ti.n_dims == 3 && (ti.ne[1] % 16 == 0)));
 
     if (ti.is_preswizzled && want_swiz) {
@@ -1123,12 +2467,12 @@ bool MemoryManager::load_tensor(const GgufFile & file,
 
         upload_ptr = raw_ptr;
         if (allow_preswizzle && policy_.preswizzle_amd &&
-            (ti.type == TensorType::Q2_T_ROCMFPX || ti.type == TensorType::Q3_T_ROCMFPX ||
+            (ti.type == TensorType::Q1_5_ROCMFPX || ti.type == TensorType::Q2_T_ROCMFPX || ti.type == TensorType::Q3_T_ROCMFPX ||
              ti.type == TensorType::Q4_T_ROCMFPX || ti.type == TensorType::Q4_0_ROCMI4 ||
              ti.type == TensorType::Q4_0_ROCMFP4_FAST ||
              ti.type == TensorType::Q2_0_ROCME8 || ti.type == TensorType::Q2_0_ROCMFPX ||
              ti.type == TensorType::Q6_0_ROCMFPX ||
-             ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K) &&
+             ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K || is_ggml_swiz_quant(ti.type)) &&
             ((ti.n_dims == 2 && out.ne[1] >= 16) || (ti.n_dims == 3 && (out.ne[1] % 16 == 0)))) {
             const int64_t n_planes   = out.ne[2] * out.ne[3];
             const size_t  rb         = row_nbytes(ti.type, out.ne[0]);
@@ -1308,12 +2652,12 @@ bool MemoryManager::load_tensor_ranges(const GgufFile & file,
     bool already_swizzled = false;
 
     const bool want_swiz_r = allow_preswizzle && policy_.preswizzle_amd && ti.n_dims == 2 &&
-        (ti.type == TensorType::Q2_T_ROCMFPX || ti.type == TensorType::Q3_T_ROCMFPX ||
+        (ti.type == TensorType::Q1_5_ROCMFPX || ti.type == TensorType::Q2_T_ROCMFPX || ti.type == TensorType::Q3_T_ROCMFPX ||
          ti.type == TensorType::Q4_T_ROCMFPX || ti.type == TensorType::Q4_0_ROCMI4 ||
          ti.type == TensorType::Q4_0_ROCMFP4_FAST ||
          ti.type == TensorType::Q2_0_ROCME8 || ti.type == TensorType::Q2_0_ROCMFPX ||
          ti.type == TensorType::Q6_0_ROCMFPX ||
-         ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K);
+         ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K || is_ggml_swiz_quant(ti.type));
 
     // Zero-CPU-preswizzle range gather for pre-swizzled tensors on disk!
     if (ti.is_preswizzled && want_swiz_r) {

@@ -881,8 +881,40 @@ std::string serialize_model_config_json(const ModelConfig & c, bool tok_byte_lev
     j.set("first_k_dense_replace", Json::make_int(c.first_k_dense_replace));
     j.set("routed_expert_hidden_size", Json::make_int(c.routed_expert_hidden_size));
     j.set("moe_use_sigmoid", Json::make_bool(c.moe_use_sigmoid));
+    j.set("moe_use_sqrtsoftplus", Json::make_bool(c.moe_use_sqrtsoftplus));
     j.set("moe_norm_topk_prob", Json::make_bool(c.moe_norm_topk_prob));
     j.set("moe_routed_scale", Json::make_num((double) c.moe_routed_scale));
+    if (c.is_deepseek41) {
+        j.set("is_deepseek41", Json::make_bool(true));
+        j.set("o_groups", Json::make_int(c.o_groups));
+        j.set("o_lora_rank", Json::make_int(c.o_lora_rank));
+        j.set("compress_rope_freq_base", Json::make_num((double) c.compress_rope_freq_base));
+        j.set("index_n_heads", Json::make_int(c.index_n_heads));
+        j.set("index_head_dim", Json::make_int(c.index_head_dim));
+        j.set("index_topk", Json::make_int(c.index_topk));
+        j.set("candidate_source_layer", Json::make_int(c.candidate_source_layer));
+        j.set("candidate_topk_blocks", Json::make_int(c.candidate_topk_blocks));
+        j.set("candidate_block_size", Json::make_int(c.candidate_block_size));
+        j.set("hc_sinkhorn_iters", Json::make_int(c.hc_sinkhorn_iters));
+        j.set("engram_pad_token_id", Json::make_int(c.engram_pad_token_id));
+        j.set("dspark_block_size", Json::make_int(c.dspark_block_size));
+        j.set("dspark_noise_token_id", Json::make_int(c.dspark_noise_token_id));
+        auto set_u32 = [&](const char * k, const std::vector<uint32_t> & v) {
+            Json a = Json::make_arr();
+            for (uint32_t x : v) a.arr.push_back(Json::make_int(x));
+            j.set(k, std::move(a));
+        };
+        auto set_i32 = [&](const char * k, const std::vector<int32_t> & v) {
+            Json a = Json::make_arr();
+            for (int32_t x : v) a.arr.push_back(Json::make_int(x));
+            j.set(k, std::move(a));
+        };
+        set_u32("compress_ratios", c.compress_ratios);
+        set_u32("kv_source_layers", c.kv_source_layers);
+        set_u32("index_source_layers", c.index_source_layers);
+        set_i32("ple_layers", c.ple_layers);
+        set_i32("dspark_target_layers", c.dspark_target_layers);
+    }
     j.set("ssm_conv_kernel", Json::make_int(c.ssm_conv_kernel));
     j.set("ssm_state_size", Json::make_int(c.ssm_state_size));
     j.set("ssm_group_count", Json::make_int(c.ssm_group_count));
@@ -1012,8 +1044,40 @@ bool deserialize_model_config_json(const std::string & json_str, ModelConfig & c
     c.first_k_dense_replace = (uint32_t) j.int_or("first_k_dense_replace", 0);
     c.routed_expert_hidden_size = (uint32_t) j.int_or("routed_expert_hidden_size", 0);
     c.moe_use_sigmoid     = j.bool_or("moe_use_sigmoid", false);
+    c.moe_use_sqrtsoftplus = j.bool_or("moe_use_sqrtsoftplus", false);
     c.moe_norm_topk_prob  = j.bool_or("moe_norm_topk_prob", true);
     c.moe_routed_scale    = (float) j.num_or("moe_routed_scale", 1.0);
+    c.is_deepseek41       = j.bool_or("is_deepseek41", c.architecture == "deepseek41");
+    if (c.is_deepseek41) {
+        c.o_groups                = (uint32_t) j.int_or("o_groups", 0);
+        c.o_lora_rank             = (uint32_t) j.int_or("o_lora_rank", 0);
+        c.compress_rope_freq_base = (float) j.num_or("compress_rope_freq_base", 160000.0);
+        c.index_n_heads           = (uint32_t) j.int_or("index_n_heads", 0);
+        c.index_head_dim          = (uint32_t) j.int_or("index_head_dim", 0);
+        c.index_topk              = (uint32_t) j.int_or("index_topk", 0);
+        c.candidate_source_layer  = (int32_t) j.int_or("candidate_source_layer", -1);
+        c.candidate_topk_blocks   = (uint32_t) j.int_or("candidate_topk_blocks", 0);
+        c.candidate_block_size    = (uint32_t) j.int_or("candidate_block_size", 0);
+        c.hc_sinkhorn_iters       = (uint32_t) j.int_or("hc_sinkhorn_iters", 20);
+        c.engram_pad_token_id     = (int32_t) j.int_or("engram_pad_token_id", 2);
+        c.dspark_block_size       = (uint32_t) j.int_or("dspark_block_size", 0);
+        c.dspark_noise_token_id   = (int32_t) j.int_or("dspark_noise_token_id", -1);
+        auto get_u32 = [&](const char * k, std::vector<uint32_t> & out) {
+            if (const Json * a = j.get(k); a && a->is_arr()) {
+                for (const auto & el : a->arr) if (el.is_num()) out.push_back((uint32_t) el.ival);
+            }
+        };
+        auto get_i32 = [&](const char * k, std::vector<int32_t> & out) {
+            if (const Json * a = j.get(k); a && a->is_arr()) {
+                for (const auto & el : a->arr) if (el.is_num()) out.push_back((int32_t) el.ival);
+            }
+        };
+        get_u32("compress_ratios", c.compress_ratios);
+        get_u32("kv_source_layers", c.kv_source_layers);
+        get_u32("index_source_layers", c.index_source_layers);
+        get_i32("ple_layers", c.ple_layers);
+        get_i32("dspark_target_layers", c.dspark_target_layers);
+    }
     c.ssm_conv_kernel     = (uint32_t) j.int_or("ssm_conv_kernel", 0);
     c.ssm_state_size      = (uint32_t) j.int_or("ssm_state_size", 0);
     c.ssm_group_count     = (uint32_t) j.int_or("ssm_group_count", 0);
@@ -1401,7 +1465,7 @@ static TensorType safetensors_dtype_to_type(const std::string & dt) {
     return TensorType::UNKNOWN;
 }
 
-bool GgufFile::open(const std::string & path, bool use_mmap) {
+bool GgufFile::open(const std::string & path, bool use_mmap, const std::string & extra_ple_path) {
     close();
     path_ = path;
 
@@ -1410,11 +1474,12 @@ bool GgufFile::open(const std::string & path, bool use_mmap) {
         std::fprintf(stderr, "rocmfpx: path not found: %s\n", path.c_str());
         return false;
     }
-    if (std::filesystem::is_directory(std::filesystem::path(path), ec)) {
-        return open_safetensors(path, use_mmap);
-    }
-    if (has_suffix(path, ".safetensors")) {
-        return open_safetensors(path, use_mmap);
+    if (std::filesystem::is_directory(std::filesystem::path(path), ec) || has_suffix(path, ".safetensors")) {
+        if (!open_safetensors(path, use_mmap)) return false;
+        if (!extra_ple_path.empty()) {
+            if (!attach_extra_gguf_shard(extra_ple_path, use_mmap)) return false;
+        }
+        return true;
     }
     // Sniff magic bytes: "GGUF" -> GGUF, otherwise try safetensors.
     int probe = fpx::open_read(path.c_str());
@@ -1426,16 +1491,92 @@ bool GgufFile::open(const std::string & path, bool use_mmap) {
     ssize_t nr = fpx::read_some(probe, hdr, sizeof(hdr));
     fpx::close_file(probe);
     if (nr >= 4 && std::memcmp(hdr, "GGUF", 4) == 0) {
-        return open_gguf(path, use_mmap);
+        return open_gguf(path, use_mmap, extra_ple_path);
     }
     if (nr >= 9) {
         uint64_t hlen = 0;
         std::memcpy(&hlen, hdr, 8);
         if (hlen > 2 && hlen < 256ull * 1024 * 1024 && hdr[8] == '{') {
-            return open_safetensors(path, use_mmap);
+            if (!open_safetensors(path, use_mmap)) return false;
+            if (!extra_ple_path.empty()) {
+                if (!attach_extra_gguf_shard(extra_ple_path, use_mmap)) return false;
+            }
+            return true;
         }
     }
-    return open_gguf(path, use_mmap);
+    return open_gguf(path, use_mmap, extra_ple_path);
+}
+
+bool GgufFile::attach_extra_gguf_shard(const std::string & path, bool use_mmap) {
+    const int sfd = fpx::open_read(path.c_str());
+    if (sfd < 0) {
+        std::fprintf(stderr, "rocmfpx: failed to open external PLE/extra GGUF shard %s\n", path.c_str());
+        return false;
+    }
+    const int64_t ssz = fpx::file_size(sfd);
+    if (ssz < 24) {
+        fpx::close_file(sfd);
+        return false;
+    }
+    const size_t s_fsize = (size_t) ssz;
+    const size_t s_mlen  = use_mmap ? s_fsize : std::min<size_t>(s_fsize, 128ull * 1024 * 1024);
+    void * s_base = fpx::map_read(sfd, s_mlen);
+    if (!s_base) {
+        fpx::close_file(sfd);
+        return false;
+    }
+    const int shard_idx = (int) shards_.size();
+    shards_.push_back({ path, sfd, s_base, s_mlen, s_fsize });
+    Reader sr{ (const uint8_t *) s_base, s_mlen, 0 };
+    char smagic[4];
+    uint32_t sver = 0;
+    uint64_t s_nt = 0, s_nkv = 0;
+    if (!sr.read(smagic) || std::memcmp(smagic, "GGUF", 4) != 0 ||
+        !sr.read(sver) || !sr.read(s_nt) || !sr.read(s_nkv)) {
+        std::fprintf(stderr, "rocmfpx: invalid GGUF header in external shard %s\n", path.c_str());
+        return false;
+    }
+    uint64_t s_align = 32;
+    for (uint64_t k = 0; k < s_nkv; ++k) {
+        std::string skey;
+        uint32_t svt = 0;
+        if (!sr.read_string(skey) || !sr.read(svt)) return false;
+        if (skey == "general.alignment" && (svt == GGUF_UINT32 || svt == GGUF_UINT64)) {
+            uint64_t av = 0;
+            if (!read_scalar_u64(sr, svt, av)) return false;
+            if (av > 0) s_align = av;
+        } else {
+            if (!skip_val(sr, svt)) return false;
+        }
+    }
+    const size_t base_idx = tensors_.size();
+    tensors_.resize(base_idx + (size_t) s_nt);
+    for (uint64_t i = 0; i < s_nt; ++i) {
+        auto & ti = tensors_[base_idx + (size_t) i];
+        if (!sr.read_string(ti.name) || !sr.read(ti.n_dims)) return false;
+        for (uint32_t d = 0; d < ti.n_dims && d < 4; ++d) {
+            uint64_t v = 1;
+            if (!sr.read(v)) return false;
+            ti.ne[d] = (int64_t) v;
+        }
+        uint32_t t_raw = 0;
+        if (!sr.read(t_raw) || !sr.read(ti.rel_offset)) return false;
+        ti.type      = (TensorType) t_raw;
+        ti.shard_idx = shard_idx;
+        const size_t n_rows = (size_t) (ti.ne[1] * ti.ne[2] * ti.ne[3]);
+        ti.nbytes    = row_nbytes(ti.type, ti.ne[0]) * n_rows;
+        tensor_index_[ti.name] = base_idx + (size_t) i;
+    }
+    const uint64_t s_doff = (sr.pos + s_align - 1) & ~(s_align - 1);
+    for (uint64_t i = 0; i < s_nt; ++i) {
+        tensors_[base_idx + (size_t) i].abs_offset = s_doff + tensors_[base_idx + (size_t) i].rel_offset;
+    }
+    if (!use_mmap) {
+        fpx::unmap(shards_[shard_idx].mmap_base, shards_[shard_idx].map_len);
+        shards_[shard_idx].mmap_base = nullptr;
+        shards_[shard_idx].map_len   = 0;
+    }
+    return true;
 }
 
 bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
@@ -1765,6 +1906,12 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
         (void) read_tensor_slice(*vs, 0, vocab_special.data(), vocab_special.size());
     }
 
+    if (const auto * etm = find_tensor("__rocmfpx__.engram_token_map")) {
+        const size_t n = etm->nbytes / sizeof(int32_t);
+        cfg_.engram_token_map.resize(n);
+        if (n > 0) (void) read_tensor_slice(*etm, 0, cfg_.engram_token_map.data(), n * sizeof(int32_t));
+    }
+
     if (!vocab_tokens.empty()) {
         tok_.init_from_vocab(std::move(vocab_tokens), std::move(vocab_merges),
                              cfg_.bos_token_id, cfg_.eos_token_id, tok_byte_level, std::move(vocab_special));
@@ -1782,7 +1929,7 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
     return true;
 }
 
-bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
+bool GgufFile::open_gguf(const std::string & path, bool use_mmap, const std::string & extra_ple_path) {
     container_format_ = "gguf";
     fd_ = fpx::open_read(path.c_str());
     if (fd_ < 0) {
@@ -1833,6 +1980,12 @@ bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
     std::vector<uint64_t> ple_mults;
     std::vector<uint64_t> ple_offsets;
     std::vector<uint64_t> ple_vocabs;
+    std::vector<uint32_t> compress_ratios;
+    std::vector<uint32_t> kv_source_layers;
+    std::vector<uint32_t> index_source_layers;
+    std::vector<int32_t>  engram_token_map;
+    std::vector<int32_t>  dspark_target_layers;
+    float                 swiglu_clamp_exp_val = 0.0f;
     std::vector<std::string> vocab_tokens;
     std::vector<uint8_t>     vocab_special_flags;
     std::vector<std::string> vocab_merges;
@@ -1936,6 +2089,48 @@ bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
                 for (uint64_t j = 0; j < cnt; ++j) {
                     if (!read_scalar_u64(r, et, ple_vocabs[j])) { close(); return false; }
                 }
+            } else if (key.find(".attention.compress_ratios") != std::string::npos) {
+                compress_ratios.resize((size_t) cnt);
+                for (uint64_t j = 0; j < cnt; ++j) {
+                    uint64_t u = 0;
+                    if (!read_scalar_u64(r, et, u)) { close(); return false; }
+                    compress_ratios[j] = (uint32_t) u;
+                }
+            } else if (key.find(".attention.kv_source_layers") != std::string::npos) {
+                kv_source_layers.resize((size_t) cnt);
+                for (uint64_t j = 0; j < cnt; ++j) {
+                    uint64_t u = 0;
+                    if (!read_scalar_u64(r, et, u)) { close(); return false; }
+                    kv_source_layers[j] = (uint32_t) u;
+                }
+            } else if (key.find(".attention.indexer.source_layers") != std::string::npos) {
+                index_source_layers.resize((size_t) cnt);
+                for (uint64_t j = 0; j < cnt; ++j) {
+                    uint64_t u = 0;
+                    if (!read_scalar_u64(r, et, u)) { close(); return false; }
+                    index_source_layers[j] = (uint32_t) u;
+                }
+            } else if (key.find(".engram.token_map") != std::string::npos) {
+                engram_token_map.resize((size_t) cnt);
+                for (uint64_t j = 0; j < cnt; ++j) {
+                    uint64_t u = 0;
+                    if (!read_scalar_u64(r, et, u)) { close(); return false; }
+                    engram_token_map[j] = (int32_t) u;
+                }
+            } else if (key.find(".dspark.target_layers") != std::string::npos ||
+                       key == "dflash.target_layers") {
+                dspark_target_layers.resize((size_t) cnt);
+                for (uint64_t j = 0; j < cnt; ++j) {
+                    uint64_t u = 0;
+                    if (!read_scalar_u64(r, et, u)) { close(); return false; }
+                    dspark_target_layers[j] = (int32_t) u;
+                }
+            } else if (key.find(".swiglu_clamp_exp") != std::string::npos && cnt > 0) {
+                for (uint64_t j = 0; j < cnt; ++j) {
+                    double dv = 0.0;
+                    if (!read_scalar_f64(r, et, dv)) { close(); return false; }
+                    if (j == 0) swiglu_clamp_exp_val = (float) dv;
+                }
             } else {
                 const size_t esz = scalar_size(et);
                 if (esz > 0) {
@@ -1989,6 +2184,11 @@ bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
                 const std::string spath = prefix + num_buf + suffix;
                 const int sfd = fpx::open_read(spath.c_str());
                 if (sfd < 0) {
+                    // Allow skipping a missing Engram/PLE split shard when --ple provides it (e.g. DeepSeek-V4.1 shared Q5_K Engram)!
+                    if (!extra_ple_path.empty()) {
+                        std::fprintf(stderr, "rocmfpx: skipping missing split shard %s (will attach external --ple shard)\n", spath.c_str());
+                        continue;
+                    }
                     std::fprintf(stderr, "rocmfpx: failed to open split GGUF shard %s\n", spath.c_str());
                     close();
                     return false;
@@ -2007,6 +2207,7 @@ bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
                     close();
                     return false;
                 }
+                const int cur_shard_idx = (int) shards_.size();
                 shards_.push_back({ spath, sfd, s_base, s_mlen, s_fsize });
                 Reader sr{ (const uint8_t *) s_base, s_mlen, 0 };
                 char smagic[4];
@@ -2043,7 +2244,7 @@ bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
                     uint32_t t_raw = 0;
                     if (!sr.read(t_raw) || !sr.read(ti.rel_offset)) { close(); return false; }
                     ti.type      = (TensorType) t_raw;
-                    ti.shard_idx = (int) si;
+                    ti.shard_idx = cur_shard_idx;
                     const size_t n_rows = (size_t) (ti.ne[1] * ti.ne[2] * ti.ne[3]);
                     ti.nbytes    = row_nbytes(ti.type, ti.ne[0]) * n_rows;
                     tensor_index_[ti.name] = base_idx + (size_t) i;
@@ -2053,6 +2254,12 @@ bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
                     tensors_[base_idx + (size_t) i].abs_offset = s_doff + tensors_[base_idx + (size_t) i].rel_offset;
                 }
             }
+        }
+    }
+    if (!extra_ple_path.empty()) {
+        if (!attach_extra_gguf_shard(extra_ple_path, use_mmap)) {
+            close();
+            return false;
         }
     }
 
@@ -2082,6 +2289,8 @@ bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
     cfg_.rope_local_freq_base = get_f(p + "rope.freq_base_swa", 0.0f);
     cfg_.rope_factor   = get_f(p + "rope.scaling.factor", 1.0f);
     cfg_.rope_orig_ctx = get_u(p + "rope.scaling.original_context_length", 0);
+    cfg_.rope_beta_fast = get_f(p + "rope.scaling.yarn_beta_fast", 32.0f);
+    cfg_.rope_beta_slow = get_f(p + "rope.scaling.yarn_beta_slow", 1.0f);
     if (kv_str.count(p + "rope.scaling.type")) {
         const std::string & rst = kv_str[p + "rope.scaling.type"];
         if (rst == "linear")      cfg_.rope_scaling_type = RopeScalingType::LINEAR;
@@ -2125,7 +2334,11 @@ bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
     cfg_.moe_routed_scale  = get_f(p + "expert_weights_scale", 1.0f);
     cfg_.moe_norm_topk_prob = kv_u64.count(p + "expert_weights_norm") ? (kv_u64[p + "expert_weights_norm"] != 0) : true;
     const uint32_t gating_func = get_u(p + "expert_gating_func", 0);
-    cfg_.moe_use_sigmoid   = (gating_func == 2) || (cfg_.architecture == "minicpm5_moe");
+    cfg_.moe_use_sigmoid      = (gating_func == 2) || (cfg_.architecture == "minicpm5_moe");
+    cfg_.moe_use_sqrtsoftplus = (gating_func == 4);
+    if (swiglu_clamp_exp_val > 0.0f) {
+        cfg_.swiglu_limit = swiglu_clamp_exp_val;
+    }
 
     cfg_.ssm_conv_kernel = get_u(p + "ssm.conv_kernel", 0);
     cfg_.ssm_state_size  = get_u(p + "ssm.state_size", 0);
@@ -2135,10 +2348,42 @@ bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
     cfg_.full_attn_interval = get_u(p + "full_attention_interval", 0);
     cfg_.hc_count        = get_u(p + "hyper_connection.count", 1);
     cfg_.hc_low_rank     = get_u(p + "hyper_connection.low_rank", 0);
+    cfg_.hc_sinkhorn_iters = get_u(p + "hyper_connection.sinkhorn_iterations", 0);
+    cfg_.hc_eps          = get_f(p + "hyper_connection.epsilon", 1e-6f);
 
-    // PLE (Per-Layer Embeddings) n-gram hash table metadata
+    // DeepSeek-V4.1 & DSpark (dflash) CSA2 + Indexer + mHC + Engram metadata
+    cfg_.is_deepseek41            = (cfg_.architecture == "deepseek41");
+    cfg_.o_groups                 = get_u(p + "attention.output_group_count", 0);
+    cfg_.o_lora_rank              = get_u(p + "attention.output_lora_rank", 0);
+    cfg_.compress_rope_freq_base  = get_f(p + "attention.compress_rope_freq_base", 0.0f);
+    cfg_.compress_ratios          = std::move(compress_ratios);
+    cfg_.kv_source_layers         = std::move(kv_source_layers);
+    cfg_.index_source_layers      = std::move(index_source_layers);
+    cfg_.index_n_heads            = get_u(p + "attention.indexer.head_count", 0);
+    cfg_.index_head_dim           = get_u(p + "attention.indexer.key_length", 0);
+    cfg_.index_topk               = get_u(p + "attention.indexer.top_k", 0);
+    cfg_.candidate_source_layer   = kv_u64.count(p + "attention.indexer.candidate_source_layer")
+                                      ? (int32_t) kv_u64[p + "attention.indexer.candidate_source_layer"] : -1;
+    cfg_.candidate_topk_blocks    = get_u(p + "attention.indexer.candidate_top_k_blocks", 0);
+    cfg_.candidate_block_size     = get_u(p + "attention.indexer.candidate_block_size", 0);
+    cfg_.engram_token_map         = std::move(engram_token_map);
+    cfg_.engram_pad_token_id      = (int32_t) get_u(p + "engram.pad_token_id", 2);
+    cfg_.dspark_block_size        = get_u(p + "dspark.block_size", get_u("dflash.block_size", 0));
+    cfg_.dspark_noise_token_id    = kv_u64.count(p + "dspark.noise_token_id")
+                                      ? (int32_t) kv_u64[p + "dspark.noise_token_id"] : -1;
+    cfg_.dspark_target_layers     = std::move(dspark_target_layers);
+    cfg_.dspark_sample_from_anchor = kv_u64.count("dflash.sample_from_anchor") && kv_u64["dflash.sample_from_anchor"] != 0;
+    cfg_.dspark_has_conf_head      = kv_u64.count("dflash.has_confidence_head") && kv_u64["dflash.has_confidence_head"] != 0;
+    if (cfg_.is_deepseek41 || cfg_.architecture == "dflash") {
+        cfg_.rope_interleaved = true;
+        cfg_.learnable_sink   = true;
+    }
+
+    // PLE (Per-Layer Embeddings) / Engram n-gram hash table metadata
     if (!ple_layers.empty()) {
-        cfg_.ple_layer           = (int32_t) ple_layers[0];
+        cfg_.ple_layer = (int32_t) ple_layers[0];
+        cfg_.ple_layers.clear();
+        for (uint64_t pl : ple_layers) cfg_.ple_layers.push_back((int32_t) pl);
         cfg_.ple_ngram_size      = get_u(p + "ple.ngram_size", 0);
         cfg_.ple_heads_per_ngram = get_u(p + "ple.heads_per_ngram", 0);
         cfg_.ple_n_heads         = cfg_.ple_ngram_size >= 2 ? (cfg_.ple_ngram_size - 1) * cfg_.ple_heads_per_ngram : 0;
@@ -2201,7 +2446,7 @@ bool GgufFile::open_gguf(const std::string & path, bool use_mmap) {
                 cfg_.n_ff_shexp = (uint32_t) sh->ne[1];
             }
         }
-        if (!cfg_.moe_use_sigmoid && find_tensor(lp + "exp_probs_b.bias") != nullptr) {
+        if (!cfg_.moe_use_sigmoid && !cfg_.moe_use_sqrtsoftplus && find_tensor(lp + "exp_probs_b.bias") != nullptr) {
             cfg_.moe_use_sigmoid = true;
         }
     }

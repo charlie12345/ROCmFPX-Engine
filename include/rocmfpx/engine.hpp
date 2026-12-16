@@ -32,7 +32,8 @@ enum class KvCacheType {
 
 struct EngineOptions {
     std::string      model_path;
-    std::string      draft_model_path; // Optional standalone MTP / DFlash / DFlash2 GGUF
+    std::string      ple_model_path;   // Optional external Engram/PLE shard GGUF (e.g. shared Q5_K Engram for DeepSeek-V4.1)
+    std::string      draft_model_path; // Optional standalone MTP / DFlash / DFlash2 / DSpark GGUF
     MemoryPolicy     mem;
     DistConfig       dist;
     SpecConfig       spec;
@@ -675,6 +676,8 @@ public:
         if (!dp_replicas_.empty()) return dp_replicas_[0]->has_dflash2();
         return !ranks_.empty() && ranks_[0].has_dflash2;
     }
+    bool has_ds41_dspark() const;
+    bool is_deepseek41() const { return ds41_ != nullptr; }
     bool dflash2_inject_context(int pos_start, int n_new, int skip_head = 0);
     bool mtp_forward_batch(const int32_t * token_ids, const float * d_h_seq, int n_tokens, int pos,
                            bool compute_logits, int32_t * out_top2_id = nullptr, float * out_top2_val = nullptr,
@@ -813,6 +816,22 @@ private:
     void start_rank_pool(int n_ranks);
     void stop_rank_pool();
     void parallel_ranks(const std::function<void(int)> & fn);
+
+    // Wave 11C: Dedicated DeepSeek-V4.1 + DSpark Runtime (src/engine_ds41.cpp)
+    struct Ds41Runtime;
+    Ds41Runtime * ds41_ = nullptr;
+    bool load_deepseek41();
+    void unload_deepseek41();
+    void reset_deepseek41_state();
+    bool forward_chunk_deepseek41(const int32_t * token_ids, int n_tokens, int pos,
+                                  std::vector<int32_t> & out_argmax,
+                                  bool compute_all_logits, bool skip_argmax_sync);
+    void ds41_set_verify_mode(bool on);
+    bool ds41_commit_verify(int pos_start, int n_accepted_total);
+    bool ds41_dspark_draft(int32_t anchor_tok, int pos_anchor,
+                           std::vector<int32_t> & out_tokens,
+                           std::vector<float> & out_probs);
+    void ds41_dspark_inject(int pos_start, int n_tokens, int feats_row_off = 0);
 
     EngineOptions          opts_;
     GgufFile               gguf_;

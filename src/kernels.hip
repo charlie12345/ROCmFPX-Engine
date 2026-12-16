@@ -1,4 +1,5 @@
 #include "rocmfpx/kernels.hpp"
+#include "rocmfpx/kernels_ggml.hpp"
 #include "rocmfpx/usb4.hpp"
 
 #include <hip/hip_bf16.h>
@@ -61,21 +62,46 @@ __device__ __forceinline__ uint32_t dev_trellis_mul_u24(uint32_t s) {
     return lo + (hi << 24);
 }
 
+__device__ __forceinline__ uint32_t dev_trellis_mul2_u24(uint32_t s) {
+    uint32_t lo = __umul24(s, TRELLIS_MUL2_LO);
+    uint32_t hi = __umul24(s, TRELLIS_MUL2_HI);
+    return lo + (hi << 24);
+}
+
+template <uint32_t k_bits>
+__device__ __forceinline__ constexpr uint32_t dev_trellis_nwords() {
+    return (k_bits == 1u) ? 13u : (1u + 8u * k_bits);
+}
+
 template <uint32_t k_bits>
 __device__ __forceinline__ int32_t dev_trellis_pack4(uint32_t bits) {
-    const uint32_t s0 = bits & 0x3FFFu;
-    const uint32_t s1 = __builtin_amdgcn_ubfe(bits, 1u * k_bits, 14u);
-    const uint32_t s2 = __builtin_amdgcn_ubfe(bits, 2u * k_bits, 14u);
-    const uint32_t s3 = __builtin_amdgcn_ubfe(bits, 3u * k_bits, 14u);
-    const uint32_t u0 = dev_trellis_mul_u24(s0);
-    const uint32_t u1 = dev_trellis_mul_u24(s1);
-    const uint32_t u2 = dev_trellis_mul_u24(s2);
-    const uint32_t u3 = dev_trellis_mul_u24(s3);
-    uint32_t p02 = __builtin_amdgcn_sad_u8(u0, 0u, 0x02030203u);
-    p02 = __builtin_amdgcn_sad_hi_u8(u2, 0u, p02);
-    uint32_t p13 = __builtin_amdgcn_sad_u8(u1, 0u, 0x02030203u);
-    p13 = __builtin_amdgcn_sad_hi_u8(u3, 0u, p13);
-    return (int32_t) (((p02 >> 2) & 0x00FF00FFu) | ((p13 << 6) & 0xFF00FF00u));
+    if constexpr (k_bits == 1u) {
+        const uint32_t s0 = bits & 0x3FFFu;
+        const uint32_t s1 = __builtin_amdgcn_ubfe(bits, 3u, 14u);
+        const uint32_t u0 = dev_trellis_mul_u24(s0);
+        const uint32_t u1 = dev_trellis_mul2_u24(s0);
+        const uint32_t u2 = dev_trellis_mul_u24(s1);
+        const uint32_t u3 = dev_trellis_mul2_u24(s1);
+        uint32_t p02 = __builtin_amdgcn_sad_u8(u0, 0u, 0x02030203u);
+        p02 = __builtin_amdgcn_sad_hi_u8(u2, 0u, p02);
+        uint32_t p13 = __builtin_amdgcn_sad_u8(u1, 0u, 0x02030203u);
+        p13 = __builtin_amdgcn_sad_hi_u8(u3, 0u, p13);
+        return (int32_t) (((p02 >> 2) & 0x00FF00FFu) | ((p13 << 6) & 0xFF00FF00u));
+    } else {
+        const uint32_t s0 = bits & 0x3FFFu;
+        const uint32_t s1 = __builtin_amdgcn_ubfe(bits, 1u * k_bits, 14u);
+        const uint32_t s2 = __builtin_amdgcn_ubfe(bits, 2u * k_bits, 14u);
+        const uint32_t s3 = __builtin_amdgcn_ubfe(bits, 3u * k_bits, 14u);
+        const uint32_t u0 = dev_trellis_mul_u24(s0);
+        const uint32_t u1 = dev_trellis_mul_u24(s1);
+        const uint32_t u2 = dev_trellis_mul_u24(s2);
+        const uint32_t u3 = dev_trellis_mul_u24(s3);
+        uint32_t p02 = __builtin_amdgcn_sad_u8(u0, 0u, 0x02030203u);
+        p02 = __builtin_amdgcn_sad_hi_u8(u2, 0u, p02);
+        uint32_t p13 = __builtin_amdgcn_sad_u8(u1, 0u, 0x02030203u);
+        p13 = __builtin_amdgcn_sad_hi_u8(u3, 0u, p13);
+        return (int32_t) (((p02 >> 2) & 0x00FF00FFu) | ((p13 << 6) & 0xFF00FF00u));
+    }
 }
 
 template <uint32_t k_bits, bool swizzled>
@@ -89,8 +115,8 @@ __device__ __forceinline__ uint32_t dev_trellis_load_word(const uint32_t * base,
 
 template <uint32_t k_bits, bool swizzled>
 __device__ __forceinline__ int32_t dev_trellis_unpack4_at(const uint32_t * blk_base, uint32_t j) {
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
-    const uint32_t p  = (32u - 14u + k_bits) + j * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
+    const uint32_t p  = (k_bits == 1u) ? (21u + (j >> 1) * 3u) : ((32u - 14u + k_bits) + j * k_bits);
     const uint32_t wi = p >> 5;
     const uint32_t sh = p & 31u;
     const uint32_t lo = dev_trellis_load_word<k_bits, swizzled>(blk_base, wi);
@@ -223,7 +249,7 @@ template <uint32_t k_bits, bool swizzled>
 __global__ void k_dequant_trellis_to_bf16(const uint32_t * __restrict__ src,
                                           uint16_t * __restrict__ dst_bf16,
                                           int64_t n_rows, int64_t n_cols) {
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     const int64_t n_blocks_k = n_cols / 256;
 
     if constexpr (swizzled) {
@@ -1149,7 +1175,7 @@ __device__ __forceinline__ float dev_trellis_dot128_q8_swiz(const uint32_t * __r
                                                             const int32_t * __restrict__ xq,
                                                             const float * __restrict__ xd,
                                                             int half) {
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     float bsum = 0.0f;
     if constexpr (k_bits == 4u) {
         const uint32_t wbase = (uint32_t) (half * 16);
@@ -1172,7 +1198,10 @@ __device__ __forceinline__ float dev_trellis_dot128_q8_swiz(const uint32_t * __r
             bsum += (float) isum * xd[sb];
         }
     } else {
-        const uint32_t p0_init = (32u - 14u + k_bits) + (uint32_t) (half * 128) * k_bits;
+        constexpr uint32_t step4 = (k_bits == 1u) ? 6u : (4u * k_bits);
+        const uint32_t p0_init = (k_bits == 1u)
+                                   ? (21u + (uint32_t) (half * 32) * 6u)
+                                   : ((32u - 14u + k_bits) + (uint32_t) (half * 128) * k_bits);
         uint32_t cur_wi = p0_init >> 5;
         uint32_t w0 = blk[cur_wi * 16u];
         uint32_t w1 = (cur_wi + 1u < nwords) ? blk[(cur_wi + 1u) * 16u] : 0u;
@@ -1181,7 +1210,7 @@ __device__ __forceinline__ float dev_trellis_dot128_q8_swiz(const uint32_t * __r
             int isum = 0;
 #pragma unroll
             for (int q = 0; q < 8; ++q) {
-                const uint32_t p  = p0_init + (uint32_t) ((sb * 8 + q) * 4) * k_bits;
+                const uint32_t p  = p0_init + (uint32_t) (sb * 8 + q) * step4;
                 const uint32_t wi = p >> 5;
                 const uint32_t sh = p & 31u;
                 if (wi != cur_wi) {
@@ -1205,7 +1234,7 @@ __global__ void k_gemv_trellis_t1_q8(const uint32_t * __restrict__ W,
                                      const float * __restrict__ x_d,
                                      float * __restrict__ y,
                                      int64_t M, int64_t K, float scale_w, bool accumulate) {
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     const int64_t n_blocks_k = K / 256;
     const int64_t tile = blockIdx.x;
     const int lane     = threadIdx.x;
@@ -2295,6 +2324,7 @@ __global__ void k_gemv_rocmfp6_swiz_splitk_tn(const uint8_t * __restrict__ W,
     }
 }
 
+template <int NWARPS>
 __global__ void k_gemv_q6k_swiz_t1_q8(const uint8_t * __restrict__ W,
                                       const int32_t * __restrict__ x_qs,
                                       const float * __restrict__ x_d,
@@ -2309,7 +2339,7 @@ __global__ void k_gemv_q6k_swiz_t1_q8(const uint8_t * __restrict__ W,
     const int64_t row  = tile * 16 + r;
 
     float acc = 0.0f;
-    for (int64_t bk = warp; bk < n_blocks_k; bk += 4) {
+    for (int64_t bk = warp; bk < n_blocks_k; bk += NWARPS) {
         if (row < M) {
             const uint8_t * tb    = W + ((size_t) tile * (size_t) n_blocks_k + (size_t) bk) * (16 * 210);
             const uint32_t * ql32 = (const uint32_t *) tb;
@@ -2344,12 +2374,15 @@ __global__ void k_gemv_q6k_swiz_t1_q8(const uint8_t * __restrict__ W,
             acc += d * bsum;
         }
     }
-    __shared__ float smem[4][32];
-    smem[warp][lane] = acc;
+    acc += __shfl_down(acc, 16, WAVE_SIZE);
+    __shared__ float smem[NWARPS][16];
+    if (n == 0) smem[warp][r] = acc;
     __syncthreads();
     if (warp == 0 && lane < 16 && row < M) {
-        const float tot = ((smem[0][r] + smem[0][r + 16]) + (smem[1][r] + smem[1][r + 16]) +
-                           (smem[2][r] + smem[2][r + 16]) + (smem[3][r] + smem[3][r + 16])) * scale_w;
+        float tot = 0.0f;
+#pragma unroll
+        for (int w = 0; w < NWARPS; ++w) tot += smem[w][r];
+        tot *= scale_w;
         if (accumulate) y[row] += tot;
         else y[row] = tot;
     }
@@ -2406,7 +2439,7 @@ __global__ void k_gemm_trellis_tn_q8(const uint32_t * __restrict__ W,
                                      float * __restrict__ y,
                                      int64_t M, int64_t K, int64_t n_tokens,
                                      float scale_w, bool accumulate) {
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     const int64_t n_blocks_k = K / 256;
     const int64_t tile = blockIdx.x;
     const int64_t t0   = (int64_t) blockIdx.y * 4;
@@ -2452,7 +2485,10 @@ __global__ void k_gemm_trellis_tn_q8(const uint32_t * __restrict__ W,
                     if (nt > 3) a3 += d * (float) s3 * xd_b[3 * d_stride + sb];
                 }
             } else {
-                const uint32_t p0_init = (32u - 14u + k_bits) + (uint32_t) (half * 128) * k_bits;
+                constexpr uint32_t step4 = (k_bits == 1u) ? 6u : (4u * k_bits);
+                const uint32_t p0_init = (k_bits == 1u)
+                                           ? (21u + (uint32_t) (half * 32) * 6u)
+                                           : ((32u - 14u + k_bits) + (uint32_t) (half * 128) * k_bits);
                 uint32_t cur_wi = p0_init >> 5;
                 uint32_t w0 = blk[cur_wi * 16u];
                 uint32_t w1 = (cur_wi + 1u < nwords) ? blk[(cur_wi + 1u) * 16u] : 0u;
@@ -2461,7 +2497,7 @@ __global__ void k_gemm_trellis_tn_q8(const uint32_t * __restrict__ W,
                     int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
 #pragma unroll
                     for (int q = 0; q < 8; ++q) {
-                        const uint32_t p  = p0_init + (uint32_t) ((sb * 8 + q) * 4) * k_bits;
+                        const uint32_t p  = p0_init + (uint32_t) (sb * 8 + q) * step4;
                         const uint32_t wi = p >> 5;
                         const uint32_t sh = p & 31u;
                         if (wi != cur_wi) {
@@ -3314,7 +3350,7 @@ __global__ void k_gemv_trellis_t1(const uint32_t * __restrict__ W,
                                   const float * __restrict__ x,
                                   float * __restrict__ y,
                                   int64_t M, int64_t K, float scale_w, bool accumulate) {
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     const int64_t n_blocks_k = K / 256;
 
     if constexpr (swizzled) {
@@ -22538,6 +22574,16 @@ void launch_dequant_to_bf16(const void * src, uint16_t * dst_bf16,
                             int64_t n_rows, int64_t n_cols, hipStream_t stream) {
     const bool swiz = (layout == WeightLayout::AMD_TILE16_SWIZ);
     switch (type) {
+        case TensorType::Q1_5_ROCMFPX:
+            if (swiz) {
+                dim3 grid((uint32_t) (n_cols / 256), (uint32_t) ((n_rows + 15) / 16));
+                dim3 blk(16, 16);
+                hipLaunchKernelGGL((k_dequant_trellis_to_bf16<1u, true>), grid, blk, 0, stream, (const uint32_t *) src, dst_bf16, n_rows, n_cols);
+            } else {
+                dim3 grid((uint32_t) (n_cols / 256), (uint32_t) n_rows);
+                hipLaunchKernelGGL((k_dequant_trellis_to_bf16<1u, false>), grid, dim3(64), 0, stream, (const uint32_t *) src, dst_bf16, n_rows, n_cols);
+            }
+            return;
         case TensorType::Q2_T_ROCMFPX:
             if (swiz) {
                 dim3 grid((uint32_t) (n_cols / 256), (uint32_t) ((n_rows + 15) / 16));
@@ -22649,6 +22695,10 @@ void launch_dequant_to_bf16(const void * src, uint16_t * dst_bf16,
             return;
         }
         default:
+            if (is_ggml_ext_quant(type)) {
+                launch_ggml_dequant_to_bf16(src, dst_bf16, type, layout, n_rows, n_cols, stream);
+                return;
+            }
             std::fprintf(stderr, "rocmfpx: unsupported dequant type %u\n", (uint32_t) type);
             return;
     }
@@ -23223,13 +23273,14 @@ bool linear_uses_q8(const KernelContext & kctx, const DeviceTensor & W, int64_t 
     if ((size_t) n_tokens * (size_t) K > kctx.q8_act_elems) return false;
     const bool swiz_w = (W.layout == WeightLayout::AMD_TILE16_SWIZ);
     if (n_tokens <= (kctx.batch_invariant ? 512 : 128)) {
-        return (((W.type == TensorType::Q2_T_ROCMFPX || W.type == TensorType::Q3_T_ROCMFPX ||
+        return (((W.type == TensorType::Q1_5_ROCMFPX || W.type == TensorType::Q2_T_ROCMFPX || W.type == TensorType::Q3_T_ROCMFPX ||
                   W.type == TensorType::Q4_T_ROCMFPX) && swiz_w) ||
                 (W.type == TensorType::Q4_0_ROCMI4 && (swiz_w || M <= 64)) ||
                 (W.type == TensorType::Q2_0_ROCME8 || W.type == TensorType::Q2_0_ROCMFPX ||
                  W.type == TensorType::Q6_0_ROCMFPX) ||
                 (W.type == TensorType::Q6_K && (K % 256 == 0)) ||
-                (W.type == TensorType::Q8_0 || W.type == TensorType::Q8_0_ROCMFPX));
+                (W.type == TensorType::Q8_0 || W.type == TensorType::Q8_0_ROCMFPX) ||
+                (is_ggml_ext_quant(W.type) && n_tokens <= 16 && (K % get_type_traits(W.type).block_elems == 0)));
     }
     return kctx.is_gfx12 && swiz_w && (K % 64 == 0) &&
            (!W.has_hadamard || (K % 256 == 0)) &&
@@ -23357,6 +23408,13 @@ void launch_linear(KernelContext & kctx,
         }
     }
 
+    // Wave 11A Fast Path: Native Zero-Spill GGML / Unsloth Dynamic Quant GEMV (T=1) & TN GEMM (T=2..16)!
+    if (is_ggml_ext_quant(W.type) && n_tokens >= 1 && n_tokens <= 16) {
+        if (launch_ggml_linear(kctx, W, X_in, Y_f32, n_tokens, stream, accumulate, q8_ready)) {
+            return;
+        }
+    }
+
     // Fast path 1: T == 1 Preswizzled Direct-Register RDNA4 sudot4 Wave32 GEMV!
     const float sc = W.tensor_scale;
     if (n_tokens == 1 && !kctx.batch_invariant) {
@@ -23369,6 +23427,10 @@ void launch_linear(KernelContext & kctx,
         };
         const uint32_t tiles_m = (uint32_t) ((M + 15) / 16);
         switch (W.type) {
+            case TensorType::Q1_5_ROCMFPX:
+                if (swiz) { quant_x_q8(); hipLaunchKernelGGL((k_gemv_trellis_t1_q8<1u>), dim3(tiles_m), dim3(32, 4), 0, stream, (const uint32_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, sc, accumulate); }
+                else      hipLaunchKernelGGL((k_gemv_trellis_t1<1u, false>), dim3((uint32_t) ((M + 3) / 4)), dim3(32, 4), 0, stream, (const uint32_t *) W.ptr, X_in, Y_f32, M, K, sc, accumulate);
+                return;
             case TensorType::Q2_T_ROCMFPX:
                 if (swiz) { quant_x_q8(); hipLaunchKernelGGL((k_gemv_trellis_t1_q8<2u>), dim3(tiles_m), dim3(32, 4), 0, stream, (const uint32_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, sc, accumulate); }
                 else      hipLaunchKernelGGL((k_gemv_trellis_t1<2u, false>), dim3((uint32_t) ((M + 3) / 4)), dim3(32, 4), 0, stream, (const uint32_t *) W.ptr, X_in, Y_f32, M, K, sc, accumulate);
@@ -23448,10 +23510,12 @@ void launch_linear(KernelContext & kctx,
                 return;
             case TensorType::Q6_K:
                 quant_x_q8();
-                if (swiz && M >= 4096)           hipLaunchKernelGGL(k_gemv_q6k_swiz_t1_q8_nosync, dim3((tiles_m + 3) / 4), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, sc, accumulate);
-                else if (swiz)                   hipLaunchKernelGGL(k_gemv_q6k_swiz_t1_q8, dim3(tiles_m), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, sc, accumulate);
-                else if (M <= 4096 && K >= 2048) hipLaunchKernelGGL((k_gemv_q6k_t1_q8<true>),  dim3((uint32_t) M),             dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, sc, accumulate);
-                else                             hipLaunchKernelGGL((k_gemv_q6k_t1_q8<false>), dim3((uint32_t) ((M + 3) / 4)), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, sc, accumulate);
+                if (swiz && M >= 4096)                                   hipLaunchKernelGGL(k_gemv_q6k_swiz_t1_q8_nosync, dim3((tiles_m + 3) / 4), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, sc, accumulate);
+                else if (swiz && !kctx.batch_invariant && M <= 512 && K >= 4096) hipLaunchKernelGGL((k_gemv_q6k_swiz_t1_q8<16>), dim3(tiles_m), dim3(32, 16), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, sc, accumulate);
+                else if (swiz && !kctx.batch_invariant && M <= 1024 && K >= 2048) hipLaunchKernelGGL((k_gemv_q6k_swiz_t1_q8<8>), dim3(tiles_m), dim3(32, 8), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, sc, accumulate);
+                else if (swiz)                                           hipLaunchKernelGGL((k_gemv_q6k_swiz_t1_q8<4>), dim3(tiles_m), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, sc, accumulate);
+                else if (M <= 4096 && K >= 2048)                         hipLaunchKernelGGL((k_gemv_q6k_t1_q8<true>),  dim3((uint32_t) M),             dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, sc, accumulate);
+                else                                                     hipLaunchKernelGGL((k_gemv_q6k_t1_q8<false>), dim3((uint32_t) ((M + 3) / 4)), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, sc, accumulate);
                 return;
             case TensorType::Q8_0:
                 quant_x_q8();
@@ -23545,7 +23609,7 @@ void launch_linear(KernelContext & kctx,
         }
         const bool swiz = (W.layout == WeightLayout::AMD_TILE16_SWIZ);
         const bool tn_ok = (K % 32 == 0) && (
-            ((W.type == TensorType::Q2_T_ROCMFPX || W.type == TensorType::Q3_T_ROCMFPX ||
+            ((W.type == TensorType::Q1_5_ROCMFPX || W.type == TensorType::Q2_T_ROCMFPX || W.type == TensorType::Q3_T_ROCMFPX ||
               W.type == TensorType::Q4_T_ROCMFPX) && swiz) ||
             (W.type == TensorType::Q4_0_ROCMI4 && (swiz || M <= 64)) ||
             (W.type == TensorType::Q2_0_ROCME8 || W.type == TensorType::Q2_0_ROCMFPX ||
@@ -23561,6 +23625,9 @@ void launch_linear(KernelContext & kctx,
             const uint32_t tiles_m = (uint32_t) ((M + 15) / 16);
             const uint32_t gy = (uint32_t) ((n_tokens + 3) / 4);
             switch (W.type) {
+                case TensorType::Q1_5_ROCMFPX:
+                    hipLaunchKernelGGL((k_gemm_trellis_tn_q8<1u>), dim3(tiles_m, gy), dim3(32, 4), 0, stream, (const uint32_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
+                    return;
                 case TensorType::Q2_T_ROCMFPX:
                     hipLaunchKernelGGL((k_gemm_trellis_tn_q8<2u>), dim3(tiles_m, gy), dim3(32, 4), 0, stream, (const uint32_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
                     return;
@@ -23613,7 +23680,7 @@ void launch_linear(KernelContext & kctx,
                     const uint32_t nw4  = (gy64 == 1u) ? (uint32_t) ((n_tokens + 15) / 16) : 4u;
                     if (kctx.is_gfx12 && swiz && (K % 256 == 0) && M >= 65536 && (n_tokens >= 9 || kctx.batch_invariant)) hipLaunchKernelGGL(k_wmma_i8_gemm_q6k_swiz_t64, dim3((tiles_m + 3) / 4, gy64), dim3(32, nw4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
                     else if (kctx.is_gfx12 && swiz && (K % 256 == 0) && M >= 2048 && (n_tokens >= 9 || kctx.batch_invariant)) hipLaunchKernelGGL(k_wmma_i8_gemm_q6k_swiz_k4_t64, dim3(tiles_m, gy64), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
-                    else if (kctx.is_gfx12 && swiz && (K % 256 == 0) && M >= 256 && (n_tokens >= 9 || kctx.batch_invariant)) hipLaunchKernelGGL(k_wmma_i8_gemm_q6k_swiz_k4_t32, dim3(tiles_m, gy32), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
+                    else if (kctx.is_gfx12 && swiz && (K % 256 == 0) && M >= 256 && (n_tokens >= 5 || kctx.batch_invariant)) hipLaunchKernelGGL(k_wmma_i8_gemm_q6k_swiz_k4_t32, dim3(tiles_m, gy32), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
                     else if (swiz && M >= 65536 && (n_tokens >= 9 || kctx.batch_invariant)) hipLaunchKernelGGL((k_gemm_q6k_swiz_tn_q8_nosync<16>), dim3((tiles_m + 3) / 4, (uint32_t) ((n_tokens + 15) / 16)), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
                     else if (swiz && M >= 65536)             hipLaunchKernelGGL((k_gemm_q6k_swiz_tn_q8_nosync<8>),  dim3((tiles_m + 3) / 4, (uint32_t) ((n_tokens + 7) / 8)),   dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
                     else if (swiz)                           hipLaunchKernelGGL(k_gemm_q6k_swiz_tn_q8, dim3(tiles_m, gy), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc, accumulate);
@@ -23904,8 +23971,20 @@ bool launch_moe_ffn(KernelContext & kctx,
          W_down_shexp->ne[0] == d_ff_sh && W_down_shexp->ne[1] == d_model) &&
         (d_ff_exp % 32 == 0) && (d_ff_sh <= 3 * d_ff_exp) && (d_model % 4 == 0) && kctx.d_splitk_buf != nullptr;
 
+    const bool ggml_moe_gpu_ok =
+        !out_bf16 &&
+        (n_tokens >= 1 && n_tokens <= 32) &&
+        is_ggml_moe_quant(W_gate_exps.type) && is_ggml_moe_quant(W_down_exps.type) &&
+        (W_gate_exps.type == W_up_exps.type) && (W_gate_exps.layout == W_up_exps.layout) &&
+        (W_gate_exps.tier == MemoryTier::VRAM && W_up_exps.tier == MemoryTier::VRAM && W_down_exps.tier == MemoryTier::VRAM) &&
+        (!W_gate_exps.has_hadamard && !W_up_exps.has_hadamard && !W_down_exps.has_hadamard) &&
+        (d_model % (int) get_type_traits(W_gate_exps.type).block_elems == 0) &&
+        (d_ff_exp % (int) get_type_traits(W_down_exps.type).block_elems == 0) &&
+        (d_ff_exp % 32 == 0) && (d_model % 16 == 0);
+
     // 2. Parallel Wave32 Softmax/Sigmoid + Top-K (or DeepSeek-V3 group-limited Top-K)
-    if (!t1_gpu_ok) {
+    const bool skip_exp_counts = t1_gpu_ok || ggml_moe_gpu_ok;
+    if (!skip_exp_counts) {
         (void) hipMemsetAsync(kctx.moe_expert_counts, 0, (size_t) n_experts * sizeof(int32_t), stream);
     }
     const bool use_group_router = (moe_n_group > 1 && moe_topk_group > 0 && moe_topk_group < moe_n_group &&
@@ -23914,7 +23993,7 @@ bool launch_moe_ffn(KernelContext & kctx,
         // Already computed Top-K, normalized weights, and shexp_gate inside k_moe_router_topk_f32_shexp_t1!
     } else if (use_group_router) {
         launch_moe_topk_group_limited(router_logits, kctx.moe_topk_ids, kctx.moe_topk_weights,
-                                      t1_gpu_ok ? nullptr : kctx.moe_expert_counts,
+                                      skip_exp_counts ? nullptr : kctx.moe_expert_counts,
                                       (int) n_tokens, n_experts, n_expert_used,
                                       moe_n_group, moe_topk_group, norm_topk_prob,
                                       exp_probs_b, use_sigmoid, routed_scaling_factor, stream);
@@ -23922,12 +24001,19 @@ bool launch_moe_ffn(KernelContext & kctx,
         const bool topk_need_shexp = fuse_shexp && !router_fused_shexp;
         hipLaunchKernelGGL(k_moe_topk_softmax, dim3((uint32_t) n_tokens, topk_need_shexp ? 2u : 1u), dim3(WAVE_SIZE), 0, stream,
                            router_logits, kctx.moe_topk_ids, kctx.moe_topk_weights,
-                           t1_gpu_ok ? nullptr : kctx.moe_expert_counts, (int) n_tokens, n_experts, n_expert_used, norm_topk_prob,
+                           skip_exp_counts ? nullptr : kctx.moe_expert_counts, (int) n_tokens, n_experts, n_expert_used, norm_topk_prob,
                            topk_need_shexp ? X_f32 : nullptr,
                            topk_need_shexp ? w_router_shexp : nullptr,
                            topk_need_shexp ? kctx.d_splitk_buf : nullptr,
                            (int64_t) d_model,
                            exp_probs_b, use_sigmoid, routed_scaling_factor, exp_probs_scale);
+    }
+
+    if (ggml_moe_gpu_ok) {
+        if (launch_ggml_moe_experts_gpu(kctx, W_gate_exps, W_up_exps, W_down_exps, X_f32, Y_f32,
+                                        n_tokens, n_expert_used, stream, reuse_q8, use_geglu, swiglu_limit)) {
+            return false;
+        }
     }
 
     if (t1_gpu_ok) {
@@ -25172,6 +25258,10 @@ bool launch_moe_ffn(KernelContext & kctx,
 
 void launch_embed_lookup(const DeviceTensor & embd, const int32_t * token_ids_dev,
                          float * out_f32, int64_t n_tokens, hipStream_t stream) {
+    if (is_ggml_ext_quant(embd.type)) {
+        launch_ggml_embed_lookup(embd, token_ids_dev, out_f32, n_tokens, stream);
+        return;
+    }
     const int64_t dim = embd.ne[0];
     dim3 grid((uint32_t) ((dim + 255) / 256), (uint32_t) n_tokens);
     hipLaunchKernelGGL(k_embed_lookup, grid, dim3(256), 0, stream,
