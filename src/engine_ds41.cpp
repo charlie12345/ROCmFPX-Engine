@@ -449,9 +449,38 @@ struct Ds41DSparkState {
     float *   d_conf_scalar = nullptr; // [1]
 };
 
+struct Ds41PrefixCkpt {
+    bool                                valid = false;
+    bool                                has_kv = false;
+    int                                 plen = 0;
+    std::vector<std::vector<uint16_t>>  window_rings;     // [n_layers][win_size * head_dim]
+    std::vector<std::vector<float>>     comp_kv_states;   // [n_layers][head_dim] (empty if !is_kv_source || ratio<=1)
+    std::vector<std::vector<float>>     comp_sc_states;   // [n_layers][head_dim]
+    std::vector<std::vector<uint16_t>>  compress_kvs;     // [n_layers][c_len * head_dim] (only when has_kv)
+    std::vector<std::vector<uint16_t>>  index_ks;         // [n_layers][c_len * idx_dim]  (only when has_kv)
+    std::vector<std::vector<uint16_t>>  dspark_rings;     // [ds.n_layers][ds.window_size * head_dim]
+    int                                 dspark_ring_end_pos = -1;
+    std::vector<int32_t>                engram_comp_hist;
+
+    void clear() {
+        valid = false;
+        has_kv = false;
+        plen = 0;
+        window_rings.clear();
+        comp_kv_states.clear();
+        comp_sc_states.clear();
+        compress_kvs.clear();
+        index_ks.clear();
+        dspark_rings.clear();
+        dspark_ring_end_pos = -1;
+        engram_comp_hist.clear();
+    }
+};
+
 struct InferenceEngine::Ds41Runtime {
     std::vector<Ds41Rank> ranks;
     Ds41DSparkState       dspark;
+    Ds41PrefixCkpt        ckpts[RankState::MAX_PREFIX_CKPTS];
 
     // Engram state (2 layers: [1, 14])
     bool                  has_engram = false;
@@ -594,6 +623,160 @@ void InferenceEngine::reset_deepseek41_state() {
     ds41_->engram_comp_hist.clear();
     ds41_->verify_mode = false;
     ds41_->verify_n_tokens = 0;
+}
+
+void InferenceEngine::clear_ds41_prefix_checkpoints() {
+    if (!ds41_) return;
+    for (int sl = 0; sl < RankState::MAX_PREFIX_CKPTS; ++sl) {
+        ds41_->ckpts[sl].clear();
+    }
+}
+
+void InferenceEngine::save_ds41_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens, bool save_kv) {
+    if (!ds41_ || ds41_->ranks.empty() || slot < 0 || slot >= RankState::MAX_PREFIX_CKPTS || prefix_tokens.empty()) return;
+    const ModelConfig & cfg = gguf_.config();
+    const int n_layers = (int) cfg.n_layer;
+    const int hd       = (int) cfg.head_dim_k;
+    const int idx_dim  = (int) (cfg.index_head_dim > 0 ? cfg.index_head_dim : 128);
+    const int win_size = (int) (cfg.sliding_window > 0 ? cfg.sliding_window : 128);
+    const int plen     = (int) prefix_tokens.size();
+    // Cap full CSA2 KV host snapshot at <= 32K tokens (~400 MB) so host RAM stays bounded!
+    const bool do_kv   = save_kv && (plen <= 32768);
+
+    auto & ck = ds41_->ckpts[slot];
+    ck.clear();
+    ck.valid  = true;
+    ck.has_kv = do_kv;
+    ck.plen   = plen;
+    ck.window_rings.resize((size_t) n_layers);
+    ck.comp_kv_states.resize((size_t) n_layers);
+    ck.comp_sc_states.resize((size_t) n_layers);
+    if (do_kv) {
+        ck.compress_kvs.resize((size_t) n_layers);
+        ck.index_ks.resize((size_t) n_layers);
+    }
+
+    auto & dr0 = ds41_->ranks[0];
+    (void) hipSetDevice(dr0.device_id);
+    hipStream_t st0 = mem_.compute_stream(dr0.rank);
+    for (int il = 0; il < n_layers; ++il) {
+        const auto & dl = dr0.layers[(size_t) il];
+        if (dl.window_ring_f16) {
+            ck.window_rings[(size_t) il].resize((size_t) win_size * hd);
+            (void) hipMemcpyAsync(ck.window_rings[(size_t) il].data(), dl.window_ring_f16,
+                                  ck.window_rings[(size_t) il].size() * sizeof(uint16_t), hipMemcpyDeviceToHost, st0);
+        }
+        if (dl.comp_kv_state && dl.comp_score_state) {
+            ck.comp_kv_states[(size_t) il].resize((size_t) hd);
+            ck.comp_sc_states[(size_t) il].resize((size_t) hd);
+            (void) hipMemcpyAsync(ck.comp_kv_states[(size_t) il].data(), dl.comp_kv_state,
+                                  (size_t) hd * sizeof(float), hipMemcpyDeviceToHost, st0);
+            (void) hipMemcpyAsync(ck.comp_sc_states[(size_t) il].data(), dl.comp_score_state,
+                                  (size_t) hd * sizeof(float), hipMemcpyDeviceToHost, st0);
+        }
+        if (do_kv && dl.is_kv_source && dl.compress_kv_f16 && dl.index_k_f16) {
+            const size_t c_len = (size_t) (plen / std::max(1, dl.compress_ratio));
+            if (c_len > 0) {
+                ck.compress_kvs[(size_t) il].resize(c_len * hd);
+                ck.index_ks[(size_t) il].resize(c_len * idx_dim);
+                (void) hipMemcpyAsync(ck.compress_kvs[(size_t) il].data(), dl.compress_kv_f16,
+                                      ck.compress_kvs[(size_t) il].size() * sizeof(uint16_t), hipMemcpyDeviceToHost, st0);
+                (void) hipMemcpyAsync(ck.index_ks[(size_t) il].data(), dl.index_k_f16,
+                                      ck.index_ks[(size_t) il].size() * sizeof(uint16_t), hipMemcpyDeviceToHost, st0);
+            }
+        }
+    }
+    (void) hipStreamSynchronize(st0);
+
+    if (ds41_->dspark.enabled) {
+        auto & ds = ds41_->dspark;
+        ck.dspark_ring_end_pos = ds.ring_end_pos;
+        ck.dspark_rings.resize((size_t) ds.n_layers);
+        (void) hipSetDevice(ranks_[ds.owner_rank].device_id);
+        hipStream_t stds = mem_.compute_stream(ds.owner_rank);
+        for (int l = 0; l < ds.n_layers; ++l) {
+            if (ds.layers[(size_t) l].window_ring_f16) {
+                ck.dspark_rings[(size_t) l].resize((size_t) ds.window_size * hd);
+                (void) hipMemcpyAsync(ck.dspark_rings[(size_t) l].data(), ds.layers[(size_t) l].window_ring_f16,
+                                      ck.dspark_rings[(size_t) l].size() * sizeof(uint16_t), hipMemcpyDeviceToHost, stds);
+            }
+        }
+        (void) hipStreamSynchronize(stds);
+    }
+
+    if (ds41_->has_engram) {
+        const size_t n_e = std::min<size_t>((size_t) plen, ds41_->engram_comp_hist.size());
+        ck.engram_comp_hist.assign(ds41_->engram_comp_hist.begin(), ds41_->engram_comp_hist.begin() + (ptrdiff_t) n_e);
+    }
+
+    ckpt_tokens_[slot]    = prefix_tokens;
+    ckpt_has_kv_[slot]    = do_kv;
+    ckpt_last_used_[slot] = ++ckpt_lru_clock_;
+}
+
+bool InferenceEngine::restore_ds41_prefix_checkpoint(int slot, bool need_kv_restore) {
+    if (!ds41_ || ds41_->ranks.empty() || slot < 0 || slot >= RankState::MAX_PREFIX_CKPTS) return false;
+    const auto & ck = ds41_->ckpts[slot];
+    if (!ck.valid || ck.plen != (int) ckpt_tokens_[slot].size()) return false;
+    if (need_kv_restore && !ck.has_kv) return false;
+
+    const ModelConfig & cfg = gguf_.config();
+    const int n_layers = (int) cfg.n_layer;
+    for (auto & dr : ds41_->ranks) {
+        (void) hipSetDevice(dr.device_id);
+        hipStream_t st = mem_.compute_stream(dr.rank);
+        for (int il = 0; il < n_layers; ++il) {
+            auto & dl = dr.layers[(size_t) il];
+            if (dl.window_ring_f16 && il < (int) ck.window_rings.size() && !ck.window_rings[(size_t) il].empty()) {
+                (void) hipMemcpyAsync(dl.window_ring_f16, ck.window_rings[(size_t) il].data(),
+                                      ck.window_rings[(size_t) il].size() * sizeof(uint16_t), hipMemcpyHostToDevice, st);
+            }
+            if (dl.comp_kv_state && dl.comp_score_state &&
+                il < (int) ck.comp_kv_states.size() && !ck.comp_kv_states[(size_t) il].empty()) {
+                (void) hipMemcpyAsync(dl.comp_kv_state, ck.comp_kv_states[(size_t) il].data(),
+                                      ck.comp_kv_states[(size_t) il].size() * sizeof(float), hipMemcpyHostToDevice, st);
+                (void) hipMemcpyAsync(dl.comp_score_state, ck.comp_sc_states[(size_t) il].data(),
+                                      ck.comp_sc_states[(size_t) il].size() * sizeof(float), hipMemcpyHostToDevice, st);
+            }
+            if (need_kv_restore && dl.is_kv_source && dl.compress_kv_f16 && dl.index_k_f16 &&
+                il < (int) ck.compress_kvs.size() && !ck.compress_kvs[(size_t) il].empty()) {
+                (void) hipMemcpyAsync(dl.compress_kv_f16, ck.compress_kvs[(size_t) il].data(),
+                                      ck.compress_kvs[(size_t) il].size() * sizeof(uint16_t), hipMemcpyHostToDevice, st);
+                (void) hipMemcpyAsync(dl.index_k_f16, ck.index_ks[(size_t) il].data(),
+                                      ck.index_ks[(size_t) il].size() * sizeof(uint16_t), hipMemcpyHostToDevice, st);
+            }
+        }
+        (void) hipStreamSynchronize(st);
+    }
+
+    if (ds41_->dspark.enabled) {
+        auto & ds = ds41_->dspark;
+        ds.ring_end_pos = ck.dspark_ring_end_pos;
+        (void) hipSetDevice(ranks_[ds.owner_rank].device_id);
+        hipStream_t stds = mem_.compute_stream(ds.owner_rank);
+        for (int l = 0; l < ds.n_layers && l < (int) ck.dspark_rings.size(); ++l) {
+            if (ds.layers[(size_t) l].window_ring_f16 && !ck.dspark_rings[(size_t) l].empty()) {
+                (void) hipMemcpyAsync(ds.layers[(size_t) l].window_ring_f16, ck.dspark_rings[(size_t) l].data(),
+                                      ck.dspark_rings[(size_t) l].size() * sizeof(uint16_t), hipMemcpyHostToDevice, stds);
+            }
+        }
+        (void) hipStreamSynchronize(stds);
+    }
+
+    if (ds41_->has_engram) {
+        ds41_->engram_comp_hist = ck.engram_comp_hist;
+    }
+    ds41_->verify_mode = false;
+    ds41_->verify_n_tokens = 0;
+
+    cur_pos_       = ck.plen;
+    cached_tokens_ = ckpt_tokens_[slot];
+    if (need_kv_restore) {
+        live_kv_tokens_ = ckpt_tokens_[slot];
+    } else if ((int) live_kv_tokens_.size() > ck.plen) {
+        live_kv_tokens_.resize((size_t) ck.plen);
+    }
+    return true;
 }
 
 // =============================================================================
@@ -1166,9 +1349,9 @@ bool InferenceEngine::load_deepseek41() {
         ds41_->ranks[1].exp_end   = n_exp;
     }
 
-    // Desktop-safe bounded L2 Host RAM budget (NEVER mlocked, always preserves >= 14 GiB MemAvailable!)
+    // Desktop-safe bounded L2 Host RAM budget (NEVER mlocked, preserves >= 7 GiB MemAvailable so 119 GiB T172 hits 100% resident!)
     const size_t mem_avail = ds41_read_mem_available_bytes();
-    const size_t os_reserve = 14ull * 1024 * 1024 * 1024; // 14 GiB desktop & OS headroom!
+    const size_t os_reserve = 7ull * 1024 * 1024 * 1024; // 7 GiB desktop & OS headroom!
     size_t total_l2_budget = (mem_avail > os_reserve) ? (mem_avail - os_reserve) : (32ull * 1024 * 1024 * 1024);
     if (opts_.mem.moe_ram_cache_mb > 0) {
         const size_t req_l2 = opts_.mem.moe_ram_cache_mb * 1024ull * 1024ull;
@@ -2335,6 +2518,14 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
         ds41_dspark_inject(pos, n_tokens, 0);
         (void) hipSetDevice(ds41_->ranks[ds41_->dspark.owner_rank].device_id);
         (void) hipStreamSynchronize(mem_.compute_stream(ds41_->dspark.owner_rank));
+    }
+
+    // Track exact live KV token prefix for zero-latency multi-turn prefix reuse & checkpointing!
+    if (pos > (int) live_kv_tokens_.size()) {
+        live_kv_tokens_.clear();
+    } else {
+        live_kv_tokens_.resize((size_t) (pos + n_tokens));
+        for (int t = 0; t < n_tokens; ++t) live_kv_tokens_[(size_t) (pos + t)] = token_ids[t];
     }
 
     ++ds41_->prof_steps;

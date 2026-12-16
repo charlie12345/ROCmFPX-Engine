@@ -550,7 +550,8 @@ struct SamplingParams {
     std::vector<std::string> stop_strings;
 };
 
-using StreamTokenCallback = std::function<bool(int32_t token_id, const std::string & piece)>;
+using StreamTokenCallback     = std::function<bool(int32_t token_id, const std::string & piece)>;
+using PrefillProgressCallback = std::function<bool(int done_tokens, int total_tokens)>;
 
 struct RunMetrics {
     int    prompt_tokens        = 0;
@@ -629,7 +630,8 @@ public:
                          const SamplingParams & sp,
                          RunMetrics & out,
                          const StreamTokenCallback & on_token = nullptr,
-                         int prefix_ckpt_len = 0);
+                         int prefix_ckpt_len = 0,
+                         const PrefillProgressCallback & on_prefill = nullptr);
 
     int max_seq_len() const { return opts_.max_seq_len; }
     int parallel_slots() const { return opts_.parallel_slots; }
@@ -832,6 +834,11 @@ private:
                            std::vector<int32_t> & out_tokens,
                            std::vector<float> & out_probs);
     void ds41_dspark_inject(int pos_start, int n_tokens, int feats_row_off = 0);
+    void save_ds41_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens, bool save_kv);
+    bool restore_ds41_prefix_checkpoint(int slot, bool need_kv_restore);
+    void clear_ds41_prefix_checkpoints();
+
+    PrefillProgressCallback prefill_progress_cb_;
 
     EngineOptions          opts_;
     GgufFile               gguf_;

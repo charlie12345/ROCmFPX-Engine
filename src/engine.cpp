@@ -2314,6 +2314,7 @@ void InferenceEngine::reset_kv_cache() {
     }
     reset_live_state_only();
     live_kv_tokens_.clear();
+    if (ds41_) clear_ds41_prefix_checkpoints();
     for (int sl = 0; sl < RankState::MAX_PREFIX_CKPTS; ++sl) {
         ckpt_tokens_[sl].clear();
         ckpt_has_kv_[sl]          = false;
@@ -6882,6 +6883,9 @@ bool InferenceEngine::forward_tokens(const std::vector<int32_t> & tokens,
         if (!forward_chunk(tokens.data() + done, chunk, pos + done, tmp, false, df_keep_from, is_last && skip_argmax_sync)) return false;
         if (is_last) out_argmax = std::move(tmp);
         done += chunk;
+        if (prefill_progress_cb_ && !is_last) {
+            if (!prefill_progress_cb_(pos + done, eff_end)) return false;
+        }
     }
     return true;
 }
@@ -7614,8 +7618,11 @@ bool InferenceEngine::fetch_gpu_topk_rows(int n_rows, int top_k_fetch,
 }
 
 void InferenceEngine::save_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens, bool save_kv) {
-    if (ds41_) return;
     if (slot < 0 || slot >= RankState::MAX_PREFIX_CKPTS || prefix_tokens.empty()) return;
+    if (ds41_) {
+        save_ds41_prefix_checkpoint(slot, prefix_tokens, save_kv);
+        return;
+    }
     if (comm_.is_usb4_distributed()) {
         if (slot > RankState::END_OF_PROMPT_SLOT) return;
         if (comm_.global_rank(0) == 0 && comm_.ctrl().is_connected()) {
@@ -7766,7 +7773,7 @@ bool InferenceEngine::restore_prefix_checkpoint(int slot) {
         (void) comm_.ctrl().send_cmd(hdr);
     }
     const ModelConfig & cfg = gguf_.config();
-    if (ds41_) return false;
+    if (ds41_) return restore_ds41_prefix_checkpoint(slot, need_kv_restore);
     for (auto & rs : ranks_) {
         (void) hipSetDevice(rs.device_id);
         hipStream_t st = mem_.compute_stream(rs.rank);
@@ -8093,7 +8100,8 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
                                       const SamplingParams & sp,
                                       RunMetrics & out,
                                       const StreamTokenCallback & on_token,
-                                      int prefix_ckpt_len) {
+                                      int prefix_ckpt_len,
+                                      const PrefillProgressCallback & on_prefill) {
     if (!dp_replicas_.empty()) {
         const int idx = pick_dp_replica(prompt_ids_in);
         struct DpGuard {
@@ -8103,13 +8111,19 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
         InferenceEngine & rep = *dp_replicas_[(size_t) idx];
         if (rep.parallel_slots() <= 1) {
             std::lock_guard<std::mutex> rlk(*dp_rep_mtx_[(size_t) idx]);
-            return rep.generate_tokens(prompt_ids_in, max_new_tokens, sp, out, on_token, prefix_ckpt_len);
+            return rep.generate_tokens(prompt_ids_in, max_new_tokens, sp, out, on_token, prefix_ckpt_len, on_prefill);
         }
-        return rep.generate_tokens(prompt_ids_in, max_new_tokens, sp, out, on_token, prefix_ckpt_len);
+        return rep.generate_tokens(prompt_ids_in, max_new_tokens, sp, out, on_token, prefix_ckpt_len, on_prefill);
     }
     if (opts_.parallel_slots > 1) {
         return generate_tokens_batched(prompt_ids_in, max_new_tokens, sp, out, on_token);
     }
+
+    struct PrefillCbGuard {
+        PrefillProgressCallback & ref;
+        PrefillCbGuard(PrefillProgressCallback & r, const PrefillProgressCallback & cb) : ref(r) { ref = cb; }
+        ~PrefillCbGuard() { ref = nullptr; }
+    } pf_cb_guard(prefill_progress_cb_, on_prefill);
 
     out = RunMetrics{};
     out.load_time_ms = load_time_ms_;
@@ -8253,7 +8267,7 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
 
     const int periodic_stride = 4096;
     const bool do_periodic = sp.cache_prompt && !comm_.is_usb4_distributed() &&
-                             gguf_.config().ssm_inner_size > 0 &&
+                             (gguf_.config().ssm_inner_size > 0 || ds41_ != nullptr) &&
                              (total_prompt_len - start_pos) > periodic_stride;
     int seg_pos = start_pos;
     if (do_periodic) {

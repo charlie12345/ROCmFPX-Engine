@@ -3676,12 +3676,26 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                     think_disabled);
 
                 RunMetrics m;
+                auto last_ka = std::chrono::steady_clock::now();
                 const bool gen_ok = engine.generate_tokens(
                     pbr.tokens, max_tokens, sp, m,
                     [&](int32_t tid, const std::string & piece) -> bool {
                         return parser.feed(tid, piece);
                     },
-                    pbr.prefix_ckpt_len);
+                    pbr.prefix_ckpt_len,
+                    [&](int /*done_tok*/, int /*tot_tok*/) -> bool {
+                        if (!sock_ok) return false;
+                        // Emit a valid empty OpenAI delta chunk every >=4s during long prefills so
+                        // BOTH socket-level AND OpenAI-SDK async-iterator watchdogs stay alive & detect disconnects!
+                        const auto now_ka = std::chrono::steady_clock::now();
+                        if (std::chrono::duration<double>(now_ka - last_ka).count() >= 4.0) {
+                            last_ka = now_ka;
+                            sock_ok = send_str(cfd, make_sse_chunk(cmpl_id, created, req_model, "{}", nullptr));
+                        } else {
+                            sock_ok = send_str(cfd, ": keepalive\n\n");
+                        }
+                        return sock_ok;
+                    });
                 if (gen_ok && sock_ok) {
                     (void) parser.finish();
                     const std::string fr = (parser.tool_call_count() > 0) ? "tool_calls" : m.finish_reason;
@@ -3704,6 +3718,11 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                                  "[HTTP] POST %s (SSE) | prompt=%d (cached=%d) | gen=%d | prefill=%.0f tok/s (%.1f ms) | decode=%.1f tok/s | tools=%d | finish=%s\n",
                                  req.path.c_str(), m.prompt_tokens, m.cached_prefix_tokens, m.generated_tokens,
                                  m.prefill_tok_s, m.prefill_ms, m.decode_tok_s, parser.tool_call_count(), fr.c_str());
+                } else {
+                    std::fprintf(stderr,
+                                 "[HTTP] POST %s (SSE) ABORTED | prompt=%d (cached=%d) | gen=%d | gen_ok=%d sock_ok=%d\n",
+                                 req.path.c_str(), m.prompt_tokens, m.cached_prefix_tokens, m.generated_tokens,
+                                 (int) gen_ok, (int) sock_ok);
                 }
             } else {
                 std::string full_reasoning;
@@ -4083,7 +4102,12 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 const bool gen_ok = engine.generate_tokens(
                     pbr.tokens, max_tokens, sp, m,
                     [&](int32_t tid, const std::string & piece) -> bool { return parser.feed(tid, piece); },
-                    pbr.prefix_ckpt_len);
+                    pbr.prefix_ckpt_len,
+                    [&](int /*done_tok*/, int /*tot_tok*/) -> bool {
+                        if (!sock_ok) return false;
+                        sock_ok = send_str(cfd, ": keepalive\n\n");
+                        return sock_ok;
+                    });
                 if (gen_ok && sock_ok) {
                     (void) parser.finish();
                     Json out_arr = Json::make_arr();
