@@ -910,6 +910,10 @@ bool InferenceEngine::load_deepseek41() {
         rs.h_argmax_id  = (int32_t *) mem_.alloc_pinned((size_t) max_V * sizeof(int32_t));
         rs.h_argmax_val = (float *)   mem_.alloc_pinned((size_t) max_V * sizeof(float));
         if (r == 0) {
+            // ranks_[0].d_logits holds the full merged [max_V, vocab] logits for copy_logits_row / fetch_gpu_topk_rows!
+            rs.lm_head_vocab_local  = vocab;
+            rs.lm_head_vocab_offset = 0;
+            rs.tp_lm_sharded        = false;
             rs.d_logits           = (float *)   mem_.alloc_vram(dev, (size_t) max_V * (size_t) vocab * sizeof(float));
             rs.d_sample_topk_ids  = (int32_t *) mem_.alloc_vram(dev, (size_t) max_V * 32 * sizeof(int32_t));
             rs.d_sample_topk_vals = (float *)   mem_.alloc_vram(dev, (size_t) max_V * 32 * sizeof(float));
@@ -1349,9 +1353,9 @@ bool InferenceEngine::load_deepseek41() {
         ds41_->ranks[1].exp_end   = n_exp;
     }
 
-    // Desktop-safe bounded L2 Host RAM budget (NEVER mlocked, preserves >= 7 GiB MemAvailable so 119 GiB T172 hits 100% resident!)
+    // Desktop-safe bounded L2 Host RAM budget (NEVER mlocked, preserves >= 6 GiB MemAvailable so 262K T172 hits 100% resident!)
     const size_t mem_avail = ds41_read_mem_available_bytes();
-    const size_t os_reserve = 7ull * 1024 * 1024 * 1024; // 7 GiB desktop & OS headroom!
+    const size_t os_reserve = 6ull * 1024 * 1024 * 1024; // 6 GiB desktop & OS headroom!
     size_t total_l2_budget = (mem_avail > os_reserve) ? (mem_avail - os_reserve) : (32ull * 1024 * 1024 * 1024);
     if (opts_.mem.moe_ram_cache_mb > 0) {
         const size_t req_l2 = opts_.mem.moe_ram_cache_mb * 1024ull * 1024ull;
@@ -1939,8 +1943,10 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                     launch_linear(rs.kctx, dl.idx_q_b,  dr.d_qr,   dr.d_idx_q, n_tokens, nullptr, st, false, false, false);
                     launch_ds41_rope_interleaved(dr.d_idx_q, dr.d_cos_yarn, dr.d_sin_yarn, n_tokens, dr.idx_head_loc, idx_dim, rd, pos, 1, false, st);
                     launch_linear(rs.kctx, dl.idx_proj, dr.d_norm, dr.d_idx_w, n_tokens, nullptr, st, false, false, false);
+                    const uint8_t * cm_sc = dl.uses_cands ? dr.d_cand_mask : nullptr;
                     launch_ds41_indexer_scores(dr.d_idx_q, cur_idx_k_r, dr.d_idx_w, dr.d_idx_scores,
-                                               n_tokens, comp_len, dr.idx_head_loc, idx_h_g, idx_dim, st);
+                                               n_tokens, comp_len, dr.idx_head_loc, idx_h_g, idx_dim, st,
+                                               cm_sc, pos, ratio);
                     p2p_ar_self(dr.d_idx_scores, (size_t) n_tokens * (size_t) comp_len);
                     if (dl.is_cand_source) {
                         launch_ds41_indexer_candidates(dr.d_idx_scores, dr.d_cand_mask, n_tokens, comp_len, pos, ratio,
@@ -2180,8 +2186,10 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                 launch_linear(rs.kctx, dl.idx_q_b,  dr.d_qr,   dr.d_idx_q, n_tokens, nullptr, st, false, false, false);
                 launch_ds41_rope_interleaved(dr.d_idx_q, dr.d_cos_yarn, dr.d_sin_yarn, n_tokens, dr.idx_head_loc, idx_dim, rd, pos, 1, false, st);
                 launch_linear(rs.kctx, dl.idx_proj, dr.d_norm, dr.d_idx_w, n_tokens, nullptr, st, false, false, false);
+                const uint8_t * cm_sc = dl.uses_cands ? dr.d_cand_mask : nullptr;
                 launch_ds41_indexer_scores(dr.d_idx_q, cur_idx_k[(size_t) r], dr.d_idx_w, dr.d_idx_scores,
-                                           n_tokens, comp_len, dr.idx_head_loc, idx_h_g, idx_dim, st);
+                                           n_tokens, comp_len, dr.idx_head_loc, idx_h_g, idx_dim, st,
+                                           cm_sc, pos, ratio);
             }
         });
 

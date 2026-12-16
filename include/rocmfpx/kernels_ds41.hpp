@@ -135,7 +135,10 @@ void launch_ds41_indexer_scores(const float * q,
                                 float * out_scores,
                                 int T, int compress_len,
                                 int n_head_loc, int n_head_global, int head_dim,
-                                hipStream_t stream);
+                                hipStream_t stream,
+                                const uint8_t * cand_mask = nullptr,
+                                int start_pos = 0,
+                                int ratio = 0);
 
 // 12. Two-level candidate block selection (layer 20, block_size=8, topk_blocks=2048).
 //     Produces uint8_t mask [T, compress_len] (1=keep, 0=mask out) with causal reachability and last-block pinning.

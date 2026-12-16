@@ -546,8 +546,117 @@ __global__ void k_ds41_f32_to_f16_store(const float * __restrict__ src_f32,
 // 4. Lightning Indexer: Scores + Two-Level Candidates + Exact Radix Top-K
 // =============================================================================
 
-// Grid: (compress_len, T), Block: (128) = 4 warps.
-// Loads k_cache[c, 0..127] ONCE into LDS, dots with all n_head_loc query heads, ReLU * weight, sums!
+// Grid: ((compress_len + 63) / 64, T), Block: (128) = 4 warps (RDNA Wave32).
+// High-throughput 64-key tiled Lightning Indexer: loads Q[t, h, 0..127] ONCE per 64 keys (64x less Q DRAM traffic!),
+// supports early causal skip AND L20 two-level candidate-mask skip (16x extra skip at 262K on L24/28/32/36!), 0 B spills!
+__global__ __launch_bounds__(128, 3)
+void k_ds41_indexer_scores_tiled128(const float * __restrict__ q,
+                                    const uint16_t * __restrict__ k_cache,
+                                    const float * __restrict__ weights,
+                                    const uint8_t * __restrict__ cand_mask,
+                                    float * __restrict__ out_scores,
+                                    int T, int compress_len,
+                                    int n_head_loc, float w_scale,
+                                    int start_pos, int ratio) {
+    const int c_base = (int) blockIdx.x * 64;
+    const int t      = (int) blockIdx.y;
+    if (c_base >= compress_len || t >= T) return;
+
+    const int tid  = threadIdx.x; // 0..127
+    const int lane = tid & 31;    // 0..31
+    const int wid  = tid >> 5;    // 0..3
+
+    float * out_row = out_scores + (int64_t) t * compress_len + c_base;
+    const int valid_k = min(64, compress_len - c_base);
+
+    // 1. Exact causal early-exit (when ratio > 0): keys c >= (start_pos + t + 1) / ratio are strictly future!
+    if (ratio > 0) {
+        const int comp_len_t = (start_pos + t + 1) / ratio;
+        if (c_base >= comp_len_t) {
+            if (tid < valid_k) out_row[tid] = 0.0f;
+            return;
+        }
+    }
+
+    // 2. Exact two-level candidate-mask early-exit (L24/28/32/36): skip tile if all 64 keys are masked out!
+    const uint8_t * cm_row = cand_mask ? (cand_mask + (int64_t) t * compress_len + c_base) : nullptr;
+    if (cm_row) {
+        int my_cand = (tid < valid_k) ? (int) (cm_row[tid] != 0) : 0;
+        if (!__syncthreads_or(my_cand)) {
+            if (tid < valid_k) out_row[tid] = 0.0f;
+            return;
+        }
+    }
+
+    // 3. Cooperatively load K tile [64, 128] FP16 -> LDS with +2 uint16 padding (stride 130 = 65 banks -> 0 bank conflicts!)
+    __shared__ uint16_t s_k[64][130];
+    __shared__ float    s_q[4][128];
+    __shared__ float    s_sum[4][64];
+
+    for (int i = tid; i < 64 * 128; i += 128) {
+        const int ki = i >> 7;
+        const int d  = i & 127;
+        s_k[ki][d] = (ki < valid_k) ? k_cache[(int64_t) (c_base + ki) * 128 + d] : (uint16_t) 0u;
+    }
+    __syncthreads();
+
+    const float * qt = q + (int64_t) t * n_head_loc * 128;
+    const float * wt = weights + (int64_t) t * n_head_loc;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    const bool do0 = (lane < valid_k) && (!cm_row || cm_row[lane] != 0);
+    const bool do1 = ((lane + 32) < valid_k) && (!cm_row || cm_row[lane + 32] != 0);
+
+    // 4. Each warp streams its subset of heads ONCE into s_q[wid][0..127] and scores all 64 keys (64x Q reuse!)
+    for (int h = wid; h < n_head_loc; h += 4) {
+        const float * qh = qt + (int64_t) h * 128;
+        s_q[wid][lane +  0] = qh[lane +  0];
+        s_q[wid][lane + 32] = qh[lane + 32];
+        s_q[wid][lane + 64] = qh[lane + 64];
+        s_q[wid][lane + 96] = qh[lane + 96];
+        __builtin_amdgcn_wave_barrier();
+
+        const float ws = wt[h] * w_scale;
+        if (do0 || do1) {
+            float d0 = 0.0f;
+            float d1 = 0.0f;
+            const uint16_t * p0 = &s_k[lane][0];
+            const uint16_t * p1 = &s_k[lane + 32][0];
+#pragma unroll 4
+            for (int d = 0; d < 128; d += 4) {
+                const float q0 = s_q[wid][d + 0];
+                const float q1 = s_q[wid][d + 1];
+                const float q2 = s_q[wid][d + 2];
+                const float q3 = s_q[wid][d + 3];
+                if (do0) {
+                    d0 = fmaf(q0, f16_to_f32(p0[d + 0]), d0);
+                    d0 = fmaf(q1, f16_to_f32(p0[d + 1]), d0);
+                    d0 = fmaf(q2, f16_to_f32(p0[d + 2]), d0);
+                    d0 = fmaf(q3, f16_to_f32(p0[d + 3]), d0);
+                }
+                if (do1) {
+                    d1 = fmaf(q0, f16_to_f32(p1[d + 0]), d1);
+                    d1 = fmaf(q1, f16_to_f32(p1[d + 1]), d1);
+                    d1 = fmaf(q2, f16_to_f32(p1[d + 2]), d1);
+                    d1 = fmaf(q3, f16_to_f32(p1[d + 3]), d1);
+                }
+            }
+            if (do0 && d0 > 0.0f) acc0 = fmaf(d0, ws, acc0);
+            if (do1 && d1 > 0.0f) acc1 = fmaf(d1, ws, acc1);
+        }
+    }
+
+    s_sum[wid][lane]      = acc0;
+    s_sum[wid][lane + 32] = acc1;
+    __syncthreads();
+
+    if (tid < valid_k) {
+        out_row[tid] = s_sum[0][tid] + s_sum[1][tid] + s_sum[2][tid] + s_sum[3][tid];
+    }
+}
+
+// Generic fallback for non-128 head_dim
 __global__ void k_ds41_indexer_scores(const float * __restrict__ q,
                                       const uint16_t * __restrict__ k_cache,
                                       const float * __restrict__ weights,
@@ -1207,11 +1316,19 @@ void launch_ds41_f32_to_f16_store(const float * src_f32, uint16_t * dst_f16,
 
 void launch_ds41_indexer_scores(const float * q, const uint16_t * k_cache, const float * weights,
                                 float * out_scores, int T, int compress_len,
-                                int n_head_loc, int n_head_global, int head_dim, hipStream_t stream) {
+                                int n_head_loc, int n_head_global, int head_dim, hipStream_t stream,
+                                const uint8_t * cand_mask, int start_pos, int ratio) {
     if (T <= 0 || compress_len <= 0) return;
     const float w_scale = 1.0f / std::sqrt((float) head_dim * (float) n_head_global);
-    hipLaunchKernelGGL(k_ds41_indexer_scores, dim3((uint32_t) compress_len, (uint32_t) T), dim3(128), 0, stream,
-                       q, k_cache, weights, out_scores, T, compress_len, n_head_loc, head_dim, w_scale);
+    if (head_dim == 128) {
+        const uint32_t gx = (uint32_t) ((compress_len + 63) / 64);
+        hipLaunchKernelGGL(k_ds41_indexer_scores_tiled128, dim3(gx, (uint32_t) T), dim3(128), 0, stream,
+                           q, k_cache, weights, cand_mask, out_scores, T, compress_len, n_head_loc, w_scale,
+                           start_pos, ratio);
+    } else {
+        hipLaunchKernelGGL(k_ds41_indexer_scores, dim3((uint32_t) compress_len, (uint32_t) T), dim3(128), 0, stream,
+                           q, k_cache, weights, out_scores, T, compress_len, n_head_loc, head_dim, w_scale);
+    }
 }
 
 void launch_ds41_indexer_candidates(const float * scores, uint8_t * out_cand_mask,
