@@ -640,8 +640,8 @@ void InferenceEngine::save_ds41_prefix_checkpoint(int slot, const std::vector<in
     const int idx_dim  = (int) (cfg.index_head_dim > 0 ? cfg.index_head_dim : 128);
     const int win_size = (int) (cfg.sliding_window > 0 ? cfg.sliding_window : 128);
     const int plen     = (int) prefix_tokens.size();
-    // Cap full CSA2 KV host snapshot at <= 32K tokens (~400 MB) so host RAM stays bounded!
-    const bool do_kv   = save_kv && (plen <= 32768);
+    // Cap full CSA2 KV host snapshot at <= 64K tokens (~200 MB across DS41's 4 KV-source layers) so host RAM stays bounded!
+    const bool do_kv   = save_kv && (plen <= 65536);
 
     auto & ck = ds41_->ckpts[slot];
     ck.clear();
