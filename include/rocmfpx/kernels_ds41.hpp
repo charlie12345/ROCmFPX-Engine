@@ -128,6 +128,7 @@ void launch_ds41_f32_to_f16_store(const float * src_f32,
 // 11. Lightning Indexer: compute partial ReLU-weighted scores over local index heads.
 //     q: [T, n_head_loc, head_dim] F32 (post-RoPE), k_cache: [compress_len, head_dim] FP16 (post-RoPE),
 //     weights: [T, n_head_loc] F32 (raw weights_proj output; kernel applies scale = (head_dim * n_head_global)^-0.5).
+//     cand_mask (optional): block-packed uint8_t [T, ceil(compress_len / cand_block_size)] (1=keep, 0=skip).
 //     out_scores: [T, compress_len] F32.
 void launch_ds41_indexer_scores(const float * q,
                                 const uint16_t * k_cache,
@@ -138,10 +139,12 @@ void launch_ds41_indexer_scores(const float * q,
                                 hipStream_t stream,
                                 const uint8_t * cand_mask = nullptr,
                                 int start_pos = 0,
-                                int ratio = 0);
+                                int ratio = 0,
+                                int cand_block_size = 1);
 
 // 12. Two-level candidate block selection (layer 20, block_size=8, topk_blocks=2048).
-//     Produces uint8_t mask [T, compress_len] (1=keep, 0=mask out) with causal reachability and last-block pinning.
+//     Produces block-packed uint8_t mask [T, ceil(compress_len / block_size)] (1=keep, 0=mask out)
+//     with causal reachability and last-block pinning (8x less VRAM & 8x faster than per-key mask!).
 void launch_ds41_indexer_candidates(const float * scores,
                                     uint8_t * out_cand_mask,
                                     int T, int compress_len,
@@ -150,7 +153,7 @@ void launch_ds41_indexer_candidates(const float * scores,
                                     hipStream_t stream);
 
 // 13. Exact GPU Radix-Select Top-K (K <= 512) + ascending sort for Lightning Indexer.
-//     Applies causal mask (c >= (start_pos + t + 1)/ratio -> -inf) and optional candidate mask.
+//     Applies causal mask (c >= (start_pos + t + 1)/ratio -> -inf) and optional block-packed candidate mask.
 //     out_topk: [T, out_k] int32 (sorted ascending; unreachable slots = -1).
 void launch_ds41_indexer_topk(const float * scores,
                               const uint8_t * cand_mask,
@@ -158,7 +161,8 @@ void launch_ds41_indexer_topk(const float * scores,
                               int T, int compress_len,
                               int start_pos, int ratio,
                               int out_k,
-                              hipStream_t stream);
+                              hipStream_t stream,
+                              int cand_block_size = 1);
 
 // 14. Unified Sparse + Sliding-Window Latent Attention (K==V, n_head_kv=1, head_dim=512)
 //     with learnable attn_sink and FUSED inverse interleaved RoPE on last rope_dim=64 dims!

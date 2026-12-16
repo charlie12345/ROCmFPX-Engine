@@ -788,7 +788,8 @@ bool InferenceEngine::load_deepseek41() {
     const ModelConfig & cfg = gguf_.config();
 
     if (opts_.max_seq_len <= 0) opts_.max_seq_len = 65536;
-    if (opts_.max_batch_tokens <= 0 || opts_.max_batch_tokens > 1024) opts_.max_batch_tokens = 512;
+    if (opts_.max_batch_tokens <= 0) opts_.max_batch_tokens = 2048;
+    if (opts_.max_batch_tokens > 4096) opts_.max_batch_tokens = 4096;
     const int max_T = opts_.max_batch_tokens;
     const int max_V = 32;
 
@@ -898,7 +899,7 @@ bool InferenceEngine::load_deepseek41() {
         // and split engram_kv [6144, 25600] into 5 slices of 5120 rows (31M elems = 62 MiB) if T > 16!
         (void) max_w_elems;
         const size_t staging_w_elems = 36ull * 1024 * 1024; // 72 MiB BF16 staging -> fits all attn/shexp/MoE/engram-slice!
-        const size_t max_act_elems   = (size_t) max_T * (size_t) std::max({ D, o_groups * o_rank, 6144, 15360 });
+        const size_t max_act_elems   = (size_t) max_T * (size_t) std::max({ D, dr.n_groups_loc * o_rank, 6144 });
         if (!rs.kctx.init(dev, staging_w_elems, max_act_elems, st, /*need_fwht=*/false)) return false;
         if (!rs.kctx.init_moe(max_V, n_exp, top_k, D, d_ff_exp)) return false;
 
@@ -1075,26 +1076,39 @@ bool InferenceEngine::load_deepseek41() {
             }
         }
 
-        // Allocate per-rank activation scratch buffers
-        dr.d_embd       = (float *) mem_.alloc_vram(dev, (size_t) max_T * D * sizeof(float));
+        // Allocate per-rank activation scratch buffers (with lifetime-disjoint aliasing + sub-tiling so max_T=2048/4096 stays desktop-safe!)
+        const size_t q_row_elems      = std::max<size_t>((size_t) dr.n_head_loc * head_dim, (size_t) (2 * D + 2 * d_ff_exp));
+        const size_t attn_o_row_elems = std::max<size_t>((size_t) dr.n_head_loc * head_dim, (size_t) (2 * dr.shexp_ff_loc));
+        const int    eng_sub_T        = std::min(max_T, 256);
+        const int    idx_sub_T        = std::min(max_T, 256);
+        const int    cand_blk         = std::max(1, (int) cfg.candidate_block_size);
+        const size_t max_cand_blocks  = (size_t) ((opts_.max_seq_len + 64 + cand_blk - 1) / cand_blk);
+
         dr.d_h_hc       = (float *) mem_.alloc_vram(dev, (size_t) max_T * hc * D * sizeof(float));
         dr.d_pre_mix    = (float *) mem_.alloc_vram(dev, (size_t) max_T * hc * sizeof(float));
         dr.d_pre_next   = (float *) mem_.alloc_vram(dev, (size_t) max_T * hc * sizeof(float));
         dr.d_post_mix   = (float *) mem_.alloc_vram(dev, (size_t) max_T * hc * sizeof(float));
         dr.d_comb_mix   = (float *) mem_.alloc_vram(dev, (size_t) max_T * hc * hc * sizeof(float));
         dr.d_norm       = (float *) mem_.alloc_vram(dev, (size_t) max_T * D * sizeof(float));
+        dr.d_embd       = dr.d_norm; // Disjoint: embed lookup finishes before layer 0 hc_pre_rmsnorm!
         dr.d_qr         = (float *) mem_.alloc_vram(dev, (size_t) max_T * q_lora * sizeof(float));
-        dr.d_q          = (float *) mem_.alloc_vram(dev, (size_t) max_T * dr.n_head_loc * head_dim * sizeof(float));
+        dr.d_q          = (float *) mem_.alloc_vram(dev, (size_t) max_T * q_row_elems * sizeof(float));
         dr.d_kv         = (float *) mem_.alloc_vram(dev, (size_t) max_T * head_dim * sizeof(float));
-        dr.d_attn_o     = (float *) mem_.alloc_vram(dev, (size_t) max_T * dr.n_head_loc * head_dim * sizeof(float));
-        dr.d_o_a        = (float *) mem_.alloc_vram(dev, (size_t) max_T * dr.n_groups_loc * o_rank * sizeof(float));
+        dr.d_attn_o     = (float *) mem_.alloc_vram(dev, (size_t) max_T * attn_o_row_elems * sizeof(float));
+        // Ping-pong alias between dead d_q & d_attn_o (disjoint for both T==1 and T>1 AND DSpark draft!):
+        //   T==1: d_attn_o -> d_o_a (d_q) -> d_sub_out
+        //   T>1 : d_attn_o -> d_oa_tmp (d_q) -> d_oa_out_tmp (d_attn_o) -> d_o_a (d_q) -> d_sub_out
+        dr.d_oa_tmp     = dr.d_q;
+        dr.d_oa_out_tmp = dr.d_attn_o;
+        dr.d_o_a        = dr.d_q;
         dr.d_sub_out    = (float *) mem_.alloc_vram(dev, (size_t) max_T * D * sizeof(float));
-        dr.d_shexp_g    = (float *) mem_.alloc_vram(dev, (size_t) max_T * dr.shexp_ff_loc * sizeof(float));
-        dr.d_shexp_u    = (float *) mem_.alloc_vram(dev, (size_t) max_T * dr.shexp_ff_loc * sizeof(float));
+        // FFN/MoE scratch aliased into dead d_attn_o & d_q (strictly disjoint after w_o_b!):
+        dr.d_shexp_g    = dr.d_attn_o;
+        dr.d_shexp_u    = dr.d_attn_o + (size_t) max_T * dr.shexp_ff_loc;
         dr.d_router_log = (float *) mem_.alloc_vram(dev, (size_t) max_T * n_exp * sizeof(float));
 
-        dr.d_eng_in     = (float *) mem_.alloc_vram(dev, (size_t) max_T * 6144 * sizeof(float));
-        dr.d_eng_kv     = (float *) mem_.alloc_vram(dev, (size_t) max_T * 25600 * sizeof(float));
+        dr.d_eng_in     = (float *) mem_.alloc_vram(dev, (size_t) eng_sub_T * 6144 * sizeof(float));
+        dr.d_eng_kv     = (float *) mem_.alloc_vram(dev, (size_t) eng_sub_T * 25600 * sizeof(float));
 
         dr.d_comp_kv    = (float *)   mem_.alloc_vram(dev, (size_t) max_T * head_dim * sizeof(float));
         dr.d_comp_gate  = (float *)   mem_.alloc_vram(dev, (size_t) max_T * head_dim * sizeof(float));
@@ -1102,8 +1116,8 @@ bool InferenceEngine::load_deepseek41() {
         dr.d_idx_k_tmp  = (float *)   mem_.alloc_vram(dev, (size_t) max_T * idx_dim  * sizeof(float));
         dr.d_idx_q      = (float *)   mem_.alloc_vram(dev, (size_t) max_T * dr.idx_head_loc * idx_dim * sizeof(float));
         dr.d_idx_w      = (float *)   mem_.alloc_vram(dev, (size_t) max_T * dr.idx_head_loc * sizeof(float));
-        dr.d_idx_scores = (float *)   mem_.alloc_vram(dev, (size_t) max_T * (size_t) (opts_.max_seq_len + 64) * sizeof(float));
-        dr.d_cand_mask  = (uint8_t *) mem_.alloc_vram(dev, (size_t) max_T * (size_t) (opts_.max_seq_len + 64));
+        dr.d_idx_scores = (float *)   mem_.alloc_vram(dev, (size_t) idx_sub_T * (size_t) (opts_.max_seq_len + 64) * sizeof(float));
+        dr.d_cand_mask  = (uint8_t *) mem_.alloc_vram(dev, (size_t) max_T * max_cand_blocks);
         dr.d_topk_idxs  = (int32_t *) mem_.alloc_vram(dev, (size_t) max_T * 512 * sizeof(int32_t));
 
         dr.d_exp_g_ptrs   = (void **)   mem_.alloc_vram(dev, (size_t) max_V * top_k * sizeof(void *));
@@ -1121,10 +1135,10 @@ bool InferenceEngine::load_deepseek41() {
         dr.h_topk_ids     = (int32_t *) mem_.alloc_pinned((size_t) max_T * top_k * sizeof(int32_t));
         dr.h_topk_weights = (float *)   mem_.alloc_pinned((size_t) max_T * top_k * sizeof(float));
 
-        dr.d_pf_x    = (float *)   mem_.alloc_vram(dev, (size_t) max_T * D * sizeof(float));
-        dr.d_pf_g    = (float *)   mem_.alloc_vram(dev, (size_t) max_T * d_ff_exp * sizeof(float));
-        dr.d_pf_u    = (float *)   mem_.alloc_vram(dev, (size_t) max_T * d_ff_exp * sizeof(float));
-        dr.d_pf_out  = (float *)   mem_.alloc_vram(dev, (size_t) max_T * D * sizeof(float));
+        dr.d_pf_x        = dr.d_q;
+        dr.d_pf_g        = dr.d_pf_x + (size_t) max_T * D;
+        dr.d_pf_u        = dr.d_pf_g + (size_t) max_T * d_ff_exp;
+        dr.d_pf_out      = dr.d_pf_u + (size_t) max_T * d_ff_exp;
         dr.d_pf_tids     = (int32_t *) mem_.alloc_vram(dev, (size_t) max_T * top_k * sizeof(int32_t));
         dr.d_pf_wts      = (float *)   mem_.alloc_vram(dev, (size_t) max_T * top_k * sizeof(float));
         dr.h_pf_tids     = (int32_t *) mem_.alloc_pinned((size_t) max_T * top_k * sizeof(int32_t));
@@ -1143,11 +1157,11 @@ bool InferenceEngine::load_deepseek41() {
         dr.d_am_val = (float *)   mem_.alloc_vram(dev, (size_t) max_V * sizeof(float));
         dr.h_am_id  = (int32_t *) mem_.alloc_pinned((size_t) max_V * sizeof(int32_t));
         dr.h_am_val = (float *)   mem_.alloc_pinned((size_t) max_V * sizeof(float));
-        dr.d_oa_tmp     = (float *) mem_.alloc_vram(dev, (size_t) max_T * dr.n_head_loc * head_dim * sizeof(float));
-        dr.d_oa_out_tmp = (float *) mem_.alloc_vram(dev, (size_t) max_T * dr.n_groups_loc * o_rank * sizeof(float));
         (void) hipEventCreateWithFlags(&dr.ev_router, hipEventDisableTiming);
         if (W == 2 && L == 2 && comm_.p2p_enabled()) {
-            const size_t p2p_elems = (size_t) max_T * (size_t) D;
+            // 1024 * D = 5.24M floats (40 MiB double-buffered): keeps zero-barrier P2P decode up to full 262K ctx (16 * 262K = 4.19M)
+            // while large 2048/4096 prefill AllReduces automatically stream via RCCL!
+            const size_t p2p_elems = (size_t) std::min(max_T, 1024) * (size_t) D;
             dr.d_p2p_recv[0] = (float *) mem_.alloc_vram(dev, p2p_elems * sizeof(float));
             dr.d_p2p_recv[1] = (float *) mem_.alloc_vram(dev, p2p_elems * sizeof(float));
             if (hipExtMallocWithFlags((void **) &dr.d_p2p_sig, 128 * 16 * sizeof(uint32_t),
@@ -1164,7 +1178,7 @@ bool InferenceEngine::load_deepseek41() {
         ds41_->ranks[0].d_p2p_recv[1] && ds41_->ranks[1].d_p2p_recv[1]) {
         const char * no_p2p = std::getenv("ROCMFPX_NO_P2P_AR");
         ds41_->use_p2p_ar    = (!no_p2p || std::atoi(no_p2p) == 0);
-        ds41_->p2p_cap_elems = (size_t) max_T * (size_t) D;
+        ds41_->p2p_cap_elems = (size_t) std::min(max_T, 1024) * (size_t) D;
     }
 
     // 2. Load DSpark 3-Layer Drafter on dspark_owner (GPU[1] on 2x R9700 -> ZERO AllReduce!)
@@ -1244,9 +1258,10 @@ bool InferenceEngine::load_deepseek41() {
         }
 
         const int Bmax = 8;
-        ds.d_feats       = (float *)   mem_.alloc_vram(dev, (size_t) max_T * ds.target_layers.size() * D * sizeof(float));
-        ds.d_main_x      = (float *)   mem_.alloc_vram(dev, (size_t) max_T * D * sizeof(float));
-        ds.d_main_kv     = (float *)   mem_.alloc_vram(dev, (size_t) max_T * head_dim * sizeof(float));
+        const int ds_cap = std::min(max_T, std::max(ds.window_size, max_V)); // 128 (full DSpark SWA ring!)
+        ds.d_feats       = (float *)   mem_.alloc_vram(dev, (size_t) ds_cap * ds.target_layers.size() * D * sizeof(float));
+        ds.d_main_x      = (float *)   mem_.alloc_vram(dev, (size_t) ds_cap * D * sizeof(float));
+        ds.d_main_kv     = (float *)   mem_.alloc_vram(dev, (size_t) ds_cap * head_dim * sizeof(float));
         ds.d_blk_ids     = (int32_t *) mem_.alloc_vram(dev, (size_t) Bmax * sizeof(int32_t));
         ds.d_embd        = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * D * sizeof(float));
         ds.d_h_hc        = (float *)   mem_.alloc_vram(dev, (size_t) Bmax * hc * D * sizeof(float));
@@ -1279,7 +1294,7 @@ bool InferenceEngine::load_deepseek41() {
                 ple_table_type_ = ti_ple->type;
                 ple_row_bytes_  = row_nbytes(ti_ple->type, ti_ple->ne[0]);
                 ple_n_rows_     = (size_t) ti_ple->ne[1];
-                const size_t ssd_mb = std::min<size_t>(opts_.mem.ssd_cache_mb > 0 ? opts_.mem.ssd_cache_mb : 512, 1024);
+                const size_t ssd_mb = std::min<size_t>(opts_.mem.ssd_cache_mb > 0 ? opts_.mem.ssd_cache_mb : 256, 512);
                 if (ple_ssd_cache_.init(sfd, ti_ple->abs_offset, ple_row_bytes_, ssd_mb * 1024ull * 1024ull)) {
                     has_ple_cache_ = true;
                     ds41_->has_engram = true;
@@ -1462,8 +1477,8 @@ bool InferenceEngine::load_deepseek41() {
     }
 
     load_time_ms_ = ds41_now_ms() - t0;
-    std::fprintf(stderr, "rocmfpx[ds41]: Loaded DeepSeek-V4.1-Flash-1214 (%d GPUs, ctx=%d, DSpark=%s, Engram=%s) in %.1f s\n",
-                 W, opts_.max_seq_len, has_dspark ? "ON" : "OFF",
+    std::fprintf(stderr, "rocmfpx[ds41]: Loaded DeepSeek-V4.1-Flash-1214 (%d GPUs, ctx=%d, batch=%d, DSpark=%s, Engram=%s) in %.1f s\n",
+                 W, opts_.max_seq_len, max_T, has_dspark ? "ON" : "OFF",
                  ds41_->has_engram ? "ON" : "OFF", load_time_ms_ / 1000.0);
     return true;
 }
@@ -1530,6 +1545,14 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
     const int win_size = (int) (cfg.sliding_window > 0 ? cfg.sliding_window : 128);
     const int64_t vocab = (int64_t) cfg.n_vocab;
     const float attn_scale = 1.0f / std::sqrt((float) hd);
+    const int cand_blk     = std::max(1, (int) cfg.candidate_block_size);
+    const int eng_sub_T    = std::min(ds41_->max_batch_tokens, 256);
+    const int idx_sub_T    = std::min(ds41_->max_batch_tokens, 256);
+    const int ds_cap_run   = ds41_->dspark.enabled
+                               ? std::min(ds41_->max_batch_tokens, std::max(ds41_->dspark.window_size, ds41_->max_verify_T))
+                               : 0;
+    const int ds_n         = ds41_->dspark.enabled ? std::min(n_tokens, ds_cap_run) : 0;
+    const int ds_beg       = n_tokens - ds_n;
     const bool in_verify   = ds41_->verify_mode && (n_tokens <= ds41_->max_verify_T);
     const bool do_commit   = !in_verify;
 
@@ -1539,7 +1562,7 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
     }
 
     // 0. Wave 11E Async Overlapped Engram (layers [1, 14] on CPU background thread!):
-    //    Layer 1 embeddings compute in parallel with Embed + Layer 0 (~0 ms exposed latency!),
+    //    Layer 1 embeddings compute in parallel with Embed + Layer 0,
     //    and Layer 14 embeddings compute in parallel with Layers 1..13 (~0 ms exposed latency!).
     std::atomic<bool> engram_ready[2] = { false, false };
     std::thread engram_thr;
@@ -1946,14 +1969,14 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                     const uint8_t * cm_sc = dl.uses_cands ? dr.d_cand_mask : nullptr;
                     launch_ds41_indexer_scores(dr.d_idx_q, cur_idx_k_r, dr.d_idx_w, dr.d_idx_scores,
                                                n_tokens, comp_len, dr.idx_head_loc, idx_h_g, idx_dim, st,
-                                               cm_sc, pos, ratio);
+                                               cm_sc, pos, ratio, cand_blk);
                     p2p_ar_self(dr.d_idx_scores, (size_t) n_tokens * (size_t) comp_len);
                     if (dl.is_cand_source) {
                         launch_ds41_indexer_candidates(dr.d_idx_scores, dr.d_cand_mask, n_tokens, comp_len, pos, ratio,
-                                                       (int) cfg.candidate_block_size, (int) cfg.candidate_topk_blocks, st);
+                                                       cand_blk, (int) cfg.candidate_topk_blocks, st);
                     }
                     const uint8_t * cm = dl.uses_cands ? dr.d_cand_mask : nullptr;
-                    launch_ds41_indexer_topk(dr.d_idx_scores, cm, dr.d_topk_idxs, n_tokens, comp_len, pos, ratio, cur_topk_r, st);
+                    launch_ds41_indexer_topk(dr.d_idx_scores, cm, dr.d_topk_idxs, n_tokens, comp_len, pos, ratio, cur_topk_r, st, cand_blk);
                 } else if (dl.is_idx_source) {
                     cur_topk_r = 0;
                 }
@@ -2094,27 +2117,33 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
 
             if (dl.engram_idx >= 0 && ds41_->has_engram) {
                 while (!engram_ready[dl.engram_idx].load(std::memory_order_acquire)) { std::this_thread::yield(); }
-                (void) hipMemcpyAsync(dr.d_eng_in, ds41_->h_engram_pinned[dl.engram_idx],
-                                      (size_t) n_tokens * 6144 * sizeof(float), hipMemcpyHostToDevice, st);
-                if (n_tokens <= 16 || dl.engram_kv.type == TensorType::Q6_0_ROCMFPX) {
-                    launch_linear(rs.kctx, dl.engram_kv, dr.d_eng_in, dr.d_eng_kv, n_tokens, nullptr, st, false, false, false);
-                } else {
-                    for (int toff = 0; toff < n_tokens; toff += 16) {
-                        const int tc = std::min(16, n_tokens - toff);
-                        launch_linear(rs.kctx, dl.engram_kv, dr.d_eng_in + (int64_t) toff * 6144,
-                                      dr.d_eng_kv + (int64_t) toff * 25600, tc, nullptr, st, false, false, false);
+                const float * h_eng = ds41_->h_engram_pinned[dl.engram_idx];
+                for (int toff = 0; toff < n_tokens; toff += eng_sub_T) {
+                    const int tc = std::min(eng_sub_T, n_tokens - toff);
+                    (void) hipMemcpyAsync(dr.d_eng_in, h_eng + (int64_t) toff * 6144,
+                                          (size_t) tc * 6144 * sizeof(float), hipMemcpyHostToDevice, st);
+                    if (tc <= 16 || dl.engram_kv.type == TensorType::Q6_0_ROCMFPX) {
+                        launch_linear(rs.kctx, dl.engram_kv, dr.d_eng_in, dr.d_eng_kv, tc, nullptr, st, false, false, false);
+                    } else {
+                        for (int sub = 0; sub < tc; sub += 16) {
+                            const int sc = std::min(16, tc - sub);
+                            launch_linear(rs.kctx, dl.engram_kv, dr.d_eng_in + (int64_t) sub * 6144,
+                                          dr.d_eng_kv + (int64_t) sub * 25600, sc, nullptr, st, false, false, false);
+                        }
                     }
+                    launch_ds41_engram_gate_add(dr.d_h_hc + (int64_t) toff * hc * D, dr.d_eng_kv,
+                                                (const float *) dl.engram_gate.ptr,
+                                                tc, D, hc, cfg.rms_eps, st);
                 }
-                launch_ds41_engram_gate_add(dr.d_h_hc, dr.d_eng_kv, (const float *) dl.engram_gate.ptr,
-                                            n_tokens, D, hc, cfg.rms_eps, st);
             }
 
-            // Capture DSpark target layer input h.mean(dim=hc) BEFORE attention (layers 37, 38, 39)!
-            if (ds41_->dspark.enabled && r == ds41_->dspark.owner_rank) {
+            // Capture DSpark target layer input h.mean(dim=hc) BEFORE attention (layers 37, 38, 39; last <= 128 window tokens)!
+            if (ds41_->dspark.enabled && r == ds41_->dspark.owner_rank && ds_n > 0) {
                 const auto & tls = ds41_->dspark.target_layers;
                 for (size_t si = 0; si < tls.size(); ++si) {
                     if (tls[si] == il) {
-                        launch_ds41_hc_mean_capture(dr.d_h_hc, ds41_->dspark.d_feats, n_tokens, D, hc,
+                        launch_ds41_hc_mean_capture(dr.d_h_hc + (int64_t) ds_beg * hc * D,
+                                                    ds41_->dspark.d_feats, ds_n, D, hc,
                                                     (int) tls.size(), (int) si, st);
                     }
                 }
@@ -2181,45 +2210,69 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                 }
             }
 
-            // Lightning Indexer partial score over local heads (only on index_source_layers when comp_len > 0)
+            // Lightning Indexer Q + Weights projections (only on index_source_layers when comp_len > 0)
             if (dl.is_idx_source && comp_len > 0) {
                 launch_linear(rs.kctx, dl.idx_q_b,  dr.d_qr,   dr.d_idx_q, n_tokens, nullptr, st, false, false, false);
                 launch_ds41_rope_interleaved(dr.d_idx_q, dr.d_cos_yarn, dr.d_sin_yarn, n_tokens, dr.idx_head_loc, idx_dim, rd, pos, 1, false, st);
                 launch_linear(rs.kctx, dl.idx_proj, dr.d_norm, dr.d_idx_w, n_tokens, nullptr, st, false, false, false);
-                const uint8_t * cm_sc = dl.uses_cands ? dr.d_cand_mask : nullptr;
-                launch_ds41_indexer_scores(dr.d_idx_q, cur_idx_k[(size_t) r], dr.d_idx_w, dr.d_idx_scores,
-                                           n_tokens, comp_len, dr.idx_head_loc, idx_h_g, idx_dim, st,
-                                           cm_sc, pos, ratio);
             }
         });
 
-        // AllReduce Lightning Indexer scores across TP=2 (ONLY on the 8 indexer layers when comp_len > 0)
+        // Sub-tiled Lightning Indexer Scores -> AllReduce -> Block-Packed Candidates -> Top-K (idx_sub_T <= 256 -> 256 MiB max VRAM!)
         if (dl0.is_idx_source && comp_len > 0) {
             cur_topk_count = std::min(idx_topk, comp_len);
-            if (W > 1) {
-                if (!do_all_reduce_f32(ds41_->ranks[0].d_idx_scores, ds41_->ranks[1].d_idx_scores,
-                                       (size_t) n_tokens * (size_t) comp_len)) return false;
+            const int cand_stride = (comp_len + cand_blk - 1) / cand_blk;
+            for (int t0 = 0; t0 < n_tokens; t0 += idx_sub_T) {
+                const int tc = std::min(idx_sub_T, n_tokens - t0);
+                run_all_ranks([&](int r) {
+                    auto & dr = ds41_->ranks[(size_t) r];
+                    auto & dl = dr.layers[(size_t) il];
+                    hipStream_t st = streams[(size_t) r];
+                    (void) hipSetDevice(dr.device_id);
+                    const uint8_t * cm_sc = dl.uses_cands
+                        ? (dr.d_cand_mask + (int64_t) t0 * cand_stride)
+                        : nullptr;
+                    launch_ds41_indexer_scores(dr.d_idx_q + (int64_t) t0 * dr.idx_head_loc * idx_dim,
+                                               cur_idx_k[(size_t) r],
+                                               dr.d_idx_w + (int64_t) t0 * dr.idx_head_loc,
+                                               dr.d_idx_scores,
+                                               tc, comp_len, dr.idx_head_loc, idx_h_g, idx_dim, st,
+                                               cm_sc, pos + t0, ratio, cand_blk);
+                });
+                if (W > 1) {
+                    if (!do_all_reduce_f32(ds41_->ranks[0].d_idx_scores, ds41_->ranks[1].d_idx_scores,
+                                           (size_t) tc * (size_t) comp_len)) return false;
+                }
+                run_all_ranks([&](int r) {
+                    auto & dr = ds41_->ranks[(size_t) r];
+                    auto & dl = dr.layers[(size_t) il];
+                    hipStream_t st = streams[(size_t) r];
+                    (void) hipSetDevice(dr.device_id);
+                    if (dl.is_cand_source) {
+                        launch_ds41_indexer_candidates(dr.d_idx_scores,
+                                                       dr.d_cand_mask + (int64_t) t0 * cand_stride,
+                                                       tc, comp_len, pos + t0, ratio,
+                                                       cand_blk, (int) cfg.candidate_topk_blocks, st);
+                    }
+                    const uint8_t * cm = dl.uses_cands
+                        ? (dr.d_cand_mask + (int64_t) t0 * cand_stride)
+                        : nullptr;
+                    launch_ds41_indexer_topk(dr.d_idx_scores, cm,
+                                             dr.d_topk_idxs + (int64_t) t0 * cur_topk_count,
+                                             tc, comp_len, pos + t0, ratio, cur_topk_count, st, cand_blk);
+                });
             }
         } else if (dl0.is_idx_source) {
             cur_topk_count = 0;
         }
 
-        // 2b. Indexer candidates/Top-K + Sparse+SWA Latent Attention (with FUSED inverse RoPE!) + Grouped O-LoRA + wo_b
+        // 2b. Sparse+SWA Latent Attention (with FUSED inverse RoPE!) + Grouped O-LoRA + wo_b
         run_all_ranks([&](int r) {
             auto & rs = ranks_[(size_t) r];
             auto & dr = ds41_->ranks[(size_t) r];
             auto & dl = dr.layers[(size_t) il];
             hipStream_t st = streams[(size_t) r];
             (void) hipSetDevice(dr.device_id);
-
-            if (dl.is_idx_source && comp_len > 0) {
-                if (dl.is_cand_source) {
-                    launch_ds41_indexer_candidates(dr.d_idx_scores, dr.d_cand_mask, n_tokens, comp_len, pos, ratio,
-                                                   (int) cfg.candidate_block_size, (int) cfg.candidate_topk_blocks, st);
-                }
-                const uint8_t * cm = dl.uses_cands ? dr.d_cand_mask : nullptr;
-                launch_ds41_indexer_topk(dr.d_idx_scores, cm, dr.d_topk_idxs, n_tokens, comp_len, pos, ratio, cur_topk_count, st);
-            }
 
             const float * cos_t = (ratio > 0) ? dr.d_cos_yarn : dr.d_cos_swa;
             const float * sin_t = (ratio > 0) ? dr.d_sin_yarn : dr.d_sin_swa;
@@ -2521,9 +2574,9 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
         out_argmax[(size_t) i] = best_id;
     }
 
-    // 4. Inject committed context into DSpark window KV ring (deferred during speculative verify!)
-    if (ds41_->dspark.enabled && do_commit) {
-        ds41_dspark_inject(pos, n_tokens, 0);
+    // 4. Inject committed context into DSpark window KV ring (last <= 128 window tokens; deferred during speculative verify!)
+    if (ds41_->dspark.enabled && do_commit && ds_n > 0) {
+        ds41_dspark_inject(pos + ds_beg, ds_n, 0);
         (void) hipSetDevice(ds41_->ranks[ds41_->dspark.owner_rank].device_id);
         (void) hipStreamSynchronize(mem_.compute_stream(ds41_->dspark.owner_rank));
     }

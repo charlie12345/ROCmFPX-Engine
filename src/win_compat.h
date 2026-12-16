@@ -213,6 +213,14 @@ inline void advise_dontneed(file_t fd, int64_t offset, int64_t len) {
 #endif
 }
 
+inline void advise_random(file_t fd) {
+#if FPX_WINDOWS
+    (void) fd;
+#else
+    (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
+}
+
 // ------------------------------------------------------------------------------------------------
 // Read-only memory mapping
 // ------------------------------------------------------------------------------------------------

@@ -5783,9 +5783,56 @@ bool test_deepseek41_and_dspark_primitives_parity(int dev) {
                 if (got_tk[t * topk + i] != ord[i]) idx_ok = false;
             }
         }
-        std::printf("  Lightning Indexer + Radix-Select Top-512     | sc_L2=%.2e exact_top512=%d | %s\n",
-                    e_sc, (int) idx_ok, idx_ok ? "PASS" : "FAIL");
+        // Also verify block-packed two-level candidate selection (block_size=8, topk_blocks=96) + masked scores + masked top-512!
+        const int blk_sz = 8, topk_blks = 96;
+        const int num_blks = (clen + blk_sz - 1) / blk_sz;
+        uint8_t * d_cm = nullptr;
+        float * d_sc_masked = nullptr;
+        int32_t * d_tk_masked = nullptr;
+        (void) hipMalloc(&d_cm, (size_t) T * num_blks);
+        (void) hipMalloc(&d_sc_masked, (size_t) T * clen * 4);
+        (void) hipMalloc(&d_tk_masked, (size_t) T * topk * 4);
+        launch_ds41_indexer_candidates(d_sc, d_cm, T, clen, start_pos, ratio, blk_sz, topk_blks, stream);
+        launch_ds41_indexer_scores(d_q, d_k, d_w, d_sc_masked, T, clen, n_h, n_h, hd, stream, d_cm, start_pos, ratio, blk_sz);
+        launch_ds41_indexer_topk(d_sc_masked, d_cm, d_tk_masked, T, clen, start_pos, ratio, topk, stream, blk_sz);
+        (void) hipStreamSynchronize(stream);
+
+        std::vector<uint8_t> got_cm((size_t) T * num_blks);
+        std::vector<float> got_sc_m((size_t) T * clen);
+        std::vector<int32_t> got_tk_m((size_t) T * topk);
+        (void) hipMemcpy(got_cm.data(), d_cm, got_cm.size(), hipMemcpyDeviceToHost);
+        (void) hipMemcpy(got_sc_m.data(), d_sc_masked, got_sc_m.size() * 4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(got_tk_m.data(), d_tk_masked, got_tk_m.size() * 4, hipMemcpyDeviceToHost);
+
+        bool cand_ok = true;
+        for (int t = 0; t < T; ++t) {
+            const int reach = (start_pos + t + 1) / ratio;
+            const int last_blk = (reach - 1) / blk_sz;
+            if (got_cm[t * num_blks + last_blk] != 1) cand_ok = false; // last reachable block MUST be pinned!
+            int kept_blks = 0;
+            std::vector<int32_t> kept_keys;
+            for (int b = 0; b < num_blks; ++b) kept_blks += (got_cm[t * num_blks + b] != 0);
+            if (kept_blks != topk_blks) cand_ok = false;
+            for (int c = 0; c < reach; ++c) {
+                if (got_cm[t * num_blks + (c / blk_sz)] != 0) {
+                    if (std::fabs(got_sc_m[t * clen + c] - got_sc[t * clen + c]) > 1e-5f) cand_ok = false;
+                    kept_keys.push_back(c);
+                }
+            }
+            std::sort(kept_keys.begin(), kept_keys.end(), [&](int a, int b) {
+                return got_sc_m[t * clen + a] > got_sc_m[t * clen + b];
+            });
+            kept_keys.resize(topk);
+            std::sort(kept_keys.begin(), kept_keys.end());
+            for (int i = 0; i < topk; ++i) {
+                if (got_tk_m[t * topk + i] != kept_keys[i]) cand_ok = false;
+            }
+        }
+        idx_ok &= cand_ok;
+        std::printf("  Lightning Indexer + Radix-Select Top-512     | sc_L2=%.2e cand_pack8=%d | %s\n",
+                    e_sc, (int) cand_ok, idx_ok ? "PASS" : "FAIL");
         ok &= idx_ok;
+        (void) hipFree(d_cm); (void) hipFree(d_sc_masked); (void) hipFree(d_tk_masked);
         (void) hipFree(d_q); (void) hipFree(d_w); (void) hipFree(d_k); (void) hipFree(d_sc); (void) hipFree(d_tk);
     }
 

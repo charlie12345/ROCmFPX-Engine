@@ -13,6 +13,7 @@
 #   --model-dir <dir>      Directory holding ROCmFPX-T172/, UD-IQ1_S/, UD-Q2_K_XL/, dspark-*.gguf
 #   --devices <list>       HIP device list (default: 0,1)
 #   --ctx <N>              Context length (default: 16384)
+#   --batch <N>            Prefill chunk size (default: 2048; supports up to 4096)
 #   --port <N>             OpenAI API / WebUI port when using --serve (default: 8095)
 #   --host <addr>          Server bind address (default: 127.0.0.1)
 #   --conf <F>             DSpark confidence threshold (default: 0.25)
@@ -29,6 +30,7 @@ MODEL_DIR="${DS41_MODEL_DIR:-}"
 QUANT="t172"
 DEVICES="0,1"
 CTX="16384"
+BATCH=""
 PORT="8095"
 HOST="127.0.0.1"
 DSPARK_CONF="${ROCMFPX_DSPARK_CONF:-0.25}"
@@ -46,6 +48,7 @@ while [[ $# -gt 0 ]]; do
         --model-dir)  MODEL_DIR="$2"; shift 2 ;;
         --devices)    DEVICES="$2"; shift 2 ;;
         --ctx)        CTX="$2"; shift 2 ;;
+        --batch)      BATCH="$2"; shift 2 ;;
         --port)       PORT="$2"; shift 2 ;;
         --host)       HOST="$2"; shift 2 ;;
         --conf)       DSPARK_CONF="$2"; shift 2 ;;
@@ -102,6 +105,10 @@ CMD=(
     --devices "${DEVICES}"
     --ctx "${CTX}"
 )
+
+if [[ -n "${BATCH}" ]]; then
+    CMD+=(--batch "${BATCH}")
+fi
 
 if [[ "${USE_DSPARK}" -eq 1 ]]; then
     if [[ ! -f "${DSPARK_PATH}" ]]; then

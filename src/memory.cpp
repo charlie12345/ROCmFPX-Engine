@@ -137,6 +137,7 @@ bool SsdRowCache::init(int fd, uint64_t base_offset, size_t row_bytes, size_t ma
         pool_ = nullptr;
         return false;
     }
+    if (fd_ >= 0) fpx::advise_random(fd_);
     index_.reserve(max_rows_ * 2);
     const int hw = (int) std::thread::hardware_concurrency();
     const int n_io = std::min(16, std::max(4, hw > 0 ? hw : 8));
@@ -291,6 +292,9 @@ void SsdRowCache::get_rows_batch(const uint64_t * row_ids, size_t n, const void 
                 done += (size_t) r;
             }
         }
+    }
+    if (misses.size() >= 2048 && fd_ >= 0) {
+        fpx::advise_dontneed(fd_, (int64_t) base_offset_, 0);
     }
 }
 
@@ -1126,7 +1130,10 @@ bool MoEExpertCache::init_exclusive(int device_id,
             return false;
         }
 #if defined(__linux__)
-        (void) madvise(ram_l2_pool_, padded_l2, MADV_HUGEPAGE);
+        // Avoid MADV_HUGEPAGE on large 40-92 GiB L2 pools: under Linux defrag=[madvise], synchronous 2 MiB THP
+        // compaction stalls fault/DMA threads by 2-6x when RAM is fragmented; sequential 7.6 MB expert reads
+        // already saturate DDR5 bandwidth cleanly on 4 KB pages with zero compaction stalls!
+        (void) madvise(ram_l2_pool_, padded_l2, MADV_NOHUGEPAGE);
 #endif
     }
     swap_bounce_ = (uint8_t *) fpx::aligned_alloc_bytes(4096, max_slot_bytes_);

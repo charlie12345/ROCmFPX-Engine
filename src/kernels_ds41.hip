@@ -557,7 +557,8 @@ void k_ds41_indexer_scores_tiled128(const float * __restrict__ q,
                                     float * __restrict__ out_scores,
                                     int T, int compress_len,
                                     int n_head_loc, float w_scale,
-                                    int start_pos, int ratio) {
+                                    int start_pos, int ratio,
+                                    int cand_block_size) {
     const int c_base = (int) blockIdx.x * 64;
     const int t      = (int) blockIdx.y;
     if (c_base >= compress_len || t >= T) return;
@@ -578,10 +579,12 @@ void k_ds41_indexer_scores_tiled128(const float * __restrict__ q,
         }
     }
 
-    // 2. Exact two-level candidate-mask early-exit (L24/28/32/36): skip tile if all 64 keys are masked out!
-    const uint8_t * cm_row = cand_mask ? (cand_mask + (int64_t) t * compress_len + c_base) : nullptr;
+    // 2. Exact two-level block-packed candidate-mask early-exit (L24/28/32/36): skip tile if all 64 keys are masked out!
+    const int cbs = (cand_block_size > 0) ? cand_block_size : 1;
+    const int cand_stride = (compress_len + cbs - 1) / cbs;
+    const uint8_t * cm_row = cand_mask ? (cand_mask + (int64_t) t * cand_stride) : nullptr;
     if (cm_row) {
-        int my_cand = (tid < valid_k) ? (int) (cm_row[tid] != 0) : 0;
+        int my_cand = (tid < valid_k) ? (int) (cm_row[(c_base + tid) / cbs] != 0) : 0;
         if (!__syncthreads_or(my_cand)) {
             if (tid < valid_k) out_row[tid] = 0.0f;
             return;
@@ -605,8 +608,8 @@ void k_ds41_indexer_scores_tiled128(const float * __restrict__ q,
 
     float acc0 = 0.0f;
     float acc1 = 0.0f;
-    const bool do0 = (lane < valid_k) && (!cm_row || cm_row[lane] != 0);
-    const bool do1 = ((lane + 32) < valid_k) && (!cm_row || cm_row[lane + 32] != 0);
+    const bool do0 = (lane < valid_k) && (!cm_row || cm_row[(c_base + lane) / cbs] != 0);
+    const bool do1 = ((lane + 32) < valid_k) && (!cm_row || cm_row[(c_base + lane + 32) / cbs] != 0);
 
     // 4. Each warp streams its subset of heads ONCE into s_q[wid][0..127] and scores all 64 keys (64x Q reuse!)
     for (int h = wid; h < n_head_loc; h += 4) {
@@ -747,6 +750,7 @@ __device__ uint32_t dev_radix_select_kth(int N, int K, KeyFn key_fn, uint32_t * 
 }
 
 // Two-level candidate block selection (layer 20: block_size=8, topk_blocks=2048).
+// Outputs block-packed mask [T, num_blocks] (1 byte per block_size keys -> 8x less VRAM & traffic!).
 // Grid: (T), Block: (256).
 __global__ void k_ds41_indexer_candidates(const float * __restrict__ scores,
                                           uint8_t * __restrict__ out_cand_mask,
@@ -757,26 +761,27 @@ __global__ void k_ds41_indexer_candidates(const float * __restrict__ scores,
     if (t >= T) return;
     const int tid = threadIdx.x;
     const int comp_len_t = (start_pos + t + 1) / ratio;
-    const int num_blocks = (compress_len + block_size - 1) / block_size;
-    uint8_t * mask_row = out_cand_mask + (int64_t) t * compress_len;
+    const int bs = (block_size > 0) ? block_size : 1;
+    const int num_blocks = (compress_len + bs - 1) / bs;
+    uint8_t * mask_row = out_cand_mask + (int64_t) t * num_blocks;
     const float * sc_row = scores + (int64_t) t * compress_len;
 
-    // Fast path: all blocks fit within topk_blocks -> every reachable position is kept!
+    // Fast path: all blocks fit within topk_blocks -> every reachable block is kept!
     if (num_blocks <= topk_blocks) {
-        for (int c = tid; c < compress_len; c += 256) {
-            mask_row[c] = (c < comp_len_t) ? (uint8_t) 1 : (uint8_t) 0;
+        for (int b = tid; b < num_blocks; b += 256) {
+            mask_row[b] = (b * bs < comp_len_t) ? (uint8_t) 1 : (uint8_t) 0;
         }
         return;
     }
 
-    const int last_blk = (comp_len_t > 0) ? ((comp_len_t - 1) / block_size) : -1;
+    const int last_blk = (comp_len_t > 0) ? ((comp_len_t - 1) / bs) : -1;
     constexpr uint32_t K_PINF = 0xFFFFFFFFu;
     constexpr uint32_t K_NINF = 0x00000000u;
     auto blk_key = [&](int b) -> uint32_t {
         if (b == last_blk) return K_PINF;
-        const int beg = b * block_size;
+        const int beg = b * bs;
         if (beg >= comp_len_t) return K_NINF;
-        const int end = min(beg + block_size, comp_len_t);
+        const int end = min(beg + bs, comp_len_t);
         float mx = -3.4e38f;
         for (int c = beg; c < end; ++c) mx = fmaxf(mx, sc_row[c]);
         return float_to_ordered_u32(mx);
@@ -795,9 +800,7 @@ __global__ void k_ds41_indexer_candidates(const float * __restrict__ scores,
         const uint32_t k = blk_key(b);
         const bool keep = (k > pivot) && (k > ninf_k);
         if (keep) atomicAdd(&s_cnt, 1u);
-        const int beg = b * block_size;
-        const int end = min(beg + block_size, compress_len);
-        for (int c = beg; c < end; ++c) mask_row[c] = keep ? (uint8_t) 1 : (uint8_t) 0;
+        mask_row[b] = keep ? (uint8_t) 1 : (uint8_t) 0;
     }
     __syncthreads();
 
@@ -808,9 +811,7 @@ __global__ void k_ds41_indexer_candidates(const float * __restrict__ scores,
             if (k == pivot) {
                 const uint32_t pos = atomicAdd(&s_cnt, 1u);
                 if ((int) pos < topk_blocks) {
-                    const int beg = b * block_size;
-                    const int end = min(beg + block_size, compress_len);
-                    for (int c = beg; c < end; ++c) mask_row[c] = 1;
+                    mask_row[b] = 1;
                 }
             }
         }
@@ -823,13 +824,18 @@ __global__ void k_ds41_indexer_topk(const float * __restrict__ scores,
                                     const uint8_t * __restrict__ cand_mask,
                                     int32_t * __restrict__ out_topk,
                                     int T, int compress_len,
-                                    int start_pos, int ratio, int out_k) {
+                                    int start_pos, int ratio, int out_k,
+                                    int cand_block_size) {
     const int t = (int) blockIdx.x;
     if (t >= T) return;
     const int tid = threadIdx.x;
     const int comp_len_t = (start_pos + t + 1) / ratio;
+    const int cbs = (cand_block_size > 0) ? cand_block_size : 1;
+    const int cand_stride = (compress_len + cbs - 1) / cbs;
+    const bool cbs_pow2 = ((cbs & (cbs - 1)) == 0);
+    const int cbs_shift = cbs_pow2 ? (__ffs(cbs) - 1) : 0;
     const float * sc_row = scores + (int64_t) t * compress_len;
-    const uint8_t * cm_row = cand_mask ? (cand_mask + (int64_t) t * compress_len) : nullptr;
+    const uint8_t * cm_row = cand_mask ? (cand_mask + (int64_t) t * cand_stride) : nullptr;
     int32_t * out_row = out_topk + (int64_t) t * out_k;
 
     // Fast path when compress_len <= out_k (all positions up to 512/1024 fit without selection!)
@@ -843,7 +849,10 @@ __global__ void k_ds41_indexer_topk(const float * __restrict__ scores,
     constexpr uint32_t K_NINF = 0x00000000u;
     auto pos_key = [&](int c) -> uint32_t {
         if (c >= comp_len_t) return K_NINF;
-        if (cm_row && cm_row[c] == 0) return K_NINF;
+        if (cm_row) {
+            const int b = cbs_pow2 ? (c >> cbs_shift) : (c / cbs);
+            if (cm_row[b] == 0) return K_NINF;
+        }
         return float_to_ordered_u32(sc_row[c]);
     };
 
@@ -1317,14 +1326,14 @@ void launch_ds41_f32_to_f16_store(const float * src_f32, uint16_t * dst_f16,
 void launch_ds41_indexer_scores(const float * q, const uint16_t * k_cache, const float * weights,
                                 float * out_scores, int T, int compress_len,
                                 int n_head_loc, int n_head_global, int head_dim, hipStream_t stream,
-                                const uint8_t * cand_mask, int start_pos, int ratio) {
+                                const uint8_t * cand_mask, int start_pos, int ratio, int cand_block_size) {
     if (T <= 0 || compress_len <= 0) return;
     const float w_scale = 1.0f / std::sqrt((float) head_dim * (float) n_head_global);
     if (head_dim == 128) {
         const uint32_t gx = (uint32_t) ((compress_len + 63) / 64);
         hipLaunchKernelGGL(k_ds41_indexer_scores_tiled128, dim3(gx, (uint32_t) T), dim3(128), 0, stream,
                            q, k_cache, weights, cand_mask, out_scores, T, compress_len, n_head_loc, w_scale,
-                           start_pos, ratio);
+                           start_pos, ratio, cand_block_size);
     } else {
         hipLaunchKernelGGL(k_ds41_indexer_scores, dim3((uint32_t) compress_len, (uint32_t) T), dim3(128), 0, stream,
                            q, k_cache, weights, out_scores, T, compress_len, n_head_loc, head_dim, w_scale);
@@ -1340,10 +1349,11 @@ void launch_ds41_indexer_candidates(const float * scores, uint8_t * out_cand_mas
 }
 
 void launch_ds41_indexer_topk(const float * scores, const uint8_t * cand_mask, int32_t * out_topk,
-                              int T, int compress_len, int start_pos, int ratio, int out_k, hipStream_t stream) {
+                              int T, int compress_len, int start_pos, int ratio, int out_k, hipStream_t stream,
+                              int cand_block_size) {
     if (T <= 0 || out_k <= 0) return;
     hipLaunchKernelGGL(k_ds41_indexer_topk, dim3((uint32_t) T), dim3(256), 0, stream,
-                       scores, cand_mask, out_topk, T, compress_len, start_pos, ratio, out_k);
+                       scores, cand_mask, out_topk, T, compress_len, start_pos, ratio, out_k, cand_block_size);
 }
 
 void launch_ds41_sparse_swa_attn(const float * q_f32, const float * cur_kv_f32,

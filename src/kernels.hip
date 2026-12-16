@@ -23274,7 +23274,7 @@ bool linear_uses_q8(const KernelContext & kctx, const DeviceTensor & W, int64_t 
     const bool swiz_w = (W.layout == WeightLayout::AMD_TILE16_SWIZ);
     if (n_tokens <= (kctx.batch_invariant ? 512 : 128)) {
         return (((W.type == TensorType::Q1_5_ROCMFPX || W.type == TensorType::Q2_T_ROCMFPX || W.type == TensorType::Q3_T_ROCMFPX ||
-                  W.type == TensorType::Q4_T_ROCMFPX) && swiz_w) ||
+                  W.type == TensorType::Q4_T_ROCMFPX) && swiz_w && (kctx.batch_invariant || n_tokens <= 20 || !kctx.blas)) ||
                 (W.type == TensorType::Q4_0_ROCMI4 && (swiz_w || M <= 64)) ||
                 (W.type == TensorType::Q2_0_ROCME8 || W.type == TensorType::Q2_0_ROCMFPX ||
                  W.type == TensorType::Q6_0_ROCMFPX) ||
@@ -23610,7 +23610,7 @@ void launch_linear(KernelContext & kctx,
         const bool swiz = (W.layout == WeightLayout::AMD_TILE16_SWIZ);
         const bool tn_ok = (K % 32 == 0) && (
             ((W.type == TensorType::Q1_5_ROCMFPX || W.type == TensorType::Q2_T_ROCMFPX || W.type == TensorType::Q3_T_ROCMFPX ||
-              W.type == TensorType::Q4_T_ROCMFPX) && swiz) ||
+              W.type == TensorType::Q4_T_ROCMFPX) && swiz && (kctx.batch_invariant || n_tokens <= 20 || !kctx.blas)) ||
             (W.type == TensorType::Q4_0_ROCMI4 && (swiz || M <= 64)) ||
             (W.type == TensorType::Q2_0_ROCME8 || W.type == TensorType::Q2_0_ROCMFPX ||
              W.type == TensorType::Q6_0_ROCMFPX) ||
@@ -23731,7 +23731,8 @@ void launch_linear(KernelContext & kctx,
 
     // Fast path 1c: T >= 17 Native RDNA4 (gfx1201) Register-Dequant INT8-WMMA Dense Prefill GEMM!
     // Runs at 2x BF16 tensor throughput (383 TOPS INT8 vs 191 TFLOPS BF16), ZERO dequant_to_bf16, ZERO f32_to_bf16!
-    if (n_tokens >= 17 && q8_fast_path) {
+    if (n_tokens >= 17 && q8_fast_path && kctx.is_gfx12 && swiz_w &&
+        (W.type == TensorType::Q4_0_ROCMI4 || W.type == TensorType::Q8_0 || W.type == TensorType::Q6_0_ROCMFPX)) {
         if (!q8_ready) {
             const int64_t nblk = (n_tokens * K) / 32;
             hipLaunchKernelGGL(k_quantize_f32_to_q8, dim3((uint32_t) ((nblk + 3) / 4)), dim3(32, 4), 0, stream,
