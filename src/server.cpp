@@ -1262,6 +1262,130 @@ bool parse_tool_call_blocks(const std::string & raw,
                             std::vector<ParsedToolCall> & out_list) {
     const std::string trimmed = trim_ws(raw);
     if (trimmed.empty()) return false;
+    // Handle DeepSeek-V4.1 DSML multi-invoke tool call block:
+    //   <｜DSML｜ invoke name="FN">
+    //   <｜DSML｜ parameter name="K" string="true|false">VAL</｜DSML｜ parameter>
+    //   </｜DSML｜ invoke>
+    static const std::string kDsmlMark = "\xef\xbd\x9c" "DSML\xef\xbd\x9c";
+    if (trimmed.find(kDsmlMark) != std::string::npos) {
+        size_t pos = 0;
+        int idx = start_index;
+        while (pos < trimmed.size()) {
+            size_t m = trimmed.find(kDsmlMark, pos);
+            if (m == std::string::npos) break;
+            // Must be an opening tag '<｜DSML｜ invoke ...' (not '</｜DSML｜ ...')
+            if (m == 0 || trimmed[m - 1] != '<') { pos = m + kDsmlMark.size(); continue; }
+            size_t p = m + kDsmlMark.size();
+            while (p < trimmed.size() && std::isspace((unsigned char) trimmed[p])) ++p;
+            if (trimmed.compare(p, 6, "invoke") != 0) { pos = p; continue; }
+            p += 6;
+            size_t gt = trimmed.find('>', p);
+            if (gt == std::string::npos) break;
+            const std::string hdr = trimmed.substr(p, gt - p);
+            std::string fn_name;
+            if (size_t np = hdr.find("name=\""); np != std::string::npos) {
+                size_t nb = np + 6;
+                size_t ne = hdr.find('"', nb);
+                if (ne != std::string::npos) fn_name = trim_ws(hdr.substr(nb, ne - nb));
+            }
+            // Find matching </｜DSML｜ invoke> (with or without space after DSML｜)
+            size_t body_beg = gt + 1;
+            size_t scan = body_beg;
+            size_t body_end = trimmed.size();
+            size_t next_pos = trimmed.size();
+            while (scan < trimmed.size()) {
+                size_t cm = trimmed.find("</" + kDsmlMark, scan);
+                if (cm == std::string::npos) break;
+                size_t cp = cm + 2 + kDsmlMark.size();
+                while (cp < trimmed.size() && std::isspace((unsigned char) trimmed[cp])) ++cp;
+                if (trimmed.compare(cp, 6, "invoke") == 0) {
+                    body_end = cm;
+                    size_t cgt = trimmed.find('>', cp + 6);
+                    next_pos = (cgt == std::string::npos) ? trimmed.size() : (cgt + 1);
+                    break;
+                }
+                scan = cp;
+            }
+            if (!fn_name.empty()) {
+                const std::string ibody = trimmed.substr(body_beg, body_end - body_beg);
+                Json args = Json::make_obj();
+                size_t pcur = 0;
+                while (pcur < ibody.size()) {
+                    size_t pm = ibody.find("<" + kDsmlMark, pcur);
+                    if (pm == std::string::npos) break;
+                    size_t pp = pm + 1 + kDsmlMark.size();
+                    while (pp < ibody.size() && std::isspace((unsigned char) ibody[pp])) ++pp;
+                    if (ibody.compare(pp, 9, "parameter") != 0) { pcur = pp; continue; }
+                    pp += 9;
+                    size_t pgt = ibody.find('>', pp);
+                    if (pgt == std::string::npos) break;
+                    const std::string phdr = ibody.substr(pp, pgt - pp);
+                    std::string pkey;
+                    if (size_t kn = phdr.find("name=\""); kn != std::string::npos) {
+                        size_t kb = kn + 6;
+                        size_t ke = phdr.find('"', kb);
+                        if (ke != std::string::npos) pkey = trim_ws(phdr.substr(kb, ke - kb));
+                    }
+                    bool is_str_attr = true;
+                    bool has_str_attr = false;
+                    if (size_t sn = phdr.find("string=\""); sn != std::string::npos) {
+                        size_t sb = sn + 8;
+                        size_t se = phdr.find('"', sb);
+                        if (se != std::string::npos) {
+                            has_str_attr = true;
+                            is_str_attr = (trim_ws(phdr.substr(sb, se - sb)) != "false");
+                        }
+                    }
+                    size_t vbeg = pgt + 1;
+                    size_t vend = ibody.size();
+                    size_t pnext = ibody.size();
+                    size_t pscan = vbeg;
+                    while (pscan < ibody.size()) {
+                        size_t pcm = ibody.find("</" + kDsmlMark, pscan);
+                        if (pcm == std::string::npos) break;
+                        size_t pcp = pcm + 2 + kDsmlMark.size();
+                        while (pcp < ibody.size() && std::isspace((unsigned char) ibody[pcp])) ++pcp;
+                        if (ibody.compare(pcp, 9, "parameter") == 0) {
+                            vend = pcm;
+                            size_t pcgt = ibody.find('>', pcp + 9);
+                            pnext = (pcgt == std::string::npos) ? ibody.size() : (pcgt + 1);
+                            break;
+                        }
+                        pscan = pcp;
+                    }
+                    if (!pkey.empty()) {
+                        const std::string raw_val = ibody.substr(vbeg, vend - vbeg);
+                        bool parse_as_json = has_str_attr ? !is_str_attr : false;
+                        if (!has_str_attr) {
+                            auto fit = param_types.find(fn_name);
+                            if (fit != param_types.end()) {
+                                auto pit = fit->second.find(pkey);
+                                if (pit != fit->second.end() && pit->second != "string") parse_as_json = true;
+                            }
+                        }
+                        if (parse_as_json) {
+                            Json pv;
+                            if (parse_json_or_py_literal(trim_ws(raw_val), pv)) args.set(pkey, std::move(pv));
+                            else                                                args.set(pkey, Json::make_str(raw_val));
+                        } else {
+                            args.set(pkey, Json::make_str(raw_val));
+                        }
+                    }
+                    pcur = pnext;
+                }
+                ParsedToolCall tc;
+                tc.index          = idx;
+                tc.id             = next_tool_call_id(idx);
+                tc.name           = fn_name;
+                tc.arguments_json = json_dump(args);
+                out_list.push_back(std::move(tc));
+                ++idx;
+            }
+            pos = next_pos;
+        }
+        if (!out_list.empty()) return true;
+    }
+
     // Handle JSON array of tool calls (e.g. Mistral [TOOL_CALLS][{"name":...}, ...])
     if (trimmed.front() == '[') {
         Json arr;
@@ -1324,6 +1448,7 @@ public:
           uses_llama_py_(prof && prof->uses_llama_python),
           uses_mistral_tc_(prof && prof->uses_mistral_tc),
           uses_deepseek_tc_(prof && prof->uses_deepseek_tc),
+          uses_dsml_tc_(prof && prof->uses_dsml_tc),
           uses_glm_tc_(prof && prof->uses_glm_tc),
           uses_gemma4_tc_(prof && prof->uses_gemma4_tc),
           param_types_(param_types),
@@ -1700,6 +1825,10 @@ private:
                 if (uses_mistral_tc_)  direct_tc.push_back({ "[TOOL_CALLS]", "" });
                 if (uses_deepseek_tc_) direct_tc.push_back({ "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>",
                                                              "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>" });
+                if (uses_dsml_tc_) {
+                    direct_tc.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>" });
+                    direct_tc.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "function_calls>", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "function_calls>" });
+                }
                 if (uses_gemma4_tc_)   direct_tc.push_back({ "<|tool_call>", "<tool_call|>" });
             }
 
@@ -1756,6 +1885,10 @@ private:
                 if (uses_mistral_tc_)  tc_tags.push_back({ "[TOOL_CALLS]", "" });
                 if (uses_deepseek_tc_) tc_tags.push_back({ "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "begin\xef\xbd\x9c>",
                                                            "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>" });
+                if (uses_dsml_tc_) {
+                    tc_tags.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>" });
+                    tc_tags.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "function_calls>", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "function_calls>" });
+                }
                 if (uses_gemma4_tc_)   tc_tags.push_back({ "<|tool_call>", "<tool_call|>" });
             }
 
@@ -1825,6 +1958,7 @@ private:
     bool    uses_llama_py_       = false;
     bool    uses_mistral_tc_     = false;
     bool    uses_deepseek_tc_    = false;
+    bool    uses_dsml_tc_        = false;
     bool    uses_glm_tc_         = false;
     bool    uses_gemma4_tc_      = false;
     std::string active_tc_open_  = "<tool_call>";

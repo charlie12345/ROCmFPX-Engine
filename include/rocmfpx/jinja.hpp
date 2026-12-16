@@ -49,6 +49,7 @@ struct ChatTemplateProfile {
     bool                 uses_llama_python = false;
     bool                 uses_mistral_tc   = false;
     bool                 uses_deepseek_tc  = false;
+    bool                 uses_dsml_tc      = false;
     bool                 uses_glm_tc       = false;
     bool                 uses_gemma4_tc    = false;
 };

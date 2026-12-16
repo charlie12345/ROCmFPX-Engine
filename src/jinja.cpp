@@ -2195,6 +2195,11 @@ private:
         }
         if (fn == "dict") {
             JVal d = JVal::make_dict();
+            if (!args.empty() && args[0].is_dict() && args[0].mval) {
+                for (size_t i = 0; i < args[0].mval->keys.size(); ++i) {
+                    d.mval->set(args[0].mval->keys[i], args[0].mval->vals[i]);
+                }
+            }
             for (const auto & p : kw_ordered) d.mval->set(p.first, p.second);
             return d;
         }
@@ -2543,6 +2548,8 @@ ChatTemplateProfile build_chat_template_profile(const ModelConfig & cfg,
     prof.uses_llama_python = (t.find("<|python_tag|>") != std::string::npos) || (tok.find_token_id("<|python_tag|>") >= 0);
     prof.uses_mistral_tc   = (t.find("[TOOL_CALLS]") != std::string::npos) || (tok.find_token_id("[TOOL_CALLS]") >= 0);
     prof.uses_deepseek_tc  = (t.find("tool\xe2\x96\x81" "call") != std::string::npos);
+    prof.uses_dsml_tc      = (t.find("\xef\xbd\x9c" "DSML\xef\xbd\x9c") != std::string::npos) ||
+                             (cfg.architecture == "deepseek41");
     prof.uses_glm_tc       = (t.find("<arg_key>") != std::string::npos);
     prof.uses_gemma4_tc    = (t.find("<|tool_call>") != std::string::npos) || (tok.find_token_id("<|tool_call>") >= 0);
 
