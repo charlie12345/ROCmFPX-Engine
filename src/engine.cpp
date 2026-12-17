@@ -7865,7 +7865,8 @@ namespace {
 void build_target_dist(std::vector<float> & logits,
                        const SamplingParams & sp,
                        const std::unordered_map<int32_t, int> & gen_counts,
-                       std::vector<SampleCand> & cands) {
+                       std::vector<SampleCand> & cands,
+                       const std::unordered_map<int32_t, float> * dry_pens = nullptr) {
     cands.clear();
     const int n_vocab = (int) logits.size();
     if (n_vocab <= 0) {
@@ -7885,6 +7886,14 @@ void build_target_dist(std::vector<float> & logits,
                 else          v *= sp.repetition_penalty;
             }
             v -= sp.presence_penalty + sp.frequency_penalty * (float) kv.second;
+        }
+    }
+    // 1b. Apply optional span-aware DRY suffix-match logit penalties (ThinkLoopGuard).
+    if (dry_pens && !dry_pens->empty()) {
+        for (const auto & kv : *dry_pens) {
+            if (kv.first >= 0 && kv.first < n_vocab) {
+                logits[(size_t) kv.first] -= kv.second;
+            }
         }
     }
 
@@ -7966,7 +7975,8 @@ void build_target_dist_from_topk(const std::vector<std::pair<int32_t, float>> & 
                                  const std::unordered_map<int32_t, int> & base_counts,
                                  const std::unordered_map<int32_t, int> & step_counts,
                                  bool has_step_delta,
-                                 std::vector<SampleCand> & cands) {
+                                 std::vector<SampleCand> & cands,
+                                 const std::unordered_map<int32_t, float> * dry_pens = nullptr) {
     cands.clear();
     if (raw_topk.empty()) {
         cands.push_back({ 0, 0.0f, 1.0 });
@@ -7975,6 +7985,7 @@ void build_target_dist_from_topk(const std::vector<std::pair<int32_t, float>> & 
     cands.reserve(raw_topk.size());
     const bool has_pen = has_step_delta &&
                          (sp.repetition_penalty != 1.0f || sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f);
+    const bool has_dry = (dry_pens && !dry_pens->empty());
     for (const auto & kv : raw_topk) {
         float v = kv.second;
         if (has_pen) {
@@ -7996,6 +8007,10 @@ void build_target_dist_from_topk(const std::vector<std::pair<int32_t, float>> & 
                     }
                 }
             }
+        }
+        if (has_dry) {
+            auto it_d = dry_pens->find(kv.first);
+            if (it_d != dry_pens->end()) v -= it_d->second;
         }
         cands.push_back({ kv.first, v, 0.0 });
     }
@@ -8087,9 +8102,10 @@ int32_t sample_from_dist(const std::vector<SampleCand> & cands,
 int32_t sample_from_logits(std::vector<float> & logits,
                            const SamplingParams & sp,
                            const std::unordered_map<int32_t, int> & gen_counts,
-                           std::mt19937_64 & rng) {
+                           std::mt19937_64 & rng,
+                           const std::unordered_map<int32_t, float> * dry_pens = nullptr) {
     std::vector<SampleCand> cands;
-    build_target_dist(logits, sp, gen_counts, cands);
+    build_target_dist(logits, sp, gen_counts, cands, dry_pens);
     return sample_from_dist(cands, rng, -1);
 }
 
@@ -8346,15 +8362,31 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
                (int) gen_counts.size() <= ranks_[0].pen_cap;
     };
 
+    ThinkLoopGuard think_guard;
+    think_guard.init(sp.think_guard, max_new_tokens);
+    std::unordered_map<int32_t, float> dry_pens;
+
     auto pick_next_from_last = [&](int32_t gpu_argmax) -> int32_t {
-        if (is_greedy) return gpu_argmax;
+        if (think_guard.is_enabled()) {
+            think_guard.compute_dry_penalties(nullptr, 0, dry_pens);
+        } else {
+            dry_pens.clear();
+        }
+        const auto * dp = dry_pens.empty() ? nullptr : &dry_pens;
+        if (is_greedy) {
+            // Because DRY penalties are strictly >= 0, an unpenalized GPU argmax is mathematically guaranteed
+            // to stay argmax — zero D2H logit copy unless the argmax token itself is continuing a loop!
+            if (!dp || dp->find(gpu_argmax) == dp->end()) return gpu_argmax;
+            if (!copy_last_logits(h_logits)) return gpu_argmax;
+            return sample_from_logits(h_logits, sp, gen_counts, rng, dp);
+        }
         if (can_gpu_topk(1) && fetch_gpu_topk_rows(1, sp.top_k, sp, gen_counts, gpu_topk_rows, &pen_tbl)) {
             std::vector<SampleCand> cands;
-            build_target_dist_from_topk(gpu_topk_rows[0], sp, gen_counts, gen_counts, false, cands);
+            build_target_dist_from_topk(gpu_topk_rows[0], sp, gen_counts, gen_counts, false, cands, dp);
             return sample_from_dist(cands, rng, -1);
         }
         if (!copy_last_logits(h_logits)) return gpu_argmax;
-        return sample_from_logits(h_logits, sp, gen_counts, rng);
+        return sample_from_logits(h_logits, sp, gen_counts, rng, dp);
     };
 
     const int32_t eos  = gguf_.config().eos_token_id;
@@ -8387,6 +8419,7 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
         }
         out.generated_ids.push_back(tok);
         record_pen_tok(tok);
+        think_guard.observe_token(tok);
         const std::string piece = gguf_.tokenizer().decode_token(tok);
         acc_text += piece;
         if (!sp.stop_strings.empty()) {
@@ -8409,6 +8442,25 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
     bool keep_going = (max_new_tokens > 0) && emit_tok(cur_tok);
 
     while (keep_going && (int) out.generated_ids.size() < max_new_tokens && cur_pos_ + 32 < opts_.max_seq_len) {
+        // ThinkLoopGuard forced clean </think> exit (loop-break, think-budget, or answer-tail protection):
+        // Advance KV/GDN/PLE/DFlash2/MTP state cleanly by 1 token, then emit the exact closing sequence.
+        if (think_guard.is_enabled() &&
+            (think_guard.has_forced_token() || think_guard.check_and_arm_exit((int) out.generated_ids.size()))) {
+            history.push_back(cur_tok);
+            std::vector<int32_t> nxt;
+            const int prev_pos = cur_pos_;
+            if (!forward_tokens({ cur_tok }, prev_pos, nxt, false, 0, false)) return false;
+            cur_pos_ += 1;
+            cached_tokens_.push_back(cur_tok);
+            if (has_dflash2() && use_spec && opts_.spec.mode != SpecMode::NGRAM) {
+                if (!dflash2_inject_context(prev_pos, 1)) return false;
+            }
+            const int32_t ftok = think_guard.pop_forced_token();
+            cur_tok = (ftok >= 0) ? ftok : pick_next_from_last(nxt[0]);
+            keep_going = emit_tok(cur_tok);
+            continue;
+        }
+
         if (!use_spec) {
             history.push_back(cur_tok);
             std::vector<int32_t> nxt;
@@ -8422,11 +8474,15 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
         }
 
         const double td_p0 = now_ms();
-        DraftProposal prop = spec.propose(history, cur_tok);
+        const bool allow_recall = !think_guard.suppress_recall();
+        DraftProposal prop = spec.propose(history, cur_tok, allow_recall);
         spec.stats_mut().draft_time_ms += (now_ms() - td_p0);
         const bool has_recr = (gguf_.config().ssm_inner_size > 0);
         const bool zero_replay_ok = (ranks_[0].spec_snap_slots > 1);
         int K = std::min((int) prop.tokens.size(), max_new_tokens - (int) out.generated_ids.size());
+        if (think_guard.is_enabled()) {
+            K = std::min(K, think_guard.max_spec_draft_k((int) out.generated_ids.size()));
+        }
         if (prop.source == SpecMode::NGRAM) {
             // Wave 3: Allow wide-lane Recall bursts (up to K=31, T=32 HIP Graph verify) on code edits while
             // preserving the GPU Top-K fast path when sampling (sp.top_k + K <= 32).
@@ -8477,7 +8533,61 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
 
         SpecVerifyResult vr;
         if (is_greedy) {
-            vr = spec.verify(prop, target_arg);
+            if (!think_guard.is_enabled()) {
+                vr = spec.verify(prop, target_arg);
+            } else {
+                // Zero-copy greedy verification with exact span-aware DRY override ONLY when argmax hits a DRY penalty!
+                vr.n_drafted = K;
+                vr.n_accepted = 0;
+                auto greedy_row_tok = [&](int row_i) -> int32_t {
+                    const int32_t raw_am = target_arg[(size_t) row_i];
+                    think_guard.compute_dry_penalties(vr.accepted_tokens.data(), (int) vr.accepted_tokens.size(), dry_pens);
+                    if (dry_pens.empty() || dry_pens.find(raw_am) == dry_pens.end()) return raw_am;
+                    if (!copy_logits_row(row_i, h_logits)) return raw_am;
+                    return sample_from_logits(h_logits, sp, gen_counts, rng, &dry_pens);
+                };
+                if (prop.is_tree && prop.parent_idx.size() == prop.tokens.size()) {
+                    int cur_node = -1;
+                    while (true) {
+                        const int32_t target_next = greedy_row_tok(cur_node + 1);
+                        int matched_child = -1;
+                        for (int i = 0; i < K; ++i) {
+                            if (prop.parent_idx[(size_t) i] == cur_node && prop.tokens[(size_t) i] == target_next) {
+                                matched_child = i;
+                                break;
+                            }
+                        }
+                        if (matched_child >= 0) {
+                            vr.accepted_tokens.push_back(prop.tokens[(size_t) matched_child]);
+                            ++vr.n_accepted;
+                            cur_node = matched_child;
+                        } else {
+                            vr.accepted_tokens.push_back(target_next);
+                            break;
+                        }
+                    }
+                } else {
+                    bool rejected = false;
+                    for (int i = 0; i < K; ++i) {
+                        const int32_t t_tok = greedy_row_tok(i);
+                        if (t_tok == prop.tokens[(size_t) i]) {
+                            vr.accepted_tokens.push_back(t_tok);
+                            ++vr.n_accepted;
+                        } else {
+                            vr.accepted_tokens.push_back(t_tok);
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if (!rejected) {
+                        vr.accepted_tokens.push_back(greedy_row_tok(K));
+                    }
+                }
+                spec.stats_mut().rounds         += 1;
+                spec.stats_mut().total_drafted  += (uint64_t) K;
+                spec.stats_mut().total_accepted += (uint64_t) vr.n_accepted;
+                spec.stats_mut().total_emitted  += (uint64_t) vr.accepted_tokens.size();
+            }
         } else {
             // 100% mathematically exact Leviathan et al. rejection sampling for point-mass draft q(d)=1:
             // accept d_i with prob p_i(d_i); on reject sample residual p_i(x) / (1 - p_i(d_i)) for x != d_i.
@@ -8494,11 +8604,16 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
             }
             bool rejected = false;
             for (int i = 0; i < K; ++i) {
+                const std::unordered_map<int32_t, float> * dp = nullptr;
+                if (think_guard.is_enabled()) {
+                    think_guard.compute_dry_penalties(vr.accepted_tokens.data(), (int) vr.accepted_tokens.size(), dry_pens);
+                    if (!dry_pens.empty()) dp = &dry_pens;
+                }
                 if (use_gpu_topk) {
-                    build_target_dist_from_topk(gpu_topk_rows[(size_t) i], sp, gen_counts, step_counts, (i > 0), dist);
+                    build_target_dist_from_topk(gpu_topk_rows[(size_t) i], sp, gen_counts, step_counts, (i > 0), dist, dp);
                 } else {
                     if (!copy_logits_row(i, h_logits)) return false;
-                    build_target_dist(h_logits, sp, step_counts, dist);
+                    build_target_dist(h_logits, sp, step_counts, dist, dp);
                 }
                 const int32_t d_tok = prop.tokens[(size_t) i];
                 double p_d = 0.0;
@@ -8516,11 +8631,16 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
                 }
             }
             if (!rejected) {
+                const std::unordered_map<int32_t, float> * dp = nullptr;
+                if (think_guard.is_enabled()) {
+                    think_guard.compute_dry_penalties(vr.accepted_tokens.data(), (int) vr.accepted_tokens.size(), dry_pens);
+                    if (!dry_pens.empty()) dp = &dry_pens;
+                }
                 if (use_gpu_topk) {
-                    build_target_dist_from_topk(gpu_topk_rows[(size_t) K], sp, gen_counts, step_counts, (K > 0), dist);
+                    build_target_dist_from_topk(gpu_topk_rows[(size_t) K], sp, gen_counts, step_counts, (K > 0), dist, dp);
                 } else {
                     if (!copy_logits_row(K, h_logits)) return false;
-                    build_target_dist(h_logits, sp, step_counts, dist);
+                    build_target_dist(h_logits, sp, step_counts, dist, dp);
                 }
                 vr.accepted_tokens.push_back(sample_from_dist(dist, rng, -1));
             }
@@ -8621,6 +8741,7 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
                            : 0.0;
     out.spec             = spec.stats();
     out.mem              = mem_.stats();
+    out.think_guard      = think_guard.stats();
     out.generated_text   = acc_text;
     if (aborted)                                                 out.finish_reason = "stop";
     else if (hit_stop)                                           out.finish_reason = "stop";
@@ -9554,7 +9675,23 @@ void InferenceEngine::batch_scheduler_loop() {
     };
 
     std::vector<float> logits_tmp;
+    std::unordered_map<int32_t, float> batch_dry_pens;
     auto pick_batch_token = [&](int row_idx, int32_t argmax_id, BatchedRequest & req) -> int32_t {
+        if (req.think_guard.is_enabled()) {
+            if (req.think_guard.has_forced_token() || req.think_guard.check_and_arm_exit(req.generated)) {
+                const int32_t ft = req.think_guard.pop_forced_token();
+                if (ft >= 0) return ft;
+            }
+            req.think_guard.compute_dry_penalties(nullptr, 0, batch_dry_pens);
+            const auto * dp = batch_dry_pens.empty() ? nullptr : &batch_dry_pens;
+            if (req.is_greedy) {
+                if (!dp || dp->find(argmax_id) == dp->end()) return argmax_id;
+                if (!copy_logits_row(row_idx, logits_tmp)) return argmax_id;
+                return sample_from_logits(logits_tmp, req.sp, req.gen_counts, req.rng, dp);
+            }
+            if (!copy_logits_row(row_idx, logits_tmp)) return argmax_id;
+            return sample_from_logits(logits_tmp, req.sp, req.gen_counts, req.rng, dp);
+        }
         if (req.is_greedy) return argmax_id;
         if (!copy_logits_row(row_idx, logits_tmp)) return argmax_id;
         return sample_from_logits(logits_tmp, req.sp, req.gen_counts, req.rng);
@@ -9745,6 +9882,7 @@ void InferenceEngine::batch_scheduler_loop() {
                             req->cur_tok   = first_tok;
                             req->generated = 1;
                             req->gen_counts[first_tok]++;
+                            req->think_guard.observe_token(first_tok);
                             req->history.push_back(first_tok);
                             req->out_queue.push_back(first_tok);
                             {
@@ -9900,6 +10038,7 @@ void InferenceEngine::batch_scheduler_loop() {
                         req->cur_tok   = first_tok;
                         req->generated = 1;
                         req->gen_counts[first_tok]++;
+                        req->think_guard.observe_token(first_tok);
                         req->history.push_back(first_tok);
                         req->out_queue.push_back(first_tok);
                         {
@@ -9967,11 +10106,22 @@ void InferenceEngine::batch_scheduler_loop() {
             if (opts_.spec.mode != SpecMode::NONE && rec_spec_ok && B >= 1 && B <= 16) {
                 bool any_sampled = false;
                 int  min_rem_budget = 1000000;
+                bool any_recall_brake = false;
                 for (int b = 0; b < B; ++b) {
                     auto & req = active[dec_idx[(size_t) b]];
                     if (!req->is_greedy) any_sampled = true;
-                    const int rem = std::min(req->max_new_tokens - req->generated,
-                                             opts_.max_seq_len - 2 - dec_pos[(size_t) b]);
+                    int rem = std::min(req->max_new_tokens - req->generated,
+                                       opts_.max_seq_len - 2 - dec_pos[(size_t) b]);
+                    if (req->think_guard.is_enabled()) {
+                        if (req->think_guard.has_forced_token() ||
+                            req->think_guard.check_and_arm_exit(req->generated) ||
+                            (req->think_guard.in_thinking() && req->think_guard.severe_loop_hits() > 0)) {
+                            rem = 0;
+                        } else {
+                            rem = std::min(rem, req->think_guard.max_spec_draft_k(req->generated) + 1);
+                        }
+                        if (req->think_guard.suppress_recall()) any_recall_brake = true;
+                    }
                     min_rem_budget = std::min(min_rem_budget, rem);
                 }
                 const std::unordered_map<int32_t, int> empty_counts;
@@ -10021,7 +10171,8 @@ void InferenceEngine::batch_scheduler_loop() {
                     const bool has_neural_d    = (mtp_active || df2_active);
                     const int  ng_min_n        = has_neural_d ? 4 : 2;
                     const int  ng_min_avail    = has_neural_d ? 4 : 2;
-                    const bool try_ngram_first = (!has_neural_d || opts_.spec.mode == SpecMode::NGRAM ||
+                    const bool try_ngram_first = !any_recall_brake &&
+                                                 (!has_neural_d || opts_.spec.mode == SpecMode::NGRAM ||
                                                   (opts_.spec.mode == SpecMode::HYBRID && B == 1));
                     if (try_ngram_first && max_k_ng >= ng_min_avail && B <= 8) {
                         int min_ng = max_k_ng;
@@ -10577,11 +10728,16 @@ void InferenceEngine::batch_scheduler_loop() {
                                     bool alive = false;
 
                                     auto get_row_dist = [&](int row_i, std::vector<SampleCand> & out_d) {
+                                        const std::unordered_map<int32_t, float> * dp = nullptr;
+                                        if (req->think_guard.is_enabled()) {
+                                            req->think_guard.compute_dry_penalties(nullptr, 0, batch_dry_pens);
+                                            if (!batch_dry_pens.empty()) dp = &batch_dry_pens;
+                                        }
                                         if (has_v_topk && req_can_batch_topk(*req) && (int) v_topk_rows.size() > row_i) {
                                             build_target_dist_from_topk(v_topk_rows[(size_t) row_i], req->sp,
-                                                                        empty_counts, empty_counts, false, out_d);
+                                                                        empty_counts, empty_counts, false, out_d, dp);
                                         } else if (copy_logits_row(row_i, logits_tmp)) {
-                                            build_target_dist(logits_tmp, req->sp, req->gen_counts, out_d);
+                                            build_target_dist(logits_tmp, req->sp, req->gen_counts, out_d, dp);
                                         } else {
                                             out_d.clear();
                                             out_d.push_back({ v_argmax[(size_t) row_i], 0.0f, 1.0 });
@@ -10595,7 +10751,8 @@ void InferenceEngine::batch_scheduler_loop() {
                                             bool have_bonus = false;
                                             const bool has_dyn_pen = (req->sp.repetition_penalty != 1.0f ||
                                                                       req->sp.presence_penalty != 0.0f ||
-                                                                      req->sp.frequency_penalty != 0.0f);
+                                                                      req->sp.frequency_penalty != 0.0f ||
+                                                                      req->think_guard.is_enabled());
                                             int nid = 0;
                                             int tree_tau = 0;
                                             for (int k = 0; k < K && nid >= 0 && nid < (int) tr.nodes.size(); ++k) {
@@ -10726,6 +10883,7 @@ void InferenceEngine::batch_scheduler_loop() {
                                                 req->cur_tok = d_tok;
                                                 req->generated++;
                                                 req->gen_counts[d_tok]++;
+                                                req->think_guard.observe_token(d_tok);
                                                 req->history.push_back(d_tok);
                                                 req->out_queue.push_back(d_tok);
                                                 if (req->generated >= req->max_new_tokens ||
@@ -10745,6 +10903,7 @@ void InferenceEngine::batch_scheduler_loop() {
                                                     req->cur_tok = bonus_tok;
                                                     req->generated++;
                                                     req->gen_counts[bonus_tok]++;
+                                                    req->think_guard.observe_token(bonus_tok);
                                                     req->history.push_back(bonus_tok);
                                                     req->out_queue.push_back(bonus_tok);
                                                     if (req->generated >= req->max_new_tokens ||
@@ -10913,11 +11072,16 @@ void InferenceEngine::batch_scheduler_loop() {
                                     bool stopped = false;
                                     bool alive = false;
                                     auto get_row_dist = [&](int row_i, std::vector<SampleCand> & out_d) {
+                                        const std::unordered_map<int32_t, float> * dp = nullptr;
+                                        if (req->think_guard.is_enabled()) {
+                                            req->think_guard.compute_dry_penalties(nullptr, 0, batch_dry_pens);
+                                            if (!batch_dry_pens.empty()) dp = &batch_dry_pens;
+                                        }
                                         if (has_v_topk && req_can_batch_topk(*req) && (int) v_topk_rows.size() > row_i) {
                                             build_target_dist_from_topk(v_topk_rows[(size_t) row_i], req->sp,
-                                                                        empty_counts, empty_counts, false, out_d);
+                                                                        empty_counts, empty_counts, false, out_d, dp);
                                         } else if (copy_logits_row(row_i, logits_tmp)) {
-                                            build_target_dist(logits_tmp, req->sp, req->gen_counts, out_d);
+                                            build_target_dist(logits_tmp, req->sp, req->gen_counts, out_d, dp);
                                         } else {
                                             out_d.clear();
                                             out_d.push_back({ v_argmax[(size_t) row_i], 0.0f, 1.0 });
@@ -10943,6 +11107,7 @@ void InferenceEngine::batch_scheduler_loop() {
                                                     req->cur_tok = tok;
                                                     req->generated++;
                                                     req->gen_counts[tok]++;
+                                                    req->think_guard.observe_token(tok);
                                                     req->history.push_back(tok);
                                                     req->out_queue.push_back(tok);
                                                     if (req->generated >= req->max_new_tokens ||
@@ -10990,6 +11155,7 @@ void InferenceEngine::batch_scheduler_loop() {
                                                         req->cur_tok = d_tok;
                                                         req->generated++;
                                                         req->gen_counts[d_tok]++;
+                                                        req->think_guard.observe_token(d_tok);
                                                         req->history.push_back(d_tok);
                                                         req->out_queue.push_back(d_tok);
                                                         if (req->generated >= req->max_new_tokens ||
@@ -11033,6 +11199,7 @@ void InferenceEngine::batch_scheduler_loop() {
                                                             req->cur_tok = d_tok;
                                                             req->generated++;
                                                             req->gen_counts[d_tok]++;
+                                                            req->think_guard.observe_token(d_tok);
                                                             req->history.push_back(d_tok);
                                                             req->out_queue.push_back(d_tok);
                                                             if (req->generated >= req->max_new_tokens ||
@@ -11088,6 +11255,7 @@ void InferenceEngine::batch_scheduler_loop() {
                                                     req->cur_tok = bonus_tok;
                                                     req->generated++;
                                                     req->gen_counts[bonus_tok]++;
+                                                    req->think_guard.observe_token(bonus_tok);
                                                     req->history.push_back(bonus_tok);
                                                     req->out_queue.push_back(bonus_tok);
                                                     if (req->generated >= req->max_new_tokens ||
@@ -11269,6 +11437,7 @@ void InferenceEngine::batch_scheduler_loop() {
                         req->cur_tok = next_tok;
                         req->generated++;
                         req->gen_counts[next_tok]++;
+                        req->think_guard.observe_token(next_tok);
                         req->history.push_back(next_tok);
                         req->out_queue.push_back(next_tok);
                         if (req->generated >= req->max_new_tokens ||
@@ -11366,6 +11535,7 @@ bool InferenceEngine::generate_tokens_batched(const std::vector<int32_t> & promp
                           (sp.presence_penalty == 0.0f) &&
                           (sp.frequency_penalty == 0.0f);
     req->stop_ids       = sp.stop_token_ids;
+    req->think_guard.init(sp.think_guard, req->max_new_tokens);
     const uint64_t seed_eff = (sp.seed != 0) ? sp.seed
                                              : (uint64_t) std::chrono::high_resolution_clock::now().time_since_epoch().count();
     req->rng.seed(seed_eff);
@@ -11476,6 +11646,7 @@ bool InferenceEngine::generate_tokens_batched(const std::vector<int32_t> & promp
     out.spec.neural_proposals = (uint64_t) req->spec_neural;
     out.spec.ngram_hits       = (uint64_t) req->spec_ngram;
     out.mem              = mem_.stats();
+    out.think_guard      = req->think_guard.stats();
     return !failed;
 }
 

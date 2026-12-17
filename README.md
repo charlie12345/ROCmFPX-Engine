@@ -107,7 +107,7 @@ cmake --build build -j"$(nproc)"
 Every build produces three binaries in `build/`:
 - `build/rocmfpx-engine` — main CLI, benchmark, perplexity evaluator, OpenAI `/v1` API server, and alpha Web Dashboard
 - `build/rocmfpx-quantize` — standalone multithreaded `.safetensors` / `.gguf` quantizer & pre-swizzler
-- `build/test-rocmfpx-engine` — 22-test GPU self-test suite
+- `build/test-rocmfpx-engine` — 23-test GPU self-test suite
 
 ### Step 3: Verify Your Build
 
@@ -217,7 +217,7 @@ When `--no-webui` is active, `GET /`, `GET /index.html`, and all `/api/*` dashbo
   - **Tencent HY4 (`hy_v4` / `hy_v4_vl`) & HY4-flash (`hy_v4_flash`) Text Backbones**: Independent Hyper-Connections (**iHC**: `hc_attn_layer`/`hc_mlp_layer`/`hc_head`, `hc_mult=4`, `hc_magnitude=2.0`), **Gated MLA** (`linear_gate.weight` sigmoid gate) + **Learnable Attention Sink** (`learnable_sink_param`) + `post_proj_norm`, **Clamped SwiGLU** (`swiglu_limit=10.0`), automatic load-time splitting of fused 3D `mlp.experts.gate_up_proj` (1-GPU & TP), and `Hy4-flash` per-layer SWA + **Latent-Routed MoE** (`routed_expert_down_proj`/`up_proj`). *(Note: `Hy4-flash` 127 GB Engram N-gram tables, DSA sparse indexers — where dense MLA is an exact superset — and multimodal Vision encoders are not yet implemented.)*
 - **Universal Continuous Batching, Paged KV & Concurrent Speculative Serving (`--parallel <N>`, Waves 4–9)**: Unified paged KV cache (`KV_PAGE_SIZE=16`, `F16` & `Q8_0`), lazy per-slot **exact FP32 GDN & PLE recurrent states** (`0 MiB` idle, allocated on demand), lock-free background scheduler with **0-ULP bit-exact packed multi-prompt prefill** + parallel multi-segment GDN prefill (`k_ssm_conv1d_silu_packed_d4` + `k_gdn_step_packed_hd128`), full-batch **`B=1..64` Paged HIP Graph capture** (`ROCMFPX_PAGED_GRAPH_MAX=64`), **0-ULP batch-invariant kernels across every architecture family** — including standard GQA/MHA, hybrid GDN+PLE (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`), **Paged MLA** (`GLM-4.7-Flash`, `DeepSeek`, `HY4`), **Paged Gemma-4** (`SWA` + Global `D=512` `K=V` + `v_norm` + softcap + GeGLU CompactMoE), and **`Q2_0_ROCME8` / Hybrid CompactMoE** (zero-LDS direct-K4 exact-FP32 MoE router `k_gemm_f32_tn_k4`, 128-row CompactMoE Down `k_moe_compact_down_128_q8_rocmi4`, and IEEE-strict non-reassociable VGPR reduction barriers) — plus **Concurrent `2× R9700 TP` Speculative Continuous Batching** (dual-GPU split `DFlash2` block-diffusion drafting, lossless Sun et al. **Block Verification** (`[TEST 19]`), overlapped async `commit_stream` + HIP-graphed state commit, fused vectorized P2P MoE reduction + HC combine + Q8 quantization, and unified `T <= 128` Q8 / `T >= 129` FP8 short-prefill dispatch). Verified bit-exact parity (`ROCMFPX_EXACT_PARITY=1`, `C=1..63` solo & `C=1,4,8` `2× TP` DFlash2 hybrid) with **0 B private register spills across all 739 compiled `gfx1201` kernels**.
 - **Zero-Spill RDNA4 FP8-E4M3 WMMA FlashAttention-2 Prefill (Wave 6B)**: L3-hot per-64-key-tile FP8-E4M3 WMMA FA2 (`k_fa2_wmma_fp8_d256`, 16 KB unioned LDS, `0 B` spills) delivering **`+18.5%` faster long-context prefill** (`PP32768 = 9,450 tok/s` Q8_0 KV / `9,434 tok/s` F16 KV, `PP8192 = 11,563 tok/s`) with lower perplexity (`5.1330` vs `5.1498` FP16 FA2).
-- **Built-In OpenAI-Compatible HTTP/SSE Server & Universal Jinja2 Chat Templates**: `/health`, `/v1/models`, `/v1/chat/completions` (streaming & non-streaming), **`/v1/completions` (`echo=true`, FP64-accumulated sharded GPU `logprobs`, `max_tokens=0` for `lm-evaluation-harness`)**, `/v1/tokenize`, UTF-8-safe JSON escaping for split BPE byte-tokens, standalone zero-dependency MIT **Jinja2 chat-template engine** (`include/rocmfpx/jinja.hpp` + `src/jinja.cpp`) that renders each model's own embedded `tokenizer.chat_template` / `chat_template.jinja` / `tokenizer_config.json` (or `--chat-template <file>` override, with automatic ChatML / Llama 3 / Mistral / Gemma / DeepSeek fallbacks), auto-detected thinking tags (`<think>`, `<thought>`, `<|thought|>`) with missing-`</think>` tool-call recovery, universal tool-call parser (Qwen XML, Hermes/OpenAI JSON, MiniCPM XML, GLM `<arg_key>`, Llama `<|python_tag|>`, Mistral `[TOOL_CALLS]`, DeepSeek `<｜tool▁call▁begin｜>`), incremental SSE tool-argument streaming, and **18-slot Host-RAM prefix checkpointing** (KV-backed `sys+tools` slot 0 surviving unrelated side queries + end-of-prompt slot 1 + periodic 4K-token recurrent checkpoint ring for instant compaction and rewind hits at 0 VRAM cost).
+- **Built-In OpenAI-Compatible HTTP/SSE Server, Universal Jinja2 Templates & Clean-Room `ThinkLoopGuard`**: `/health`, `/v1/models`, `/v1/chat/completions` (streaming & non-streaming), `/v1/responses`, **`/v1/completions` (`echo=true`, FP64-accumulated sharded GPU `logprobs`, `max_tokens=0` for `lm-evaluation-harness`)**, `/v1/tokenize`, UTF-8-safe JSON escaping for split BPE byte-tokens, standalone zero-dependency MIT **Jinja2 chat-template engine** (`include/rocmfpx/jinja.hpp` + `src/jinja.cpp`) that renders each model's own embedded `tokenizer.chat_template` / `chat_template.jinja` / `tokenizer_config.json` (or `--chat-template <file>` override, with automatic ChatML / Llama 3 / Mistral / Gemma / DeepSeek fallbacks), auto-detected thinking tags (`<think>`, `<thought>`, `<|thought|>`, `<|channel>thought`) with missing-`</think>` tool-call recovery, **clean-room MIT `ThinkLoopGuard`** (`include/rocmfpx/think_guard.hpp` + `src/think_guard.cpp`: span-aware `<think>` DRY suffix-match penalties conceptually inspired by Philipp Emanuel Weidmann's DRY sampling algorithm, speculative Recall loop brake, and answer-tail closing-tag protection — zero overhead when off and automatically bypassed under `ROCMFPX_EXACT_PARITY=1`), universal tool-call parser (Qwen XML, Hermes/OpenAI JSON, MiniCPM XML, GLM `<arg_key>`, Llama `<|python_tag|>`, Mistral `[TOOL_CALLS]`, DeepSeek `<｜tool▁call▁begin｜>`), incremental SSE tool-argument streaming, and **18-slot Host-RAM prefix checkpointing** (KV-backed `sys+tools` slot 0 surviving unrelated side queries + end-of-prompt slot 1 + periodic 4K-token recurrent checkpoint ring for instant compaction and rewind hits at 0 VRAM cost).
 
 ---
 
@@ -512,6 +512,7 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
 | `--ppl <file>` | Evaluate FP32 WikiText-2 / text perplexity (`--chunks N`, default `32`) |
 | `--server` | Start OpenAI HTTP/SSE server + alpha Web Dashboard (`--host`, `--port`, `--alias`, `--api-key`, `--model-dir`, `--quantizer`, `--no-webui`, `--allow-public`) |
 | `--no-webui` | Disable the embedded alpha Web Dashboard (`/` and `/api/*` return `404`), leaving only the headless OpenAI `/v1` + `/health` API (alias: `--no-dashboard`) |
+| `--think-loop-guard` | Enable clean-room **ThinkLoopGuard**: span-aware `<think>` DRY suffix-match penalty + Recall loop brake + answer-tail `</think>` protection (`--dry-multiplier`, `--dry-base`, `--dry-allowed-length`, `--think-budget`, `--answer-tail`, or `ROCMFPX_THINK_LOOP_GUARD=1`; also per-request JSON fields) |
 
 ---
 
@@ -735,7 +736,7 @@ Quantized with GPU-accelerated Hessian-weighted Viterbi into **`FPX-1.8`** (`ROC
 | **Official EvalPlus HumanEval / HumanEval+ (`evalplus==0.3.1`, 164 tasks, no-think)** | **`94.5%` (`155/164`) Base · `87.8%` (`144/164`) Plus** | `agg 49.5 tok/s` · `median 53.1 tok/s` |
 | **BetterBench v1.0 Single-Stream Decode (`temp=0.6`, 5 passes/cat, cold nonce)** | **`36.0 tok/s` weighted median** *(+6.5% vs `33.8`)* | `file_edit 45.2` (+11.6%) · `json 43.7` (+9.8%, peak `50.7`) · `math 38.8` (+6.3%) · `summarization 37.3` (+11.7%) · `code 37.0` (+11.1%) · `reasoning 31.4` · `chat 29.3` · `prose 25.6` |
 | **BetterBench v1.0 Cold Prefill Sweep (`2K` / `8K` / `16K` / `32K`, `--batch 8192`)** | **`1,345.3 tok/s` (`16K`) · `1,332.9 tok/s` (`32K`)** | `2K: 917.0` (+9.7%) · `8K: 1,246.9` (+25.7%) · **`16K: 1,345.3`** (+33.2%) · **`32K: 1,332.9 tok/s`** (**+40.1%** vs `951.6`) |
-| **Engineering Gates** | **ALL PASS (`0` faults, `0` freezes)** | `0` compiler warnings · **`22 / 22`** GPU self-tests · **`0 B` private register spills** across all compiled `gfx1201` kernels · multi-arch clean (`gfx1030;gfx1100;gfx1151;gfx1201`) |
+| **Engineering Gates** | **ALL PASS (`0` faults, `0` freezes)** | `0` compiler warnings · **`23 / 23`** GPU self-tests · **`0 B` private register spills** across all 985 compiled `gfx1201` kernels · multi-arch clean (`gfx1030;gfx1100;gfx1151;gfx1201`) |
 
 ---
 
@@ -760,6 +761,7 @@ include/rocmfpx/
   usb4.hpp                   # Dual-USB4 /dev/tbstream* & multi-stream TCP coherent-ring transport + control plane
   kernels.hpp                # Multi-arch HIP kernel workspace & launcher declarations
   speculative.hpp            # 7-mode speculative decoding coordinator
+  think_guard.hpp            # Clean-room ThinkLoopGuard (span-aware <think> DRY + Recall brake + answer-tail protection)
   engine.hpp                 # Core inference engine & rank state
   server.hpp                 # OpenAI HTTP/SSE server & Web UI options
   webui.hpp                  # Embedded single-page Web Dashboard + HF Downloader + Quantizer UI
@@ -771,13 +773,14 @@ src/
   usb4.cpp                   # Dual-USB4 /dev/tbstream* + TCP striped transport, coherent ring, host-direct sync, control RPC
   kernels.hip                # Multi-arch AMD HIP kernels (RDNA2 sdot4, RDNA3/3.5 sudot4, RDNA4 WMMA, USB4 collectives)
   speculative.cpp            # Exact lossless speculative verification (greedy & T > 0)
+  think_guard.cpp            # Clean-room ThinkLoopGuard implementation (conceptual credit: P. E. Weidmann DRY)
   engine.cpp                 # Forward execution, 2-GPU HIP Graph capture, MTP, PPL, benchmarks
   server.cpp                 # POSIX HTTP/1.1 + SSE server, GPU telemetry, HF downloader, upload & quantizer jobs
   quantize.cpp               # Standalone rocmfpx-quantize CLI (GGUF/BF16 -> pre-swizzled .safetensors)
   cli.cpp                    # CLI entrypoint
   kernels_ds41.hip           # DeepSeek-V4.1-Flash RDNA4 FP16-WMMA Single-Pass SWA, WMMA Indexer, Trellis MoE, mHC & DSpark kernels
   engine_ds41.cpp            # DeepSeek-V4.1-Flash 3-tier Exclusive EP=2 engine, CMA-safe L2, DRM monitor guard & DSpark
-  tests.cpp                  # 22-test verification suite (incl. DS41 FP8 Trellis, Single-Pass WMMA SWA & WMMA Indexer parity, Wave 3-10 0-ULP batch-invariance B=1..128 & Paged KV/GDN/PLE/Spec, lossless Block Verification, Gemma 4 PropRoPE/Ring-SWA/GeGLU-MoE/FP6-MoE, Universal Arch/MLA/HY4 iHC, SWAR FP6, K4 WMMA, HC-320, dedup MoE+Shexp, DFlash2 Graph, Split-KV FA2, NVMe, USB4, Jinja2)
+  tests.cpp                  # 23-test verification suite (incl. clean-room ThinkLoopGuard span-aware DRY & answer-tail, DS41 FP8 Trellis, Single-Pass WMMA SWA & WMMA Indexer parity, Wave 3-10 0-ULP batch-invariance B=1..128 & Paged KV/GDN/PLE/Spec, lossless Block Verification, Gemma 4 PropRoPE/Ring-SWA/GeGLU-MoE/FP6-MoE, Universal Arch/MLA/HY4 iHC, SWAR FP6, K4 WMMA, HC-320, dedup MoE+Shexp, DFlash2 Graph, Split-KV FA2, NVMe, USB4, Jinja2)
 scripts/
   run_ds41_2x_r9700.sh       # DeepSeek-V4.1-Flash-1214 2x R9700 262K-ctx FPX-1.8 + DSpark launcher
   usb4-setup.sh              # Configure Linux 7.2+ thunderbolt_stream (/dev/tbstream*) or Linux 6.x USB4 IP links

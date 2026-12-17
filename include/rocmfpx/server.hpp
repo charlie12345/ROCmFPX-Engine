@@ -16,6 +16,13 @@ struct ServerOptions {
     std::string chat_template_path; // optional Jinja2 .jinja chat template override file
     bool        allow_public = false; // false = enforce localhost / RFC-1918 LAN / Tailscale CGNAT only
     bool        enable_webui = true;  // false (--no-webui) = headless OpenAI API only, disables dashboard & /api/*
+    // Clean-room ThinkLoopGuard server-wide defaults (overridable per-request via JSON)
+    bool        think_loop_guard    = false;
+    float       dry_multiplier      = 0.8f;
+    float       dry_base            = 1.75f;
+    int         dry_allowed_length  = 2;
+    int         think_budget_tokens = 0;
+    int         answer_tail_tokens  = 256;
 };
 
 // Blocking OpenAI-compatible HTTP/1.1 + SSE streaming server (handles SIGINT/SIGTERM cleanly).

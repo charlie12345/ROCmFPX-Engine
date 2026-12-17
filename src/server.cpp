@@ -2619,6 +2619,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
     std::mutex meta_mtx;
     std::string cur_model_alias = opts.model_alias;
     ChatTemplateProfile cur_tmpl_profile = build_chat_template_profile(engine.config(), engine.tokenizer(), custom_tmpl);
+    std::vector<int32_t> cur_breaker_ids = ThinkLoopGuard::default_breaker_ids(
+        (int) engine.config().n_vocab, [&](int32_t id) { return engine.tokenizer().decode_token(id); });
     auto get_model_alias = [&]() -> std::string {
         std::lock_guard<std::mutex> lk(meta_mtx);
         return cur_model_alias;
@@ -2627,12 +2629,64 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
         std::lock_guard<std::mutex> lk(meta_mtx);
         return cur_tmpl_profile;
     };
+    auto get_breaker_ids = [&]() -> std::vector<int32_t> {
+        std::lock_guard<std::mutex> lk(meta_mtx);
+        return cur_breaker_ids;
+    };
+    auto configure_think_guard = [&](const Json & req_body,
+                                     const ChatTemplateProfile & prof,
+                                     bool starts_in_think,
+                                     bool think_allowed,
+                                     ThinkGuardConfig & tg) {
+        const bool has_tlg_flag = (req_body.get("think_loop_guard") && req_body.get("think_loop_guard")->is_bool());
+        const bool has_dry_mult = (req_body.get("dry_multiplier") && req_body.get("dry_multiplier")->is_num());
+        const bool has_budget   = (req_body.get("think_budget") && req_body.get("think_budget")->is_num()) ||
+                                  (req_body.get("thinking_budget") && req_body.get("thinking_budget")->is_num());
+        const bool has_tail     = (req_body.get("answer_tail_tokens") && req_body.get("answer_tail_tokens")->is_num()) ||
+                                  (req_body.get("answer_tail") && req_body.get("answer_tail")->is_num());
+        const float req_dry     = has_dry_mult ? (float) req_body.num_or("dry_multiplier", opts.dry_multiplier)
+                                               : opts.dry_multiplier;
+        const bool enable_tg    = has_tlg_flag ? req_body.bool_or("think_loop_guard", opts.think_loop_guard)
+                                               : (opts.think_loop_guard || (has_dry_mult && req_dry > 0.0f) || has_budget || has_tail);
+        tg.enabled = enable_tg;
+        if (!enable_tg) return;
 
-    std::printf("ROCmFPX %s listening on http://%s:%d (API: /v1, model='%s', template=%s, ctx=%d, parallel=%d, spec=%s, webui=%s, access=%s)\n",
+        tg.in_thinking_initially = starts_in_think;
+        tg.span_aware_think_only = req_body.bool_or("dry_span_aware", !(has_dry_mult && !think_allowed));
+        tg.dry_multiplier        = std::max(0.0f, req_dry);
+        tg.dry_base              = std::max(1.01f, (float) req_body.num_or("dry_base", opts.dry_base));
+        tg.dry_allowed_length    = std::max(1, (int) req_body.int_or("dry_allowed_length", opts.dry_allowed_length));
+        tg.dry_penalty_last_n    = std::max(0, (int) req_body.int_or("dry_penalty_last_n", 2048));
+        tg.loop_break_hits       = std::max(0, (int) req_body.int_or("loop_break_hits", 4));
+        tg.loop_min_span         = std::max(3, (int) req_body.int_or("loop_min_span", 6));
+        const int def_budget     = opts.think_budget_tokens;
+        tg.think_budget_tokens   = std::max(0, (int) (req_body.get("think_budget")
+                                                          ? req_body.int_or("think_budget", def_budget)
+                                                          : req_body.int_or("thinking_budget", def_budget)));
+        const int def_tail       = opts.answer_tail_tokens;
+        tg.answer_tail_tokens    = std::max(0, (int) (req_body.get("answer_tail_tokens")
+                                                          ? req_body.int_or("answer_tail_tokens", def_tail)
+                                                          : req_body.int_or("answer_tail", def_tail)));
+        tg.breaker_ids = get_breaker_ids();
+        const auto & tk = engine.tokenizer();
+        if (!prof.think_start.empty()) {
+            const int32_t ts_id = tk.find_token_id(prof.think_start);
+            if (ts_id >= 0) tg.think_start_ids = { ts_id };
+            else            tg.think_start_ids = tk.encode(prof.think_start, false);
+        }
+        if (prof.id_think_end >= 0) {
+            tg.think_end_ids = { prof.id_think_end };
+        } else if (!prof.think_end.empty()) {
+            tg.think_end_ids = tk.encode(prof.think_end, false);
+        }
+    };
+
+    std::printf("ROCmFPX %s listening on http://%s:%d (API: /v1, model='%s', template=%s, ctx=%d, parallel=%d, spec=%s, think_guard=%s, webui=%s, access=%s)\n",
                 opts.enable_webui ? "OpenAI Server & Studio v2 Dashboard" : "OpenAI API Server (headless)",
                 opts.host.c_str(), opts.port, cur_model_alias.c_str(),
                 cur_tmpl_profile.family.c_str(),
                 engine.max_seq_len(), engine.parallel_slots(), spec_mode_name(engine.options().spec.mode),
+                opts.think_loop_guard ? "ON" : "OFF",
                 opts.enable_webui ? "ON" : "OFF",
                 opts.allow_public ? "PUBLIC" : "LAN+Tailscale-only");
     std::fflush(stdout);
@@ -3032,6 +3086,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 std::lock_guard<std::mutex> mlk(meta_mtx);
                 cur_model_alias = new_alias;
                 cur_tmpl_profile = build_chat_template_profile(engine.config(), engine.tokenizer(), custom_tmpl);
+                cur_breaker_ids = ThinkLoopGuard::default_breaker_ids(
+                    (int) engine.config().n_vocab, [&](int32_t id) { return engine.tokenizer().decode_token(id); });
             }
             {
                 std::lock_guard<std::mutex> slk(stats_mtx);
@@ -3590,6 +3646,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             sp.frequency_penalty  = (float) body.num_or("frequency_penalty", 0.0);
             sp.seed               = (uint64_t) std::max<int64_t>(0, body.int_or("seed", 0));
             sp.cache_prompt       = body.bool_or("cache_prompt", true);
+            configure_think_guard(body, tmpl_profile, pbr.thinking_active, pbr.thinking_allowed, sp.think_guard);
 
             if (const Json * jstop = body.get("stop")) {
                 if (jstop->is_str() && !jstop->sval.empty()) {
@@ -3956,6 +4013,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             sp.seed               = (uint64_t) std::max<int64_t>(0, body.int_or("seed", 0));
             sp.cache_prompt       = body.bool_or("cache_prompt", true);
             for (int32_t sid : tmpl_profile.stop_token_ids) sp.stop_token_ids.push_back(sid);
+            configure_think_guard(body, tmpl_profile, pbr.thinking_active, pbr.thinking_allowed, sp.think_guard);
 
             const int32_t id_think_end = tmpl_profile.id_think_end;
             const int32_t id_tc_start  = tmpl_profile.uses_minicpm_xml ? tok.find_token_id("<function")

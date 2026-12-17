@@ -144,7 +144,8 @@ public:
     void reset();
 
     // Propose next speculative batch given committed token history & last accepted token.
-    DraftProposal propose(const std::vector<int32_t> & history, int32_t last_token);
+    // Set allow_recall=false when ThinkLoopGuard detects a repeating <think> suffix to brake loop amplification.
+    DraftProposal propose(const std::vector<int32_t> & history, int32_t last_token, bool allow_recall = true);
 
     // Exact target verification for linear chains (MTP, MTP-Greedy, DFlash, DFlash2, Ngram, Hybrid)
     // AND tree batches (DSpark)!

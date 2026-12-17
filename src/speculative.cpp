@@ -216,7 +216,7 @@ std::vector<int32_t> SpeculativeEngine::fallback_block_propose(const std::vector
     return {};
 }
 
-DraftProposal SpeculativeEngine::propose(const std::vector<int32_t> & history, int32_t last_token) {
+DraftProposal SpeculativeEngine::propose(const std::vector<int32_t> & history, int32_t last_token, bool allow_recall) {
     DraftProposal prop;
     if (cfg_.mode == SpecMode::NONE) {
         return prop;
@@ -228,7 +228,7 @@ DraftProposal SpeculativeEngine::propose(const std::vector<int32_t> & history, i
         p.is_tree = false;
     };
 
-    if (cfg_.mode == SpecMode::NGRAM || cfg_.mode == SpecMode::HYBRID) {
+    if (allow_recall && (cfg_.mode == SpecMode::NGRAM || cfg_.mode == SpecMode::HYBRID)) {
         recall_sync(history);
         // When a neural drafter is attached in HYBRID mode, require >=4-token match depth before
         // overriding MTP with Recall so incidental 3-gram hits never waste wide MoE verify lanes.
@@ -254,7 +254,7 @@ DraftProposal SpeculativeEngine::propose(const std::vector<int32_t> & history, i
         if (hook_ && hook_->draft_linear(history, last_token, cfg_.draft_len, greedy, prop.tokens, prop.draft_probs)) {
             // Wave 3: MTP-to-Recall Grafting! If HYBRID MTP bridges across an edit/new identifier back onto
             // a known context suffix, extend the draft up to K=31 via O(1) Recall for ZERO extra lm_head cost!
-            if (cfg_.mode == SpecMode::HYBRID && !prop.tokens.empty() && (int) prop.tokens.size() < cfg_.ngram_m) {
+            if (allow_recall && cfg_.mode == SpecMode::HYBRID && !prop.tokens.empty() && (int) prop.tokens.size() < cfg_.ngram_m) {
                 std::vector<int32_t> vhist = history;
                 vhist.push_back(last_token);
                 for (size_t i = 0; i + 1 < prop.tokens.size(); ++i) vhist.push_back(prop.tokens[i]);
@@ -310,7 +310,7 @@ DraftProposal SpeculativeEngine::propose(const std::vector<int32_t> & history, i
             return !(e && std::atoi(e) != 0);
         }();
         constexpr int kDSparkRecallMaxK = 15;
-        if (use_dspark_recall && history.size() >= 48) {
+        if (allow_recall && use_dspark_recall && history.size() >= 48) {
             recall_sync(history);
             auto ng = recall_search(history, last_token, 4, kDSparkRecallMaxK);
             if (ng.size() >= 6) {
@@ -329,7 +329,7 @@ DraftProposal SpeculativeEngine::propose(const std::vector<int32_t> & history, i
             for (size_t i = 0; is_linear && i < prop.tokens.size(); ++i) {
                 if (prop.parent_idx[i] != (int32_t) i - 1) is_linear = false;
             }
-            if (use_dspark_recall && is_linear && history.size() >= 48 &&
+            if (allow_recall && use_dspark_recall && is_linear && history.size() >= 48 &&
                 (int) prop.tokens.size() < kDSparkRecallMaxK) {
                 std::vector<int32_t> vhist = history;
                 vhist.push_back(last_token);

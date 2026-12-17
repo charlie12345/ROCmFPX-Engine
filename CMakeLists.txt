@@ -47,6 +47,7 @@ set(ROCMFPX_CORE_SOURCES
     src/kernels_ggml.hip
     src/kernels_ds41.hip
     src/speculative.cpp
+    src/think_guard.cpp
     src/engine.cpp
     src/engine_ds41.cpp
     src/server.cpp

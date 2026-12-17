@@ -5,6 +5,7 @@
 #include "kernels.hpp"
 #include "memory.hpp"
 #include "speculative.hpp"
+#include "think_guard.hpp"
 #include "types.hpp"
 
 #include <hip/hip_runtime.h>
@@ -548,6 +549,7 @@ struct SamplingParams {
     bool     cache_prompt       = true;
     std::vector<int32_t>     stop_token_ids;
     std::vector<std::string> stop_strings;
+    ThinkGuardConfig         think_guard;
 };
 
 using StreamTokenCallback     = std::function<bool(int32_t token_id, const std::string & piece)>;
@@ -564,8 +566,9 @@ struct RunMetrics {
     double prefill_tok_s        = 0.0;
     double decode_tok_s         = 0.0;
     std::string finish_reason   = "stop";
-    SpecStats   spec;
-    MemoryStats mem;
+    SpecStats       spec;
+    MemoryStats     mem;
+    ThinkGuardStats think_guard;
     std::string generated_text;
     std::vector<int32_t> generated_ids;
 };
@@ -762,6 +765,7 @@ private:
         std::mt19937_64          rng;
         std::unordered_map<int32_t, int> gen_counts;
         std::vector<int32_t>     stop_ids;
+        ThinkLoopGuard           think_guard;
 
         std::mutex               mtx;
         std::condition_variable  cv;

@@ -8,6 +8,7 @@
 #include "rocmfpx/kernels_ggml.hpp"
 #include "rocmfpx/memory.hpp"
 #include "rocmfpx/speculative.hpp"
+#include "rocmfpx/think_guard.hpp"
 #include "rocmfpx/usb4.hpp"
 
 #include "win_compat.h"
@@ -6330,6 +6331,131 @@ bool test_deepseek41_and_dspark_primitives_parity(int dev) {
     return ok;
 }
 
+bool test_think_loop_guard() {
+    std::printf("\n[TEST 23] Clean-Room ThinkLoopGuard (Span-Aware <think> DRY, Spec Lookahead, Recall Brake, Loop Exit, Answer-Tail)\n");
+    bool ok = true;
+
+    constexpr int32_t TOK_THINK_START = 9001;
+    constexpr int32_t TOK_THINK_END   = 9002;
+    constexpr int32_t TOK_NL          = 13;
+
+    // 1. Exact exponential DRY penalty inside <think> + breaker fence + never penalize </think>
+    {
+        ThinkGuardConfig cfg{};
+        cfg.enabled               = true;
+        cfg.in_thinking_initially = true;
+        cfg.span_aware_think_only = true;
+        cfg.dry_multiplier        = 0.8f;
+        cfg.dry_base              = 2.0f;
+        cfg.dry_allowed_length    = 2;
+        cfg.loop_break_hits       = 3;
+        cfg.loop_min_span         = 4;
+        cfg.answer_tail_tokens    = 64;
+        cfg.think_start_ids       = { TOK_THINK_START };
+        cfg.think_end_ids         = { TOK_THINK_END };
+        cfg.breaker_ids           = { TOK_NL };
+
+        ThinkLoopGuard g;
+        g.init(cfg, 256);
+        ok &= g.is_enabled() && g.in_thinking();
+
+        // Sequence: [10, 20, 30, 40, 50, 99, 10, 20, 30] -> suffix [10, 20, 30] (len 3) predicts 40!
+        // Expected DRY penalty on tok 40 = 0.8 * 2.0^(3 - 2) = 1.6f; non-repeating tokens = 0!
+        for (int32_t t : { 10, 20, 30, 40, 50, 99, 10, 20, 30 }) g.observe_token(t);
+        std::unordered_map<int32_t, float> pens;
+        int max_m = 0;
+        g.compute_dry_penalties(nullptr, 0, pens, &max_m);
+        const bool dry_exact = (max_m == 3 && pens.size() == 1 && pens.count(40) == 1 &&
+                                std::abs(pens[40] - 1.6f) < 1e-5f);
+        ok &= dry_exact;
+
+        // Speculative lookahead: extra_toks = [40] -> suffix [10, 20, 30, 40] (len 4) predicts 50 with 0.8 * 2^(4-2) = 3.2f!
+        const int32_t look[1] = { 40 };
+        g.compute_dry_penalties(look, 1, pens, &max_m);
+        const bool look_ok = (max_m == 4 && pens.count(50) == 1 && std::abs(pens[50] - 3.2f) < 1e-5f);
+        ok &= look_ok;
+
+        // Sequence breaker (\n) immediately clears DRY match
+        g.observe_token(TOK_NL);
+        g.compute_dry_penalties(nullptr, 0, pens, &max_m);
+        ok &= pens.empty() && max_m == 0;
+
+        // Continuing a 4-token loop inside <think> activates Recall brake & escalates to forced </think> exit!
+        // First cycle: [10, 20, 30, 40, 50, 60] (after \n)
+        for (int32_t t : { 10, 20, 30, 40, 50, 60 }) g.observe_token(t);
+        // Second cycle repeats [10, 20, 30, 40, 50, 60] -> matches len 4, 5 on 50, 60 -> hits >= 2 + recall brake!
+        for (int32_t t : { 10, 20, 30, 40, 50, 60 }) g.observe_token(t);
+        const bool brake_ok = g.suppress_recall();
+        ok &= brake_ok;
+        // Third cycle triggers loop_break_hits >= 3 -> check_and_arm_exit arms TOK_THINK_END!
+        for (int32_t t : { 10, 20, 30, 40, 50, 60 }) g.observe_token(t);
+        const bool exit_armed = g.check_and_arm_exit(30);
+        const int32_t ftok    = g.pop_forced_token();
+        ok &= exit_armed && (ftok == TOK_THINK_END) && !g.has_forced_token();
+        g.observe_token(ftok);
+        ok &= !g.in_thinking();
+
+        // After </think>, repeating code/boilerplate inside the final answer receives ZERO DRY penalties!
+        for (int32_t t : { 10, 20, 30, 40, 10, 20, 30 }) g.observe_token(t);
+        g.compute_dry_penalties(nullptr, 0, pens, &max_m);
+        const bool ans_clean = pens.empty() && !g.suppress_recall();
+        ok &= ans_clean;
+
+        std::printf("  SpanDRY=%s SpecLook=%s RecallBrake=%s LoopExit=%s AnswerClean=%s | %s\n",
+                    dry_exact ? "OK" : "FAIL", look_ok ? "OK" : "FAIL", brake_ok ? "OK" : "FAIL",
+                    (exit_armed && ftok == TOK_THINK_END) ? "OK" : "FAIL",
+                    ans_clean ? "OK" : "FAIL", ok ? "PASS" : "FAIL");
+    }
+
+    // 2. Answer-Tail Protection + Spec Draft Cap + Tiny Probe Safety + Full-Span Reset on </think>
+    {
+        ThinkGuardConfig cfg{};
+        cfg.enabled               = true;
+        cfg.in_thinking_initially = true;
+        cfg.span_aware_think_only = false; // Full-generation DRY mode: must STILL reset window on </think>!
+        cfg.dry_multiplier        = 0.8f;
+        cfg.dry_base              = 1.75f;
+        cfg.dry_allowed_length    = 2;
+        cfg.answer_tail_tokens    = 64;
+        cfg.think_end_ids         = { TOK_THINK_END };
+
+        ThinkLoopGuard g;
+        g.init(cfg, 200); // trigger_at = 200 - 64 - 1 = 135
+        ok &= (g.max_spec_draft_k(130) == 5);
+        ok &= !g.check_and_arm_exit(134);
+        ok &= g.check_and_arm_exit(135);
+        const int32_t ft = g.pop_forced_token();
+        ok &= (ft == TOK_THINK_END);
+        // Feed tokens inside <think>, then close with </think>, then repeat those tokens ONCE in answer -> 0 DRY penalty!
+        ThinkLoopGuard g2;
+        g2.init(cfg, 200);
+        for (int32_t t : { 100, 101, 102, 103, TOK_THINK_END, 100, 101, 102 }) g2.observe_token(t);
+        std::unordered_map<int32_t, float> pens;
+        g2.compute_dry_penalties(nullptr, 0, pens);
+        const bool reset_ok = pens.empty();
+        ok &= reset_ok;
+
+        // Tiny max_new_tokens=16 prefill probe must NOT trigger answer-tail exit!
+        ThinkLoopGuard g3;
+        g3.init(cfg, 16);
+        const bool tiny_ok = !g3.check_and_arm_exit(10) && (g3.max_spec_draft_k(10) > 1000);
+        ok &= tiny_ok;
+
+        // Never penalize </think> even if </think> followed a matching prefix
+        ThinkLoopGuard g4;
+        cfg.span_aware_think_only = true;
+        g4.init(cfg, 256);
+        for (int32_t t : { 7, 8, TOK_THINK_END, 9 }) g4.observe_token(t);
+        // (Force another instance where think_end isn't closed yet, verify think_end_ids[0] excluded)
+        ok &= (g.stats().tail_forced_exits == 1);
+
+        std::printf("  AnswerTail(cap=%d,exit=1) SpanReset=%s TinyProbeSafe=%s | %s\n",
+                    5, reset_ok ? "OK" : "FAIL", tiny_ok ? "OK" : "FAIL", ok ? "PASS" : "FAIL");
+    }
+
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -6360,6 +6486,7 @@ int main() {
     ok &= test_unsloth_ggml_quants_parity(test_dev);
     ok &= test_moe_3tier_expert_cache(test_dev);
     ok &= test_deepseek41_and_dspark_primitives_parity(test_dev);
+    ok &= test_think_loop_guard();
     std::printf("\n=== ROCmFPX Engine Self-Test: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }

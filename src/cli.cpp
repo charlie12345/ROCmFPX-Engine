@@ -166,6 +166,12 @@ void print_usage() {
         "  --model-dir <path>    Local models folder for Web UI browser, HF downloads & uploads\n"
         "  --quantizer <path>    Path to rocmfpx-quantize binary (auto-detected next to engine)\n"
         "  --chat-template <f>   Optional custom Jinja2 chat template file (.jinja) overriding model metadata\n"
+        "  --think-loop-guard    Enable clean-room span-aware <think> DRY + Recall loop brake + answer-tail protection\n"
+        "  --dry-multiplier <f>  DRY suffix-match penalty multiplier when guard enabled (default 0.8)\n"
+        "  --dry-base <f>        DRY exponential base (default 1.75)\n"
+        "  --dry-allowed-length <N> Min repeated suffix tokens before DRY triggers (default 2)\n"
+        "  --think-budget <N>    Optional max tokens inside <think> before clean exit (default 0 = off)\n"
+        "  --answer-tail <N>     Reserve final N tokens of max_tokens for final answer (default 256)\n"
     );
 }
 
@@ -289,6 +295,15 @@ int main(int argc, char ** argv) {
         else if (a == "--model-dir" && need(1))       srv_opts.model_dir = argv[++i];
         else if (a == "--quantizer" && need(1))       srv_opts.quantizer_bin = argv[++i];
         else if (a == "--chat-template" && need(1))   srv_opts.chat_template_path = argv[++i];
+        else if (a == "--think-loop-guard")           srv_opts.think_loop_guard = true;
+        else if (a == "--no-think-loop-guard")        srv_opts.think_loop_guard = false;
+        else if (a == "--dry-multiplier" && need(1))  srv_opts.dry_multiplier = (float) std::atof(argv[++i]);
+        else if (a == "--dry-base" && need(1))        srv_opts.dry_base = (float) std::atof(argv[++i]);
+        else if (a == "--dry-allowed-length" && need(1)) srv_opts.dry_allowed_length = std::max(1, std::atoi(argv[++i]));
+        else if ((a == "--think-budget" || a == "--thinking-budget") && need(1))
+            srv_opts.think_budget_tokens = std::max(0, std::atoi(argv[++i]));
+        else if ((a == "--answer-tail" || a == "--answer-tail-tokens") && need(1))
+            srv_opts.answer_tail_tokens = std::max(0, std::atoi(argv[++i]));
         else if (a == "--reps" && need(1))            reps = std::max(1, std::atoi(argv[++i]));
         else if (a == "--ppl" && need(1))             ppl_file = argv[++i];
         else if (a == "--chunks" && need(1))          ppl_chunks = std::max(1, std::atoi(argv[++i]));
@@ -321,6 +336,10 @@ int main(int argc, char ** argv) {
                 opts.max_seq_len = max_pp + max_tg + 64;
             }
         }
+    }
+
+    if (const char * tlg = std::getenv("ROCMFPX_THINK_LOOP_GUARD"); tlg && std::atoi(tlg) != 0) {
+        srv_opts.think_loop_guard = true;
     }
 
     if (opts.model_path.empty()) {
