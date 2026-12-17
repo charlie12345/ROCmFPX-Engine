@@ -1644,46 +1644,41 @@ tbody tr:last-child td { border-bottom: none; }
             </div>
           </div>
 
-          <div style="margin-top:16px; font-size:12px; font-weight:600; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted);">Target ROCmFPX Format</div>
+          <div style="margin-top:16px; font-size:12px; font-weight:600; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted);">Standard ROCmFPX Quant Tier</div>
           <div class="fmt-grid" id="fmt-grid">
-            <div class="fmt-card selected" data-fmt="Q4_T_ROCMFPX" data-bpw="4.30">
-              <div class="title">Q4_T_ROCMFPX <span class="badge st">4.3 bpw</span></div>
-              <div class="desc">Near-lossless 4-bit ROCmTrellis codebook quantization.</div>
+            <div class="fmt-card selected" data-fmt="FPX-4" data-bpw="4.25">
+              <div class="title">FPX-4 <span class="badge amd">4.25 bpw</span></div>
+              <div class="desc">Everyday default: max speed native AMD INT4 (Q4_0_ROCMI4 + Q8_0 core).</div>
               <div class="fmt-fit"></div>
             </div>
-            <div class="fmt-card" data-fmt="Q4_0_ROCMI4" data-bpw="4.25">
-              <div class="title">Q4_0_ROCMI4 <span class="badge amd">4.25 bpw</span></div>
-              <div class="desc">Maximum decode &amp; WMMA speed native AMD INT4.</div>
+            <div class="fmt-card" data-fmt="FPX-4-HQ" data-bpw="4.30">
+              <div class="title">FPX-4-HQ <span class="badge st">4.30 bpw</span></div>
+              <div class="desc">Near-lossless 4-bit ROCmTrellis codebook (Q4_T_ROCMFPX + Q8_0 core).</div>
               <div class="fmt-fit"></div>
             </div>
-            <div class="fmt-card" data-fmt="HYBRID_I4_E8" data-bpw="3.05">
-              <div class="title">HYBRID_I4_E8 <span class="badge amd">~3.05 bpw</span></div>
-              <div class="desc">Mixed Q2_0_ROCME8 gate/up + Q4_0_ROCMI4 down/shexp/GDN (DP-ready).</div>
+            <div class="fmt-card" data-fmt="FPX-3" data-bpw="3.05">
+              <div class="title">FPX-3 <span class="badge vio">~3.05 bpw</span></div>
+              <div class="desc">Balanced high-throughput mixed E8+INT4 (formerly HYBRID_I4_E8).</div>
               <div class="fmt-fit"></div>
             </div>
-            <div class="fmt-card" data-fmt="Q3_T_ROCMFPX" data-bpw="3.30">
-              <div class="title">Q3_T_ROCMFPX <span class="badge vio">3.3 bpw</span></div>
-              <div class="desc">Compact 3-bit ROCmTrellis (~25% smaller VRAM).</div>
+            <div class="fmt-card" data-fmt="FPX-2" data-bpw="2.50">
+              <div class="title">FPX-2 <span class="badge amb">~2.50 bpw</span></div>
+              <div class="desc">Compact large-MoE E8 lattice + INT4 trunk (formerly ROCME8_MOE).</div>
               <div class="fmt-fit"></div>
             </div>
-            <div class="fmt-card" data-fmt="Q2_0_ROCME8" data-bpw="2.25">
-              <div class="title">Q2_0_ROCME8 <span class="badge amb">2.25 bpw</span></div>
-              <div class="desc">Fast native 2-bit E8 lattice (ideal for huge MoEs).</div>
+            <div class="fmt-card" data-fmt="FPX-1.8" data-bpw="1.85">
+              <div class="title">FPX-1.8 <span class="badge amb">~1.85 bpw</span></div>
+              <div class="desc">Ultra-compact frontier MoEs: Trellis Q1_5/Q2_T MoE + Q6_0 trunk (formerly T172).</div>
               <div class="fmt-fit"></div>
             </div>
-            <div class="fmt-card" data-fmt="Q2_T_ROCMFPX" data-bpw="2.30">
-              <div class="title">Q2_T_ROCMFPX <span class="badge amb">2.3 bpw</span></div>
-              <div class="desc">Ultra-compact 2-bit ROCmTrellis codebook quant.</div>
+            <div class="fmt-card" data-fmt="FPX-6" data-bpw="6.25">
+              <div class="title">FPX-6 <span class="badge gg">6.25 bpw</span></div>
+              <div class="desc">High-precision branchless SWAR 6-bit (Q6_0_ROCMFPX + Q8_0 core).</div>
               <div class="fmt-fit"></div>
             </div>
-            <div class="fmt-card" data-fmt="Q6_0_ROCMFPX" data-bpw="6.25">
-              <div class="title">Q6_0_ROCMFPX <span class="badge gg">6.25 bpw</span></div>
-              <div class="desc">High-precision 6-bit ROCmFPX for sensitive layers.</div>
-              <div class="fmt-fit"></div>
-            </div>
-            <div class="fmt-card" data-fmt="Q8_0" data-bpw="8.50">
-              <div class="title">Q8_0 <span class="badge gg">8.5 bpw</span></div>
-              <div class="desc">Reference-grade 8-bit quantization for drafters / heads.</div>
+            <div class="fmt-card" data-fmt="FPX-8" data-bpw="8.50">
+              <div class="title">FPX-8 <span class="badge gg">8.50 bpw</span></div>
+              <div class="desc">Reference-grade 8-bit pre-swizzled (Q8_0) for drafters &amp; small models.</div>
               <div class="fmt-fit"></div>
             </div>
             <div class="fmt-card" data-fmt="copy" data-bpw="0">
@@ -2697,7 +2692,7 @@ $('#btn-hf-inspect').addEventListener('click', async () => {
       $('#hf-vram-summary').innerHTML = `<div class="spec-item" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
         <div>
           <div class="k">Sharded SafeTensors Total (${stShards.length} files · ${fmtBytes(totalStBytes)})</div>
-          <div class="v mono tnum" style="font-size:12px;">Est. ROCmFPX Quant Footprints: Q4_0_ROCMI4 ~${fmtBytes(totalStBytes * 0.27)} · Q3_T ~${fmtBytes(totalStBytes * 0.21)} · Q2_E8 ~${fmtBytes(totalStBytes * 0.15)}</div>
+          <div class="v mono tnum" style="font-size:12px;">Est. ROCmFPX Tier Footprints: FPX-4 ~${fmtBytes(totalStBytes * 0.27)} · FPX-3 ~${fmtBytes(totalStBytes * 0.19)} · FPX-2 ~${fmtBytes(totalStBytes * 0.16)} · FPX-1.8 ~${fmtBytes(totalStBytes * 0.12)}</div>
         </div>
         <div class="row" style="gap:6px;">
           <span class="muted" style="font-size:11px;">Q4 Fit:</span>${vramFitBadge(totalStBytes * 0.27)}

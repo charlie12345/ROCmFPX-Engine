@@ -3373,7 +3373,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             }
             const std::string in_p   = trim_ws(body.str_or("input_path"));
             const std::string out_p  = trim_ws(body.str_or("output_path"));
-            const std::string qtype  = trim_ws(body.str_or("quant_type", "Q4_T_ROCMFPX"));
+            const std::string qtype  = trim_ws(body.str_or("quant_type", "FPX-4"));
             const bool preswizzle    = body.bool_or("preswizzle", true);
             const int  hadamard      = (int) body.int_or("hadamard", 0);
             const bool lm_head_q4    = body.bool_or("lm_head_q4", false);

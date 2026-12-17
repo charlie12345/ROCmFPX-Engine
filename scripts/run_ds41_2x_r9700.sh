@@ -9,11 +9,11 @@
 #   DS41_MODEL_DIR=/path/to/deepseek-v4.1-flash-1214 ./scripts/run_ds41_2x_r9700.sh [options] [-- extra engine args]
 #
 # Options:
-#   --quant t172|ud-iq1s   Model quant to load (default: t172)
+#   --quant fpx-1.8|ud-iq1s Model quant to load (default: fpx-1.8; aliases: t172)
 #   --model-dir <dir>      Directory holding ROCmFPX-T172/, UD-IQ1_S/, UD-Q2_K_XL/, dspark-*.gguf
 #   --devices <list>       HIP device list (default: 0,1)
 #   --ctx <N>              Context length (default: 16384)
-#   --batch <N>            Prefill chunk size (default: 2048; supports up to 4096)
+#   --batch <N>            Prefill chunk size (default: 2048; supports up to 8192)
 #   --port <N>             OpenAI API / WebUI port when using --serve (default: 8095)
 #   --host <addr>          Server bind address (default: 127.0.0.1)
 #   --conf <F>             DSpark confidence threshold (default: 0.25)
@@ -72,7 +72,7 @@ if [[ -z "${MODEL_DIR}" || ! -d "${MODEL_DIR}" ]]; then
 fi
 
 case "${QUANT}" in
-    t172|rocmfpx|ROCmFPX-T172)
+    fpx-1.8|FPX-1.8|fpx18|t172|rocmfpx|ROCmFPX-T172)
         MODEL_PATH="${MODEL_DIR}/ROCmFPX-T172/DeepSeek-V4.1-Flash-1214-ROCmFPX-T172.safetensors"
         ALIAS="deepseek-v4.1-flash-rocmfpx-t172"
         ;;
@@ -81,7 +81,7 @@ case "${QUANT}" in
         ALIAS="deepseek-v4.1-flash-ud-iq1s"
         ;;
     *)
-        echo "Error: unknown --quant '${QUANT}' (expected 't172' or 'ud-iq1s')." >&2
+        echo "Error: unknown --quant '${QUANT}' (expected 'fpx-1.8', 't172', or 'ud-iq1s')." >&2
         exit 1
         ;;
 esac

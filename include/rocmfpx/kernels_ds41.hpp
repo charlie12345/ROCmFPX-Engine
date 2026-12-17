@@ -187,7 +187,8 @@ void launch_ds41_sparse_swa_attn(const float * q_f32,
                                  int start_pos, int window_size, int n_topk,
                                  float softmax_scale,
                                  bool is_dspark_draft, int ring_end_pos,
-                                 hipStream_t stream);
+                                 hipStream_t stream,
+                                 const uint16_t * cur_kv_f16 = nullptr);
 
 // 15. DeepSeek-V4.1 Router: sqrt(softplus(logits)) + exp_probs_b selection bias -> unbiased Top-K renorm * scale.
 void launch_ds41_router_sqrtsoftplus(const float * logits,
@@ -232,6 +233,17 @@ void launch_ds41_dspark_markov_bias_and_conf(const uint16_t * markov_w1_bf16,
                                              float * out_conf_scalar,
                                              int vocab_size, int D, int markov_rank,
                                              hipStream_t stream);
+
+// 19b. Wave 11J: Device-pointer chained DSpark Markov + Confidence (eliminates 4x hipStreamSynchronize/draft!)
+void launch_ds41_dspark_markov_bias_and_conf_ptr(const uint16_t * markov_w1_bf16,
+                                                 const uint16_t * markov_w2_bf16,
+                                                 const float * conf_proj_f32,
+                                                 const float * x_unnorm_f32,
+                                                 const int32_t * prev_tok_dev_ptr,
+                                                 float * logits_row,
+                                                 float * out_conf_scalar,
+                                                 int vocab_size, int D, int markov_rank,
+                                                 hipStream_t stream);
 
 // 20. Ultra-low-latency Direct PCIe P2P 2-GPU F32 AllReduce (~6 us vs ~480 us RCCL for 20 KB!).
 //     Caller alternates double-buffered recv[slot & 1] with monotonic epoch per step.

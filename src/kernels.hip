@@ -19026,6 +19026,66 @@ __global__ void k_deq_rocmi4_to_fp8(const uint8_t * __restrict__ src, uint32_t *
 #endif
 }
 
+// Wave 11J: Fast AMD_TILE16_SWIZ ROCmTrellis (Q1_5/Q2_T/Q3_T/Q4_T) -> Row-Major OCP FP8-E4M3!
+// 100% coalesced swizzled reads + 4 KB LDS transpose + 100% coalesced 256-B writes, 0 B spills!
+// Boosted by 8.0f -> full normal FP8-E4M3 mantissa across |w| in [0.00195..56.0], saturating safely at +-448!
+template <uint32_t k_bits>
+__global__ void k_deq_trellis_to_fp8(const uint32_t * __restrict__ src, uint32_t * __restrict__ dst_fp8,
+                                     int64_t n_rows, int64_t n_cols) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
+    constexpr uint32_t step4  = (k_bits == 1u) ? 6u : (4u * k_bits);
+    constexpr float W_FP8_BOOST = 8.0f;
+    const int64_t n_blocks_k = n_cols / 256;
+    const int64_t k_u32      = n_cols / 4;
+    const int64_t tile       = (int64_t) blockIdx.y;
+    const int64_t bk         = (int64_t) blockIdx.x;
+    const int r   = (int) threadIdx.x; // 0..15
+    const int sb  = (int) threadIdx.y; // 0..7 (each sb unpacks 32 weights = 8 uint32s)
+    const int tid = sb * 16 + r;       // 0..127
+
+    __shared__ uint32_t sF[16][64];    // 4,096 B
+
+    const uint32_t * blk = src + ((size_t) (tile * n_blocks_k + bk) * nwords) * 16u + (uint32_t) r;
+    const float d = dev_fp16_bits_to_f32((uint16_t) (blk[0] & 0xFFFFu)) * W_FP8_BOOST;
+    const uint32_t j0 = (uint32_t) (sb * 32);
+    const uint32_t p0 = (k_bits == 1u) ? (21u + (j0 >> 1) * 3u) : ((32u - 14u + k_bits) + j0 * k_bits);
+    uint32_t cwi = p0 >> 5;
+    uint32_t w0  = blk[cwi * 16u];
+    uint32_t w1  = (cwi + 1u < nwords) ? blk[(cwi + 1u) * 16u] : 0u;
+
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const uint32_t p  = p0 + (uint32_t) q * step4;
+        const uint32_t wi = p >> 5;
+        const uint32_t sh = p & 31u;
+        if (wi != cwi) {
+            w0 = (wi == cwi + 1u) ? w1 : blk[wi * 16u];
+            w1 = (wi + 1u < nwords) ? blk[(wi + 1u) * 16u] : 0u;
+            cwi = wi;
+        }
+        const uint32_t bits = (sh != 0u) ? __builtin_amdgcn_alignbit(w1, w0, sh) : w0;
+        const int32_t pv = dev_trellis_pack4<k_bits>(bits);
+        sF[r][sb * 8 + q] = dev_pack4_f32_to_fp8_sat(
+            (float) ((pv << 24) >> 24) * d,
+            (float) ((pv << 16) >> 24) * d,
+            (float) ((pv <<  8) >> 24) * d,
+            (float) ( pv        >> 24) * d);
+    }
+    __syncthreads();
+
+    const int w_row = tid >> 3;      // 0..15
+    const int w_col = (tid & 7) * 8; // 0, 8, ..., 56
+    const int64_t grow = tile * 16 + w_row;
+    if (grow < n_rows) {
+        uint4 * dp = (uint4 *) (dst_fp8 + (size_t) grow * (size_t) k_u32 + (size_t) bk * 64 + w_col);
+        const uint4 * sp = (const uint4 *) (&sF[w_row][w_col]);
+        dp[0] = sp[0];
+        dp[1] = sp[1];
+    }
+#endif
+}
+
 // Fused 318-TFLOPS FP8-E4M3 HC Down-Projection + SiLU(lo) -> lo_fp8 + d_hc_inject!
 // Eliminates rocBLAS BF16 w_down (22.4 ms -> ~6 ms!), d_hc_lo_inj DRAM, AND k_hc_split_silu_bf16!
 // BM=64, BN=128, BK=64 -> 13.8 KB stride-18 LDS (4 blocks/CU!), ~96 VGPRs, 0 B spill!
@@ -23239,13 +23299,29 @@ void launch_fwht256_f32(const float * x, const int8_t * signs, float * y,
     hipLaunchKernelGGL(k_fwht256_f32, grid, dim3(WAVE_SIZE), 0, stream, x, signs, y, n_tokens, dim);
 }
 
+static int trellis_fp8_min_t() {
+    static const int v = []() {
+        if (const char * e = std::getenv("ROCMFPX_TRELLIS_FP8_MIN_T")) return std::atoi(e);
+        return 33;
+    }();
+    return v;
+}
+
 bool linear_uses_fp8_perrow(const KernelContext & kctx, const DeviceTensor & W, int64_t n_tokens) {
     const int64_t K = W.ne[0];
     const int64_t M = W.ne[1];
     if (!kctx.is_gfx12 || W.layout != WeightLayout::AMD_TILE16_SWIZ) return false;
-    if (W.type != TensorType::Q4_0_ROCMI4 || W.has_hadamard) return false;
-    if (kctx.batch_invariant) return false;
-    if (n_tokens < 129 || K < 64 || (K % 64 != 0) || M <= 0) return false;
+    if (W.has_hadamard || kctx.batch_invariant || M <= 0) return false;
+    const bool is_trellis = (W.type == TensorType::Q1_5_ROCMFPX || W.type == TensorType::Q2_T_ROCMFPX ||
+                             W.type == TensorType::Q3_T_ROCMFPX || W.type == TensorType::Q4_T_ROCMFPX);
+    if (W.type == TensorType::Q4_0_ROCMI4) {
+        if (n_tokens < 129 || K < 64 || (K % 64 != 0)) return false;
+    } else if (is_trellis) {
+        const int min_t = trellis_fp8_min_t();
+        if (min_t <= 0 || n_tokens < min_t || K < 256 || (K % 256 != 0)) return false;
+    } else {
+        return false;
+    }
     if ((size_t) n_tokens * (size_t) K > kctx.q8_act_elems) return false;
     if ((size_t) M * (size_t) K > kctx.bf16_weight_elems * sizeof(uint16_t)) return false;
     return true;
@@ -23304,7 +23380,7 @@ void launch_linear(KernelContext & kctx,
     const int8_t * signs_eff = W.hadamard_signs_dev ? W.hadamard_signs_dev : hadamard_signs;
     const bool swiz_w = (W.layout == WeightLayout::AMD_TILE16_SWIZ);
 
-    // Fast path 0a: Wave 2C-4 RDNA4 (gfx1201) 318-TFLOPS Native FP8-E4M3 Dense Prefill for Q4_0_ROCMI4 (T >= 64, ZERO FWHT!)
+    // Fast path 0a: Wave 2C-4 / 11J RDNA4 (gfx1201) 318-TFLOPS Native FP8-E4M3 Dense Prefill (Q4_0_ROCMI4 + ROCmTrellis!)
     if (linear_uses_fp8_perrow(kctx, W, n_tokens)) {
         uint32_t * X_fp8 = (uint32_t *) kctx.q8_x_qs;
         if (!reuse_q8) {
@@ -23312,10 +23388,19 @@ void launch_linear(KernelContext & kctx,
                                X_f32, X_fp8, kctx.q8_x_d, n_tokens, K);
         }
         uint32_t * W_fp8 = (uint32_t *) kctx.bf16_weight_buf;
-        hipLaunchKernelGGL((k_deq_rocmi4_to_fp8<true>), dim3((uint32_t) (K / 32), (uint32_t) ((M + 15) / 16)), dim3(16, 4), 0, stream,
-                           (const uint8_t *) W.ptr, W_fp8, M, K);
-        const float sc_w = W.tensor_scale * 4.0f;
-        if (M < 512) {
+        float sc_w = W.tensor_scale * 4.0f;
+        if (W.type == TensorType::Q4_0_ROCMI4) {
+            hipLaunchKernelGGL((k_deq_rocmi4_to_fp8<true>), dim3((uint32_t) (K / 32), (uint32_t) ((M + 15) / 16)), dim3(16, 4), 0, stream,
+                               (const uint8_t *) W.ptr, W_fp8, M, K);
+        } else {
+            const dim3 g_tr((uint32_t) (K / 256), (uint32_t) ((M + 15) / 16));
+            if (W.type == TensorType::Q1_5_ROCMFPX)      hipLaunchKernelGGL((k_deq_trellis_to_fp8<1u>), g_tr, dim3(16, 8), 0, stream, (const uint32_t *) W.ptr, W_fp8, M, K);
+            else if (W.type == TensorType::Q2_T_ROCMFPX) hipLaunchKernelGGL((k_deq_trellis_to_fp8<2u>), g_tr, dim3(16, 8), 0, stream, (const uint32_t *) W.ptr, W_fp8, M, K);
+            else if (W.type == TensorType::Q3_T_ROCMFPX) hipLaunchKernelGGL((k_deq_trellis_to_fp8<3u>), g_tr, dim3(16, 8), 0, stream, (const uint32_t *) W.ptr, W_fp8, M, K);
+            else                                         hipLaunchKernelGGL((k_deq_trellis_to_fp8<4u>), g_tr, dim3(16, 8), 0, stream, (const uint32_t *) W.ptr, W_fp8, M, K);
+            sc_w = W.tensor_scale * 0.125f;
+        }
+        if (M < 512 || (n_tokens <= 128 && !out_bf16)) {
             dim3 gg((uint32_t) ((M + 31) / 32), (uint32_t) ((n_tokens + 127) / 128));
             hipLaunchKernelGGL(k_wmma_fp8_gemm_perrow_smallm, gg, dim3(WAVE_SIZE, 4), 0, stream,
                                W_fp8, X_fp8, kctx.q8_x_d, Y_f32, M, K, n_tokens, sc_w, accumulate);

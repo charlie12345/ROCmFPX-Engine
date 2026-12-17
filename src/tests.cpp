@@ -5836,6 +5836,52 @@ bool test_deepseek41_and_dspark_primitives_parity(int dev) {
         (void) hipFree(d_q); (void) hipFree(d_w); (void) hipFree(d_k); (void) hipFree(d_sc); (void) hipFree(d_tk);
     }
 
+    // 4b. Wave 11J RDNA4 FP16-WMMA Lightning Indexer Prefill (T=20, n_h=32, clen=320) FP64 Parity!
+    {
+        const int T = 20, clen = 320, n_h = 32, hd = 128, start_pos = 300, ratio = 1;
+        std::vector<float> q(T * n_h * hd), w(T * n_h);
+        std::vector<uint16_t> k_f16(clen * hd);
+        for (float & v : q) v = dist(rng);
+        for (float & v : w) v = 0.5f + std::fabs(dist(rng));
+        for (uint16_t & h : k_f16) {
+            __half hh = __float2half(dist(rng));
+            std::memcpy(&h, &hh, 2);
+        }
+        std::vector<double> ref_sc(T * clen, 0.0);
+        const double w_scale = 1.0 / std::sqrt((double) hd * (double) n_h);
+        for (int t = 0; t < T; ++t) {
+            const int reach = std::min(clen, (start_pos + t + 1) / ratio);
+            for (int c = 0; c < reach; ++c) {
+                double acc = 0.0;
+                for (int h = 0; h < n_h; ++h) {
+                    double dot = 0.0;
+                    for (int d = 0; d < hd; ++d) {
+                        __half kh;
+                        std::memcpy(&kh, &k_f16[c * hd + d], 2);
+                        dot += (double) q[(t * n_h + h) * hd + d] * (double) __half2float(kh);
+                    }
+                    if (dot > 0.0) acc += dot * (double) w[t * n_h + h] * w_scale;
+                }
+                ref_sc[t * clen + c] = acc;
+            }
+        }
+        float * d_q, * d_w, * d_sc; uint16_t * d_k;
+        (void) hipMalloc(&d_q, q.size() * 4); (void) hipMalloc(&d_w, w.size() * 4);
+        (void) hipMalloc(&d_k, k_f16.size() * 2); (void) hipMalloc(&d_sc, T * clen * 4);
+        (void) hipMemcpy(d_q, q.data(), q.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_w, w.data(), w.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_k, k_f16.data(), k_f16.size() * 2, hipMemcpyHostToDevice);
+        launch_ds41_indexer_scores(d_q, d_k, d_w, d_sc, T, clen, n_h, n_h, hd, stream, nullptr, start_pos, ratio, 1);
+        (void) hipStreamSynchronize(stream);
+        std::vector<float> got_sc(T * clen);
+        (void) hipMemcpy(got_sc.data(), d_sc, got_sc.size() * 4, hipMemcpyDeviceToHost);
+        const double e_sc = rel_l2(got_sc, ref_sc);
+        const bool sub_ok = (e_sc < 1e-3);
+        std::printf("  Lightning Indexer WMMA-F16 Prefill (T=20)    | sc_L2=%.2e | %s\n", e_sc, sub_ok ? "PASS" : "FAIL");
+        ok &= sub_ok;
+        (void) hipFree(d_q); (void) hipFree(d_w); (void) hipFree(d_k); (void) hipFree(d_sc);
+    }
+
     // 5. Unified Sparse + SWA Latent Attention (attn_sink + FUSED inverse tail RoPE!) + DSpark bidirectional mode
     {
         const int T = 3, H = 16, D = 512, RD = 64, win = 8, start_pos = 10, n_topk = 4, comp_len = 12;
@@ -5942,6 +5988,92 @@ bool test_deepseek41_and_dspark_primitives_parity(int dev) {
         bool sub_ok = (err < 1e-5);
         std::printf("  Sparse+SWA Latent Attn (sink + inv-RoPE)     | rel_L2=%.2e | %s\n", err, sub_ok ? "PASS" : "FAIL");
         ok &= sub_ok;
+        (void) hipFree(d_q); (void) hipFree(d_ckv); (void) hipFree(d_sink); (void) hipFree(d_cos);
+        (void) hipFree(d_sin); (void) hipFree(d_out); (void) hipFree(d_ring); (void) hipFree(d_comp); (void) hipFree(d_tk);
+
+        // 5b. Wave 11J RDNA4 FP16 WMMA Sparse+SWA Latent Attn (T=20, H=32, D=512, multi-tile + -1 mask + sink + inv-RoPE) vs FP64!
+        const int Tw = 20, Hw = 32, n_topk_w = 36;
+        std::vector<float> qw(Tw * Hw * D), ckvw(Tw * D), sinkw(Hw);
+        std::vector<int32_t> topkw(Tw * n_topk_w);
+        for (float & v : qw) v = dist(rng) * 0.4f;
+        for (float & v : ckvw) v = dist(rng) * 0.4f;
+        for (float & v : sinkw) v = dist(rng) * 0.5f;
+        for (int t = 0; t < Tw; ++t) {
+            for (int k = 0; k < n_topk_w; ++k) topkw[t * n_topk_w + k] = (k % 9 == 8) ? -1 : ((k * 3 + t) % comp_len);
+        }
+        auto rd_f16 = [](uint16_t u) -> double {
+            __half hh; std::memcpy(&hh, &u, 2); return (double) __half2float(hh);
+        };
+        std::vector<double> ref_ow(Tw * Hw * D, 0.0);
+        for (int t = 0; t < Tw; ++t) {
+            int q_pos = start_pos + t;
+            int win_beg = std::max(0, q_pos - win + 1);
+            for (int h = 0; h < Hw; ++h) {
+                std::vector<double> sc;
+                std::vector<std::vector<double>> vs;
+                for (int p = win_beg; p <= q_pos; ++p) {
+                    std::vector<double> kv(D);
+                    for (int d = 0; d < D; ++d) {
+                        kv[d] = (p < start_pos) ? rd_f16(ring_f16[(p % win) * D + d])
+                                                : (double) ckvw[(p - start_pos) * D + d];
+                    }
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) dot += (double) qw[(t * Hw + h) * D + d] * kv[d];
+                    sc.push_back(dot * scale);
+                    vs.push_back(std::move(kv));
+                }
+                for (int k = 0; k < n_topk_w; ++k) {
+                    int ci = topkw[t * n_topk_w + k];
+                    if (ci < 0) continue;
+                    std::vector<double> kv(D);
+                    for (int d = 0; d < D; ++d) kv[d] = rd_f16(comp_f16[ci * D + d]);
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) dot += (double) qw[(t * Hw + h) * D + d] * kv[d];
+                    sc.push_back(dot * scale);
+                    vs.push_back(std::move(kv));
+                }
+                double mx = -1e30;
+                for (double s : sc) mx = std::max(mx, s);
+                double lsum = std::exp((double) sinkw[h] - mx);
+                std::vector<double> acc(D, 0.0);
+                for (size_t i = 0; i < sc.size(); ++i) {
+                    double w = std::exp(sc[i] - mx);
+                    lsum += w;
+                    for (int d = 0; d < D; ++d) acc[d] += w * vs[i][d];
+                }
+                for (int d = 0; d < D; ++d) acc[d] /= lsum;
+                for (int l = 0; l < RD / 2; ++l) {
+                    int d0 = D - RD + 2 * l;
+                    double c = cos_t[q_pos * (RD / 2) + l], s = sin_t[q_pos * (RD / 2) + l];
+                    double r0 =  acc[d0] * c + acc[d0 + 1] * s;
+                    double r1 = -acc[d0] * s + acc[d0 + 1] * c;
+                    acc[d0] = r0; acc[d0 + 1] = r1;
+                }
+                for (int d = 0; d < D; ++d) ref_ow[(t * Hw + h) * D + d] = acc[d];
+            }
+        }
+        (void) hipMalloc(&d_q, qw.size() * 4); (void) hipMalloc(&d_ckv, ckvw.size() * 4);
+        (void) hipMalloc(&d_sink, sinkw.size() * 4); (void) hipMalloc(&d_cos, cos_t.size() * 4);
+        (void) hipMalloc(&d_sin, sin_t.size() * 4); (void) hipMalloc(&d_out, Tw * Hw * D * 4);
+        (void) hipMalloc(&d_ring, ring_f16.size() * 2); (void) hipMalloc(&d_comp, comp_f16.size() * 2);
+        (void) hipMalloc(&d_tk, topkw.size() * 4);
+        (void) hipMemcpy(d_q, qw.data(), qw.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_ckv, ckvw.data(), ckvw.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_sink, sinkw.data(), sinkw.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_cos, cos_t.data(), cos_t.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_sin, sin_t.data(), sin_t.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_ring, ring_f16.data(), ring_f16.size() * 2, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_comp, comp_f16.data(), comp_f16.size() * 2, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_tk, topkw.data(), topkw.size() * 4, hipMemcpyHostToDevice);
+        launch_ds41_sparse_swa_attn(d_q, d_ckv, d_ring, d_comp, d_tk, d_sink, d_cos, d_sin, d_out,
+                                    Tw, Hw, D, RD, start_pos, win, n_topk_w, scale, false, 0, stream);
+        (void) hipStreamSynchronize(stream);
+        std::vector<float> got_ow(Tw * Hw * D);
+        (void) hipMemcpy(got_ow.data(), d_out, got_ow.size() * 4, hipMemcpyDeviceToHost);
+        double err_w = rel_l2(got_ow, ref_ow);
+        bool ok_w = (err_w < 2e-3);
+        std::printf("  Sparse+SWA WMMA-F16 Prefill (T=20, H=32)     | rel_L2=%.2e | %s\n", err_w, ok_w ? "PASS" : "FAIL");
+        ok &= ok_w;
         (void) hipFree(d_q); (void) hipFree(d_ckv); (void) hipFree(d_sink); (void) hipFree(d_cos);
         (void) hipFree(d_sin); (void) hipFree(d_out); (void) hipFree(d_ring); (void) hipFree(d_comp); (void) hipFree(d_tk);
     }

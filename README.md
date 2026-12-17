@@ -3,18 +3,19 @@
 >
 > - **Status:** `ROCmFPX-Engine` and its embedded Web Dashboard are **alpha software** under active development. Expect rough edges and breaking changes.
 > - **Tested Hardware Only:** This engine has **only been tested on AMD Radeon AI PRO R9700 (`gfx1201`)** (single-GPU and dual-GPU) at the moment. Code paths for RDNA2, RDNA3, and Strix / Strix Halo / Gorgon (`RDNA3.5`) are included experimentally and have **not yet been verified on physical hardware**.
-> - **Tested Models Only:** **Only the five models listed in the [Tested Models](#tested-models-quants--verified-results) section below have been end-to-end hardware-tested:**
+> - **Tested Models Only:** **Only the six models listed in the [Tested Models](#tested-models-quants--verified-results) section below have been end-to-end hardware-tested:**
 >   1. **`Qwen4-35B-A3B`**
 >   2. **`MiniCPM5-15B-A2.5B`**
 >   3. **`Qwen3.8-Flash-Next`**
 >   4. **`GLM-4.7-Flash`** *(30B-A3B MLA + 64E/4A MoE + built-in MTP, full 202,752 native ctx on 1× R9700)*
->   5. **`Gemma-4-26B-A4B-it`** *(26B-A4B Dual-Path Dense+128E/8A GeGLU MoE, SWA ring + Global `D=512` `K=V` PropRoPE, full 262,144 native ctx on 1× R9700 in both `Q4_0_ROCMI4` and `Q6_0_ROCMFPX`)*
+>   5. **`Gemma-4-26B-A4B-it`** *(26B-A4B Dual-Path Dense+128E/8A GeGLU MoE, SWA ring + Global `D=512` `K=V` PropRoPE, full 262,144 native ctx on 1× R9700 in both `FPX-4` and `FPX-6`)*
+>   6. **`DeepSeek-V4.1-Flash-1214`** *(552B-A16B 40L Sparse-SWA + Lightning Indexer + 384E/6A MoE + 125.9 GiB SSD Engram + DSpark drafter, full 262,144 ctx on 2× R9700 + 128 GiB RAM in `FPX-1.8`)*
 >   Additional architecture paths (Qwen2/2.5, Llama-3, Mistral, Gemma 2/3, DeepSeek-V2/V3/R1 & Kimi K2 MLA, and Tencent HY4 / HY4-flash text backbones) are implemented and verified against CPU FP64 parity in `[TEST 15]`, but have **not yet been physically benchmarked end-to-end on real checkpoints**.
 > - **Alpha Web Dashboard:** The built-in browser dashboard starts automatically in `--server` mode (restricted to localhost / LAN / Tailscale) and can be **turned off completely** by passing `--no-webui`.
 
 # ROCmFPX-Engine
 
-**MIT-Licensed** standalone C++20 / HIP LLM inference engine, native pre-swizzled `.safetensors` quantizer, and optional embedded alpha Web Dashboard written from scratch for AMD GPUs and native **ROCmFPX / ROCmTrellis** quantization formats (`Q4_0_ROCMI4`, `Q2_0_ROCME8`, `Q2_0_ROCMFPX`, `Q6_0_ROCMFPX`, `Q4_T_ROCMFPX`, `Q3_T_ROCMFPX`, `Q2_T_ROCMFPX`, plus standard `Q6_K`, `Q8_0`, `BF16`, `F16`, `F32`).
+**MIT-Licensed** standalone C++20 / HIP LLM inference engine, native pre-swizzled `.safetensors` quantizer, and optional embedded alpha Web Dashboard written from scratch for AMD GPUs and standardized **ROCmFPX** quantization tiers (**`FPX-1.8`**, **`FPX-2`**, **`FPX-3`**, **`FPX-4`**, **`FPX-4-HQ`**, **`FPX-6`**, **`FPX-8`** — backed by native `Q4_0_ROCMI4`, `Q2_0_ROCME8`, `Q6_0_ROCMFPX`, `Q4_T`/`Q3_T`/`Q2_T`/`Q1_5_ROCMFPX` ROCmTrellis, `Q8_0`, `BF16`, `F16`, `F32`).
 
 Zero `llama.cpp`, `vLLM`, `Radiance`, or `TensorFold` runtime dependencies—just HIP, `rocBLAS`, `RCCL` (optional, for multi-GPU), and standard C++20.
 
@@ -106,7 +107,7 @@ cmake --build build -j"$(nproc)"
 Every build produces three binaries in `build/`:
 - `build/rocmfpx-engine` — main CLI, benchmark, perplexity evaluator, OpenAI `/v1` API server, and alpha Web Dashboard
 - `build/rocmfpx-quantize` — standalone multithreaded `.safetensors` / `.gguf` quantizer & pre-swizzler
-- `build/test-rocmfpx-engine` — 19-test GPU self-test suite
+- `build/test-rocmfpx-engine` — 22-test GPU self-test suite
 
 ### Step 3: Verify Your Build
 
@@ -382,40 +383,51 @@ For large BF16 checkpoints that exceed one GPU's VRAM, enable Tier-1 pinned Host
 
 `build/rocmfpx-quantize` is a standalone, multithreaded quantizer and pre-swizzler that produces **single-file, self-contained `rocmfpx_v1` `.safetensors`** models (pre-swizzled `AMD_TILE16_SWIZ` weights, Hadamard-256 signs, scales, model config, and embedded tokenizer).
 
-#### Choosing the Right ROCmFPX Format
+#### Standard ROCmFPX Quant Tiers (`-t`)
 
-| Format (`-t`) | Bits / Weight | Alignment Req | Best For | Recommended Flags |
+Instead of memorizing raw codec names, pick a single standard **`FPX-*`** tier based on your VRAM/RAM budget and quality goal. Every tier automatically protects norms, routers, biases, and embeddings (`Q8_0`), and all legacy/raw codec names remain supported as backward-compatible aliases:
+
+| Standard Tier (`-t`) | Effective BPW | Underlying Native Codec Recipe | Best For | Recommended Flags |
 |---|---:|---|---|---|
-| **`Q6_0_ROCMFPX`** | `~6.50 bpw` | `K % 32 == 0` | **Lossless near-Q8_0 quality** at 22% smaller size (auto `.scale`) | `-t Q6_0_ROCMFPX` *(no Hadamard needed)* |
-| **`Q4_T_ROCMFPX`** | `~4.37 bpw` | `K % 256 == 0` | **Best 4-bit quality / lowest PPL & KLD** (near-lossless vs BF16) | `--hadamard 256 --trellis-beam 8` *(or `16` for even tighter PPL)* |
-| **`Q4_0_ROCMI4`** | `~4.25 bpw` | `K % 32 == 0` | **Maximum decode & prefill speed** on RDNA4/3/3.5 | `--hadamard 256` *(optional; omit if targeting max speed without FWHT)* |
-| **`Q3_T_ROCMFPX`** | `~3.37 bpw` | `K % 256 == 0` | **Compact VRAM** while keeping strong coherence | `--hadamard 256 --trellis-beam 8` |
-| **`Q2_T_ROCMFPX`** | `~2.37 bpw` | `K % 256 == 0` | Ultra-compact experiments *(avoid crushing attention/SSM to 2-bit)* | `--hadamard 256 --trellis-beam 8` |
-| **`Q8_0`** | `8.50 bpw` | `K % 32 == 0` | Near-BF16 reference / sensitive layers | *(no Hadamard needed)* |
-| **`copy`** | *unchanged* | any | **Lossless zero-dequant repack** of an existing ROCmFPX `.gguf` (incl. imatrix/hybrid quants) into pre-swizzled `.safetensors` | `-t copy` *(cuts load time `1.8×–2.6×`)* |
+| **`FPX-1.8`** | `~1.85 bpw` | **ROCmTrellis** `Q1_5` gate/up + `Q2_T` down MoE + `Q6_0` trunk (`ROCmFPX-T172`) | **Frontier 400B–600B+ MoEs** (`DeepSeek-V4.1-Flash` on 2× R9700 + 128 GB RAM) | `-t FPX-1.8 --imatrix <fpxi>` *(GPU Viterbi auto-enabled)* |
+| **`FPX-2`** | `~2.50 bpw` | **E8 Lattice** `Q2_0_ROCME8` MoE + `Q4_0_ROCMI4` trunk + `Q8_0` core | **Large 100B–300B MoEs** needing tight VRAM footprint | `-t FPX-2` |
+| **`FPX-3`** | `~3.05 bpw` | **Hybrid** `Q2_0_ROCME8` gate/up + `Q4_0_ROCMI4` down/shared/attn (`HYBRID-I4-E8`) | **Balanced high-throughput MoE** (e.g. `Qwen3.8-Flash-Next`, `Qwen4` 2× TP speed runs) | `-t FPX-3` |
+| **`FPX-4`** *(Default)* | `~4.25 bpw` | Native AMD INT4 **`Q4_0_ROCMI4`** + auto `.scale` + `Q8_0` core | **Everyday sweet spot:** maximum decode, prefill & concurrency speed | `-t FPX-4` *(optional `--hadamard 256`)* |
+| **`FPX-4-HQ`** | `~4.30 bpw` | **ROCmTrellis 4-bit** (`Q4_T_ROCMFPX`) + `Q8_0` core | **Best 4-bit quality** / lowest PPL & KLD (near-lossless vs BF16) | `-t FPX-4-HQ --hadamard 256 --trellis-beam 8` |
+| **`FPX-6`** | `~6.25 bpw` | Branchless SWAR 6-bit (**`Q6_0_ROCMFPX`**) + auto `.scale` + `Q8_0` core | **Near-lossless quality** at 22% smaller size than Q8_0 | `-t FPX-6` *(no Hadamard needed)* |
+| **`FPX-8`** | `~8.50 bpw` | Pre-swizzled **`Q8_0`** | Reference baseline / speculative drafters (`DSpark`, `MTP`) | `-t FPX-8` |
+| **`copy`** | *unchanged* | Lossless zero-dequant repack -> `AMD_TILE16_SWIZ` `.safetensors` | Repacking existing `.gguf` / imatrix builds (`1.8×–2.6×` faster startup) | `-t copy` |
+
+*Legacy & raw codec aliases accepted by `-t`: `DS41_TRELLIS` / `T172` (`FPX-1.8`), `ROCME8_MOE` (`FPX-2`), `HYBRID-I4-E8` (`FPX-3`), `Q4_0_ROCMI4` (`FPX-4`), `Q4_T_ROCMFPX` (`FPX-4-HQ`), `Q6_0_ROCMFPX` (`FPX-6`), `Q8_0` (`FPX-8`), plus raw `Q3_T_ROCMFPX`, `Q2_T_ROCMFPX`, `Q1_5_ROCMFPX`, `Q2_0_ROCME8` for research.*
 
 #### Automatic Sensitive-Tensor Protection & Best Practices
 - **Sensitive tensors are protected automatically:** When quantizing from BF16/F16/F32, `rocmfpx-quantize` automatically keeps norms, biases, MoE routers, SSM/conv states, and 1D tensors at full precision, and keeps `token_embd.weight` & `output.weight` at high-precision `Q8_0` (pass optional `--lm-head-q4` to quantize `output.weight` to `Q4_0_ROCMI4` for ~250–380 MiB VRAM savings and faster `C=1` decode).
 - **Always leave Tile-16 preswizzling ON** (default; do not pass `--no-preswizzle` unless debugging): on-disk `AMD_TILE16_SWIZ` cuts startup load time by `1.8×–2.6×` with 100% bit-exact greedy parity.
-- **Avoid pure 2-bit on reasoning models:** On large MoE reasoning models (like `Qwen3.8-Flash-Next`), crushing attention, SSM, Hyper-Connections, and `ffn_down_exps` to 2-bit causes mid-`<think>` loops (`PPL = 11.15`). Keep sensitive projections at 4–6 bit (e.g., `HYBRID-I4-E8`, `PPL = 2.60`) or use `Q4_T_ROCMFPX` / `Q4_0_ROCMI4`.
-- **Imatrix / Mixed-Precision Hybrid Quants:** Standalone `rocmfpx-quantize` performs fast zero-imatrix quantization directly from BF16/F16/F32 Hugging Face `.safetensors` directories or `.gguf` files. If you want imatrix-calibrated or custom per-tensor hybrid recipes (like `Q4_T_ROCMFPX-ldlq-had256` or `HYBRID-I4-E8`), quantize to `.gguf` using [ROCmFPX](https://github.com/ROCmFPX/ROCmFPX) `llama-quantize --imatrix ...` and then repack losslessly into pre-swizzled `.safetensors` with `-t copy`.
+- **Avoid pure 2-bit on reasoning models:** On large MoE reasoning models (like `Qwen3.8-Flash-Next`), crushing attention, SSM, Hyper-Connections, and `ffn_down_exps` to 2-bit causes mid-`<think>` loops (`PPL = 11.15`). Use **`FPX-3`** (`HYBRID-I4-E8`, `PPL = 2.60`), **`FPX-4`**, or **`FPX-4-HQ`** instead.
+- **Imatrix / Mixed-Precision Hybrid Quants:** Standalone `rocmfpx-quantize` supports direct GPU-accelerated Hessian-weighted Viterbi (`--imatrix <FPXI0001>`) for `FPX-1.8` / `FPX-4-HQ` as well as fast zero-imatrix quantization directly from Hugging Face BF16 `.safetensors` directories or `.gguf` files, plus lossless `-t copy` repacking of existing `.gguf` builds.
 
 #### Copy-Paste Quantization Recipes
 
 ```bash
-# Recipe A — Best Quality from BF16 Hugging Face directory (or single .safetensors / .gguf):
+# Recipe A — Everyday Maximum Speed (FPX-4 = Q4_0_ROCMI4):
 ./build/rocmfpx-quantize \
   -i /path/to/hf_bf16_model_dir \
-  -o /path/to/model-Q4_T_ROCMFPX-had256.safetensors \
-  -t Q4_T_ROCMFPX --hadamard 256 --trellis-beam 8
+  -o /path/to/model-FPX-4.safetensors \
+  -t FPX-4
 
-# Recipe B — Maximum Speed from BF16:
+# Recipe B — Best 4-Bit Quality (FPX-4-HQ = Q4_T_ROCMFPX + Hadamard-256):
 ./build/rocmfpx-quantize \
   -i /path/to/hf_bf16_model_dir \
-  -o /path/to/model-Q4_0_ROCMI4-had256.safetensors \
-  -t Q4_0_ROCMI4 --hadamard 256
+  -o /path/to/model-FPX-4-HQ.safetensors \
+  -t FPX-4-HQ --hadamard 256 --trellis-beam 8
 
-# Recipe C — Lossless Zero-Dequant Repack of an existing ROCmFPX / Hybrid .gguf (~1.1–1.5 GB/s):
+# Recipe C — Frontier 500B+ MoE Compression (FPX-1.8 = ROCmFPX-T172 GPU Viterbi):
+./build/rocmfpx-quantize \
+  -i /path/to/hf_or_gguf_model \
+  -o /path/to/model-FPX-1.8.safetensors \
+  -t FPX-1.8 --imatrix /path/to/model.fpxi
+
+# Recipe D — Lossless Zero-Dequant Repack of an existing ROCmFPX / Hybrid .gguf (~1.1–1.5 GB/s):
 ./build/rocmfpx-quantize \
   -i /path/to/Qwen4-35B-A3B-Q4_T_ROCMFPX-ldlq-had256.gguf \
   -o /path/to/Qwen4-35B-A3B-Q4_T_ROCMFPX-ldlq-had256.safetensors \
@@ -506,7 +518,7 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
 ## Tested Models, Quants & Verified Results
 
 > [!IMPORTANT]
-> **Only the five models below have been tested**, and **only on AMD Radeon AI PRO R9700 (`gfx1201`)** (1× and 2× R9700, 32 GiB GDDR6 / 640 GB/s each, PCIe Gen5 x16 P2P=ON, AMD Ryzen Threadripper 9980X, NVMe SSD). Other models and non-R9700 GPUs are currently untested. Full reproduction logs are in [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md).
+> **Only the six models below have been tested**, and **only on AMD Radeon AI PRO R9700 (`gfx1201`)** (1× and 2× R9700, 32 GiB GDDR6 / 640 GB/s each, PCIe Gen5 x16 P2P=ON, AMD Ryzen Threadripper 9980X, NVMe SSD). Other models and non-R9700 GPUs are currently untested. Full reproduction logs are in [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md).
 
 ### A. `Qwen4-35B-A3B` (40L Hybrid GDN + Full-Attn + 256E/8A MoE + PLE + Built-In `blk.40` MTP, 1M Native Context)
 
@@ -710,6 +722,23 @@ Directly quantized from the sharded Hugging Face BF16 checkpoint via `rocmfpx-qu
 
 ---
 
+### F. `DeepSeek-V4.1-Flash-1214` (552B-A16B 40L Sparse-SWA + Lightning Indexer + 384E/6A MoE + 125.9 GiB SSD Engram + DSpark Drafter, 262,144 Context)
+
+Quantized with GPU-accelerated Hessian-weighted Viterbi into **`FPX-1.8`** (`ROCmFPX-T172 v2`, `1.85 bpw` non-Engram / `1.771 bpw` MoE: `Q1_5_ROCMFPX` gate/up + `Q2_T_ROCMFPX` down + `Q6_0_ROCMFPX` attention/shared trunk, `~119 GiB` active weights + external `125.9 GiB` `Q5_K` NVMe Engram shard) and paired with the 3-layer **`DSpark-Q8_0`** neural drafter + O(1) Recall/Grafting (`scripts/run_ds41_2x_r9700.sh`).
+
+**Wave 11J Architecture & Desktop-Safe 3-Tier Engine (`2× R9700 + 125 GiB DDR5 + NVMe`, `ctx=262144`, `--batch 8192`):**
+- **318-TFLOPS Native FP8-E4M3 Trellis Prefill GEMM** (`k_deq_trellis_to_fp8` + `k_wmma_fp8_gemm_perrow`), **Single-Pass-KV (`BKV=16`) 32-Head Split-D-QK RDNA4 FP16-WMMA Sparse+SWA Attention**, **190-TFLOPS RDNA4 FP16-WMMA Lightning Indexer** (`~3×` faster indexer), Q8/FWHT activation reuse, and CPU-cached parallel Engram `Q5_K` dequantization.
+- **Exclusive Asymmetric EP=2 (`100.0% / 100.0%` VRAM+RAM Residency, `0` SSD misses)** with router-bias hot L1 VRAM preload (`~3,960` experts in L1 VRAM + `11,400` in L2 DDR5), **PCI-bus DRM VRAM + monitor-GPU detection** (automatically places DSpark on the headless GPU and preserves desktop headroom on the monitor GPU), and **CMA-aware freeze-proof L2 pinning** (checks true `NonCMA_Avail = MemAvailable - CmaFree` and Linux `ttm.pages_limit`, keeping L2 100% movable on `cma=` hosts while unlocking `94+ GB/s` pinned PCIe Gen5 H2D when sufficient Non-CMA RAM is available).
+
+| Benchmark (`DeepSeek-V4.1-Flash-1214` `FPX-1.8`, `2× R9700`, `ctx=262144`, Wave 11J CMA-Safe `0 GiB` Pinned) | Measured Result | Notes / Gain vs Baseline |
+|---|---|---|
+| **Official EvalPlus HumanEval / HumanEval+ (`evalplus==0.3.1`, 164 tasks, no-think)** | **`94.5%` (`155/164`) Base · `87.8%` (`144/164`) Plus** | `agg 49.5 tok/s` · `median 53.1 tok/s` |
+| **BetterBench v1.0 Single-Stream Decode (`temp=0.6`, 5 passes/cat, cold nonce)** | **`36.0 tok/s` weighted median** *(+6.5% vs `33.8`)* | `file_edit 45.2` (+11.6%) · `json 43.7` (+9.8%, peak `50.7`) · `math 38.8` (+6.3%) · `summarization 37.3` (+11.7%) · `code 37.0` (+11.1%) · `reasoning 31.4` · `chat 29.3` · `prose 25.6` |
+| **BetterBench v1.0 Cold Prefill Sweep (`2K` / `8K` / `16K` / `32K`, `--batch 8192`)** | **`1,345.3 tok/s` (`16K`) · `1,332.9 tok/s` (`32K`)** | `2K: 917.0` (+9.7%) · `8K: 1,246.9` (+25.7%) · **`16K: 1,345.3`** (+33.2%) · **`32K: 1,332.9 tok/s`** (**+40.1%** vs `951.6`) |
+| **Engineering Gates** | **ALL PASS (`0` faults, `0` freezes)** | `0` compiler warnings · **`22 / 22`** GPU self-tests · **`0 B` private register spills** across all compiled `gfx1201` kernels · multi-arch clean (`gfx1030;gfx1100;gfx1151;gfx1201`) |
+
+---
+
 ## License
 
 Released under the [MIT License](LICENSE) (`Copyright (c) 2025-2026 Carlo Pasquale (Charlie12345)`).
@@ -746,8 +775,11 @@ src/
   server.cpp                 # POSIX HTTP/1.1 + SSE server, GPU telemetry, HF downloader, upload & quantizer jobs
   quantize.cpp               # Standalone rocmfpx-quantize CLI (GGUF/BF16 -> pre-swizzled .safetensors)
   cli.cpp                    # CLI entrypoint
-  tests.cpp                  # 19-test verification suite (incl. Wave 3-10 0-ULP batch-invariance B=1..128 & Paged KV/GDN/PLE/Spec, lossless Block Verification, Gemma 4 PropRoPE/Ring-SWA/GeGLU-MoE/FP6-MoE, Universal Arch/MLA/HY4 iHC, SWAR FP6, K4 WMMA, HC-320, dedup MoE+Shexp, DFlash2 Graph, Split-KV FA2, NVMe, USB4, Jinja2)
+  kernels_ds41.hip           # DeepSeek-V4.1-Flash RDNA4 FP16-WMMA Single-Pass SWA, WMMA Indexer, Trellis MoE, mHC & DSpark kernels
+  engine_ds41.cpp            # DeepSeek-V4.1-Flash 3-tier Exclusive EP=2 engine, CMA-safe L2, DRM monitor guard & DSpark
+  tests.cpp                  # 22-test verification suite (incl. DS41 FP8 Trellis, Single-Pass WMMA SWA & WMMA Indexer parity, Wave 3-10 0-ULP batch-invariance B=1..128 & Paged KV/GDN/PLE/Spec, lossless Block Verification, Gemma 4 PropRoPE/Ring-SWA/GeGLU-MoE/FP6-MoE, Universal Arch/MLA/HY4 iHC, SWAR FP6, K4 WMMA, HC-320, dedup MoE+Shexp, DFlash2 Graph, Split-KV FA2, NVMe, USB4, Jinja2)
 scripts/
+  run_ds41_2x_r9700.sh       # DeepSeek-V4.1-Flash-1214 2x R9700 262K-ctx FPX-1.8 + DSpark launcher
   usb4-setup.sh              # Configure Linux 7.2+ thunderbolt_stream (/dev/tbstream*) or Linux 6.x USB4 IP links
   usb4-pair.sh               # 2-node SSH pair launcher for Dual-USB4 distributed TP=2
   run_humaneval_plus.py      # Official EvalPlus HumanEval / HumanEval+ runner

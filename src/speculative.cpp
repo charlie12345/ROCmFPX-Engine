@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <unordered_map>
 
 namespace rocmfpx {
@@ -301,8 +302,51 @@ DraftProposal SpeculativeEngine::propose(const std::vector<int32_t> & history, i
     }
 
     if (active == SpecMode::DSPARK) {
+        // Wave 11J: O(1) Prompt-Lookup Recall + DSpark-to-Recall Grafting (capped at K<=15 -> T<=16 single-loop!).
+        // On file edits, code refactoring & summaries, exact >=4-gram matches bypass DSpark (~0.05 ms) and verify
+        // up to 15 exact tokens in ONE MoE sweep (100% token-for-token exact)!
+        static const bool use_dspark_recall = []() {
+            const char * e = std::getenv("ROCMFPX_DSPARK_NO_RECALL");
+            return !(e && std::atoi(e) != 0);
+        }();
+        constexpr int kDSparkRecallMaxK = 15;
+        if (use_dspark_recall && history.size() >= 48) {
+            recall_sync(history);
+            auto ng = recall_search(history, last_token, 4, kDSparkRecallMaxK);
+            if (ng.size() >= 6) {
+                prop.tokens = std::move(ng);
+                prop.draft_probs.assign(prop.tokens.size(), 1.0f);
+                prop.source = SpecMode::NGRAM;
+                fill_linear_parents(prop);
+                ++stats_.ngram_hits;
+                return prop;
+            }
+        }
         if (hook_ && hook_->draft_tree(history, last_token, cfg_.tree_width, cfg_.tree_branches,
                                        prop.tokens, prop.parent_idx, prop.draft_probs)) {
+            // If DSpark produced a linear chain and its tail bridges onto a known 4-gram in context, graft up to K=15!
+            bool is_linear = !prop.tokens.empty() && prop.parent_idx.size() == prop.tokens.size();
+            for (size_t i = 0; is_linear && i < prop.tokens.size(); ++i) {
+                if (prop.parent_idx[i] != (int32_t) i - 1) is_linear = false;
+            }
+            if (use_dspark_recall && is_linear && history.size() >= 48 &&
+                (int) prop.tokens.size() < kDSparkRecallMaxK) {
+                std::vector<int32_t> vhist = history;
+                vhist.push_back(last_token);
+                for (size_t i = 0; i + 1 < prop.tokens.size(); ++i) vhist.push_back(prop.tokens[i]);
+                const int rem = kDSparkRecallMaxK - (int) prop.tokens.size();
+                auto graft = recall_search(vhist, prop.tokens.back(), 4, rem);
+                if (graft.size() >= 4) {
+                    const size_t add = std::min<size_t>(graft.size(), (size_t) rem);
+                    for (size_t k = 0; k < add; ++k) {
+                        const int32_t par = (int32_t) prop.tokens.size() - 1;
+                        prop.tokens.push_back(graft[k]);
+                        prop.parent_idx.push_back(par);
+                        prop.draft_probs.push_back(1.0f);
+                    }
+                    ++stats_.ngram_hits;
+                }
+            }
             prop.source  = SpecMode::DSPARK;
             prop.is_tree = true;
             ++stats_.neural_proposals;

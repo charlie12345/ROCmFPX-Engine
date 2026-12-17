@@ -19,7 +19,7 @@ namespace rocmfpx {
 SsdRowCache::~SsdRowCache() {
     stop_pool();
     if (pool_) {
-        (void) hipHostFree(pool_);
+        fpx::aligned_free_bytes(pool_);
         pool_ = nullptr;
     }
 }
@@ -128,19 +128,21 @@ bool SsdRowCache::init(int fd, uint64_t base_offset, size_t row_bytes, size_t ma
     lru_.clear();
     index_.clear();
     if (pool_) {
-        (void) hipHostFree(pool_);
+        fpx::aligned_free_bytes(pool_);
         pool_ = nullptr;
     }
     if (max_rows_ == 0) return false;
     const size_t total_bytes = max_rows_ * row_bytes_;
-    if (hipHostMalloc(&pool_, total_bytes, hipHostMallocDefault) != hipSuccess) {
-        pool_ = nullptr;
+    // Wave 11J: SsdRowCache rows are ALWAYS read/dequantized on CPU -> MUST be CPU-cached RAM
+    // (NOT hipHostMallocDefault WC memory, which slowed Q5_K Engram dequant by ~5-10x on ROCm!).
+    pool_ = (uint8_t *) fpx::aligned_alloc_bytes(4096, total_bytes);
+    if (!pool_) {
         return false;
     }
     if (fd_ >= 0) fpx::advise_random(fd_);
     index_.reserve(max_rows_ * 2);
     const int hw = (int) std::thread::hardware_concurrency();
-    const int n_io = std::min(16, std::max(4, hw > 0 ? hw : 8));
+    const int n_io = std::min(48, std::max(8, hw > 0 ? hw : 8));
     start_pool(n_io);
     return true;
 }
@@ -253,7 +255,13 @@ void SsdRowCache::get_rows_batch(const uint64_t * row_ids, size_t n, const void 
 
     if (misses.empty()) return;
 
-    // Phase 2: Persistent zero-spawn 16-worker work-stealing NVMe parallel pread (+ caller participates!).
+    // Wave 11J: Sort large NVMe miss batches by ascending row_idx (file offset) for sequential LBA/extent reads!
+    if (misses.size() >= 64) {
+        std::sort(misses.begin(), misses.end(),
+                  [](const MissReq & a, const MissReq & b) { return a.row_idx < b.row_idx; });
+    }
+
+    // Phase 2: Persistent zero-spawn work-stealing NVMe parallel pread (+ caller participates!).
     // Eliminates serial pread stalls on 2..7 cold decode misses AND avoids tail imbalance when mixing
     // OS page-cache hits (~0.5us) with cold NVMe misses (~150us)!
     if (misses.size() >= 2 && !workers_.empty()) {
@@ -577,10 +585,17 @@ void MoEExpertCache::destroy() {
         (void) hipFree(vram_l1_pool_);
         vram_l1_pool_ = nullptr;
     }
+    if (!l2_reg_chunks_.empty()) {
+        for (const auto & c : l2_reg_chunks_) {
+            if (c.host_ptr) (void) hipHostUnregister(c.host_ptr);
+        }
+        l2_reg_chunks_.clear();
+    }
     if (ram_l2_pool_) {
         fpx::aligned_free_bytes(ram_l2_pool_);
         ram_l2_pool_ = nullptr;
     }
+    l2_pool_bytes_ = 0;
     parts_.clear();
     cur_bank_ = 0;
 }
@@ -1098,10 +1113,13 @@ bool MoEExpertCache::init_exclusive(int device_id,
         const size_t l2_s = std::min(rem_after_l1, (size_t) ((double) ram_l2_bytes * w) / layer_slot_b[l]);
         parts_[l].l1_max_slots = l1_s;
         parts_[l].l2_max_slots = l2_s;
+        const size_t part_l2_b = (l2_s * layer_slot_b[l] + 4095ull) & ~4095ull;
+        parts_[l].ram_bytes    = part_l2_b;
+        parts_[l].ram_dev_base = nullptr;
         total_l1_slots += l1_s;
         total_l2_slots += l2_s;
         total_l1_bytes += l1_s * layer_slot_b[l];
-        total_l2_bytes += l2_s * layer_slot_b[l];
+        total_l2_bytes += part_l2_b;
     }
 
     if (hipSetDevice(device_id_) != hipSuccess) return false;
@@ -1129,6 +1147,7 @@ bool MoEExpertCache::init_exclusive(int device_id,
             destroy();
             return false;
         }
+        l2_pool_bytes_ = padded_l2;
 #if defined(__linux__)
         // Avoid MADV_HUGEPAGE on large 40-92 GiB L2 pools: under Linux defrag=[madvise], synchronous 2 MiB THP
         // compaction stalls fault/DMA threads by 2-6x when RAM is fragmented; sequential 7.6 MB expert reads
@@ -1149,10 +1168,11 @@ bool MoEExpertCache::init_exclusive(int device_id,
 
     size_t v_off = 0, r_off = 0;
     for (auto & pt : parts_) {
-        pt.vram_base = (pt.l1_max_slots > 0 && vram_l1_pool_) ? (vram_l1_pool_ + v_off) : nullptr;
+        pt.vram_base    = (pt.l1_max_slots > 0 && vram_l1_pool_) ? (vram_l1_pool_ + v_off) : nullptr;
         v_off += pt.l1_max_slots * pt.slot_bytes;
-        pt.ram_base  = (pt.l2_max_slots > 0 && ram_l2_pool_)  ? (ram_l2_pool_ + r_off)  : nullptr;
-        r_off += pt.l2_max_slots * pt.slot_bytes;
+        pt.ram_base     = (pt.l2_max_slots > 0 && ram_l2_pool_)  ? (ram_l2_pool_ + r_off)  : nullptr;
+        pt.ram_dev_base = nullptr;
+        r_off += pt.ram_bytes;
     }
 
     excl_l1_ptr_.assign(n_layers, std::vector<uint8_t *>((size_t) n_experts_total, nullptr));
@@ -1174,7 +1194,8 @@ bool MoEExpertCache::init_exclusive(int device_id,
     return true;
 }
 
-bool MoEExpertCache::preload_layer_exclusive(int layer_id, int32_t exp_start, int32_t exp_end) {
+bool MoEExpertCache::preload_layer_exclusive(int layer_id, int32_t exp_start, int32_t exp_end,
+                                             const std::vector<int32_t> * priority_eids) {
     if (!exclusive_mode_ || layer_id < 0 || (size_t) layer_id >= layers_.size() || exp_start >= exp_end) return true;
     const auto & b = layers_[(size_t) layer_id];
     const size_t off1 = (b.exp_bytes[0] + 63ULL) & ~63ULL;
@@ -1182,16 +1203,24 @@ bool MoEExpertCache::preload_layer_exclusive(int layer_id, int32_t exp_start, in
     const size_t tot_bytes = off2 + ((b.exp_bytes[2] + 63ULL) & ~63ULL);
     auto & pt = parts_[(size_t) layer_id];
 
+    std::vector<int32_t> order;
+    if (priority_eids && !priority_eids->empty()) {
+        order = *priority_eids;
+    } else {
+        order.reserve((size_t) (exp_end - exp_start));
+        for (int32_t e = exp_start; e < exp_end; ++e) order.push_back(e);
+    }
+
     const size_t p_offs[3] = { 0, off1, off2 };
     std::vector<IoTask> tasks;
     tasks.reserve(64 * 3);
 
-    int32_t eid = exp_start;
-    // Phase 1: Load first l1_max_slots experts EXCLUSIVELY into permanent L1 VRAM (ZERO L2 duplication!)
+    size_t idx = 0;
+    // Phase 1: Load first l1_max_slots experts (hottest first when priority_eids set) EXCLUSIVELY into permanent L1 VRAM!
     (void) hipSetDevice(device_id_);
-    while (eid < exp_end && excl_l1_used_[(size_t) layer_id] < pt.l1_max_slots) {
+    while (idx < order.size() && excl_l1_used_[(size_t) layer_id] < pt.l1_max_slots) {
         const size_t rem_l1 = pt.l1_max_slots - excl_l1_used_[(size_t) layer_id];
-        const size_t cnt = std::min({ excl_ring_slots_, rem_l1, (size_t) (exp_end - eid) });
+        const size_t cnt = std::min({ excl_ring_slots_, rem_l1, order.size() - idx });
         const int bank = cur_bank_;
         cur_bank_ ^= 1;
         if (bank_busy_[bank]) {
@@ -1203,7 +1232,8 @@ bool MoEExpertCache::preload_layer_exclusive(int layer_id, int32_t exp_start, in
         struct H2DMv { uint8_t * dst; uint8_t * src; size_t n; };
         std::vector<H2DMv> moves;
         moves.reserve(cnt);
-        for (size_t ci = 0; ci < cnt; ++ci, ++eid) {
+        for (size_t ci = 0; ci < cnt; ++ci, ++idx) {
+            const int32_t eid = order[idx];
             const size_t sl = excl_l1_used_[(size_t) layer_id]++;
             uint8_t * dst_vram  = pt.vram_base + sl * pt.slot_bytes;
             uint8_t * dst_stage = bank_base + ci * max_slot_bytes_;
@@ -1228,11 +1258,12 @@ bool MoEExpertCache::preload_layer_exclusive(int layer_id, int32_t exp_start, in
     }
 
     // Phase 2: Load remaining experts EXCLUSIVELY into permanent L2 DDR5 RAM (ZERO mlock, ZERO L1 duplication!)
-    while (eid < exp_end && excl_l2_used_[(size_t) layer_id] < pt.l2_max_slots) {
+    while (idx < order.size() && excl_l2_used_[(size_t) layer_id] < pt.l2_max_slots) {
         const size_t rem_l2 = pt.l2_max_slots - excl_l2_used_[(size_t) layer_id];
-        const size_t cnt = std::min({ (size_t) 32, rem_l2, (size_t) (exp_end - eid) });
+        const size_t cnt = std::min({ (size_t) 32, rem_l2, order.size() - idx });
         tasks.clear();
-        for (size_t ci = 0; ci < cnt; ++ci, ++eid) {
+        for (size_t ci = 0; ci < cnt; ++ci, ++idx) {
+            const int32_t eid = order[idx];
             const size_t sl = excl_l2_used_[(size_t) layer_id]++;
             uint8_t * dst_ram = pt.ram_base + sl * pt.slot_bytes;
             excl_l2_ptr_[(size_t) layer_id][(size_t) eid] = dst_ram;
@@ -1245,6 +1276,207 @@ bool MoEExpertCache::preload_layer_exclusive(int layer_id, int32_t exp_start, in
         if (!tasks.empty()) dispatch_io_tasks(tasks);
     }
     return true;
+}
+
+size_t MoEExpertCache::register_l2_layer_exclusive(int layer_id) {
+    if (!exclusive_mode_ || !ram_l2_pool_ || l2_pool_bytes_ == 0) return 0;
+    if (layer_id < 0 || (size_t) layer_id >= parts_.size()) return 0;
+    if (const char * np = std::getenv("ROCMFPX_NO_L2_PIN"); np && std::atoi(np) != 0) {
+        return 0;
+    }
+    auto & pt = parts_[(size_t) layer_id];
+    if (!pt.ram_base || pt.ram_bytes == 0) return 0;
+    if (pt.ram_dev_base) return pt.ram_bytes;
+    (void) hipSetDevice(device_id_);
+    if (hipHostRegister(pt.ram_base, pt.ram_bytes, hipHostRegisterMapped) != hipSuccess) {
+        return 0;
+    }
+    void * dp = nullptr;
+    if (hipHostGetDevicePointer(&dp, pt.ram_base, 0) != hipSuccess || !dp) {
+        (void) hipHostUnregister(pt.ram_base);
+        return 0;
+    }
+    pt.ram_dev_base = (uint8_t *) dp;
+    l2_reg_chunks_.push_back({ pt.ram_base, (uint8_t *) dp, pt.ram_bytes });
+    return pt.ram_bytes;
+}
+
+size_t MoEExpertCache::register_l2_pool_exclusive(size_t max_bytes) {
+    if (!exclusive_mode_ || !ram_l2_pool_ || l2_pool_bytes_ == 0) return 0;
+    if (!l2_reg_chunks_.empty()) {
+        size_t tot = 0;
+        for (const auto & c : l2_reg_chunks_) tot += c.bytes;
+        return tot;
+    }
+    if (const char * np = std::getenv("ROCMFPX_NO_L2_PIN"); np && std::atoi(np) != 0) {
+        return 0;
+    }
+    // Register ONE page-aligned hipHostRegisterMapped region PER LAYER partition so NO expert
+    // (gate+up+down) can EVER straddle two separate GPU virtual-address registrations!
+    size_t reg_bytes = 0;
+    for (size_t l = 0; l < parts_.size(); ++l) {
+        if (!parts_[l].ram_base || parts_[l].ram_bytes == 0) continue;
+        if (max_bytes > 0 && reg_bytes + parts_[l].ram_bytes > max_bytes) break;
+        const size_t got = register_l2_layer_exclusive((int) l);
+        if (got == 0) break;
+        reg_bytes += got;
+    }
+    return reg_bytes;
+}
+
+uint8_t * MoEExpertCache::l2_dev_ptr(int layer_id, const uint8_t * host_ptr) const {
+    if (!host_ptr || layer_id < 0 || (size_t) layer_id >= parts_.size()) return nullptr;
+    const auto & pt = parts_[(size_t) layer_id];
+    if (!pt.ram_dev_base || !pt.ram_base || host_ptr < pt.ram_base) return nullptr;
+    const size_t off = (size_t) (host_ptr - pt.ram_base);
+    if (off >= pt.ram_bytes) return nullptr;
+    return pt.ram_dev_base + off;
+}
+
+bool MoEExpertCache::lookup_l1_or_zc_exclusive(int layer_id,
+                                               const int32_t * expert_ids,
+                                               size_t n_experts,
+                                               MoEExpertPtrs * out_ptrs,
+                                               uint8_t * out_tier) {
+    if (!exclusive_mode_ || layer_id < 0 || (size_t) layer_id >= layers_.size()) return false;
+    const auto & b = layers_[(size_t) layer_id];
+    const size_t off1 = (b.exp_bytes[0] + 63ULL) & ~63ULL;
+    const size_t off2 = off1 + ((b.exp_bytes[1] + 63ULL) & ~63ULL);
+    const size_t tot_bytes = off2 + ((b.exp_bytes[2] + 63ULL) & ~63ULL);
+    const auto & l1_row = excl_l1_ptr_[(size_t) layer_id];
+    const auto & l2_row = excl_l2_ptr_[(size_t) layer_id];
+    auto & freq_row     = excl_freq_[(size_t) layer_id];
+    for (size_t i = 0; i < n_experts; ++i) {
+        const int32_t eid = expert_ids[i];
+        if (eid >= 0 && eid < excl_n_experts_) {
+            ++freq_row[(size_t) eid];
+            if (uint8_t * p1 = l1_row[(size_t) eid]) {
+                ++stats_.l1_hits;
+                out_ptrs[i].gate = p1;
+                out_ptrs[i].up   = p1 + off1;
+                out_ptrs[i].down = p1 + off2;
+                out_tier[i]      = 1;
+                continue;
+            }
+            if (uint8_t * p2 = l2_row[(size_t) eid]) {
+                if (uint8_t * dp = l2_dev_ptr(layer_id, p2)) {
+                    ++stats_.l2_hits;
+                    stats_.l2_to_l1_bytes += tot_bytes;
+                    out_ptrs[i].gate = dp;
+                    out_ptrs[i].up   = dp + off1;
+                    out_ptrs[i].down = dp + off2;
+                    out_tier[i]      = 2;
+                    continue;
+                }
+            }
+        }
+        out_ptrs[i] = {};
+        out_tier[i] = 0;
+    }
+    return true;
+}
+
+int MoEExpertCache::prefetch_experts_exclusive(int layer_id,
+                                               const int32_t * expert_ids,
+                                               size_t n_experts,
+                                               MoEExpertPtrs * out_ptrs) {
+    if (!exclusive_mode_ || n_experts == 0 || layer_id < 0 || (size_t) layer_id >= layers_.size()) return -1;
+    if (n_experts > excl_ring_slots_) return -1;
+    const auto & b = layers_[(size_t) layer_id];
+    const size_t off1 = (b.exp_bytes[0] + 63ULL) & ~63ULL;
+    const size_t off2 = off1 + ((b.exp_bytes[1] + 63ULL) & ~63ULL);
+    const size_t tot_bytes = off2 + ((b.exp_bytes[2] + 63ULL) & ~63ULL);
+    const auto & l1_row = excl_l1_ptr_[(size_t) layer_id];
+    const auto & l2_row = excl_l2_ptr_[(size_t) layer_id];
+
+    (void) hipSetDevice(device_id_);
+    const int bank = cur_bank_;
+    cur_bank_ ^= 1;
+    if (bank_busy_[bank]) {
+        (void) hipEventSynchronize(bank_event_[bank]);
+        bank_busy_[bank] = false;
+    }
+    if (ring_comp_armed_[bank]) {
+        (void) hipStreamWaitEvent(dma_stream_, ring_comp_ev_[bank], 0);
+        ring_comp_armed_[bank] = false;
+    }
+
+    uint8_t * stage_base = stage_pinned_[bank];
+    uint8_t * ring_base  = vram_stream_ring_[bank];
+    std::vector<IoTask> l3_tasks;
+    struct H2DItem { uint8_t * dst; const uint8_t * src; size_t nbytes; };
+    std::vector<H2DItem> l3_copies;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t ring_idx = 0;
+    for (size_t i = 0; i < n_experts; ++i) {
+        const int32_t eid = expert_ids[i];
+        uint8_t * p1 = (eid >= 0 && eid < excl_n_experts_) ? l1_row[(size_t) eid] : nullptr;
+        if (p1) {
+            ++stats_.l1_hits;
+            out_ptrs[i].gate = p1;
+            out_ptrs[i].up   = p1 + off1;
+            out_ptrs[i].down = p1 + off2;
+            continue;
+        }
+        uint8_t * dst_ring = ring_base + ring_idx * max_slot_bytes_;
+        ++ring_idx;
+        out_ptrs[i].gate = dst_ring;
+        out_ptrs[i].up   = dst_ring + off1;
+        out_ptrs[i].down = dst_ring + off2;
+
+        uint8_t * p2 = (eid >= 0 && eid < excl_n_experts_) ? l2_row[(size_t) eid] : nullptr;
+        if (p2) {
+            ++stats_.l2_hits;
+            stats_.l2_to_l1_bytes += tot_bytes;
+            (void) hipMemcpyAsync(dst_ring, p2, tot_bytes, hipMemcpyHostToDevice, dma_stream_);
+        } else {
+            ++stats_.l3_misses;
+            stats_.l3_nvme_bytes  += tot_bytes;
+            stats_.l2_to_l1_bytes += tot_bytes;
+            uint8_t * dst_stage = stage_base + (ring_idx - 1) * max_slot_bytes_;
+            const size_t p_offs[3] = { 0, off1, off2 };
+            for (int p = 0; p < 3; ++p) {
+                if (b.exp_bytes[p] > 0) {
+                    l3_tasks.push_back({ 1, layer_id, eid, p, nullptr, dst_stage + p_offs[p], nullptr, b.exp_bytes[p] });
+                }
+            }
+            l3_copies.push_back({ dst_ring, dst_stage, tot_bytes });
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    stats_.l2_dma_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    if (!l3_tasks.empty()) {
+        const auto tl0 = std::chrono::steady_clock::now();
+        dispatch_io_tasks(l3_tasks);
+        stats_.l3_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
+        for (const auto & cp : l3_copies) {
+            (void) hipMemcpyAsync(cp.dst, cp.src, cp.nbytes, hipMemcpyHostToDevice, dma_stream_);
+        }
+    }
+    (void) hipEventRecord(bank_event_[bank], dma_stream_);
+    bank_busy_[bank] = true;
+    return bank;
+}
+
+void MoEExpertCache::wait_prefetched_exclusive(int bank, hipStream_t compute_stream) {
+    if (bank < 0 || bank > 1) return;
+    (void) hipSetDevice(device_id_);
+    if (compute_stream) {
+        (void) hipStreamWaitEvent(compute_stream, bank_event_[bank], 0);
+    } else {
+        (void) hipEventSynchronize(bank_event_[bank]);
+        bank_busy_[bank] = false;
+    }
+}
+
+void MoEExpertCache::release_prefetched_exclusive(int bank, hipStream_t compute_stream) {
+    if (bank < 0 || bank > 1 || !compute_stream) return;
+    (void) hipSetDevice(device_id_);
+    (void) hipEventRecord(ring_comp_ev_[bank], compute_stream);
+    ring_comp_armed_[bank] = true;
+    last_ring_bank_ = -1;
 }
 
 bool MoEExpertCache::lookup_l1_exclusive(int layer_id,

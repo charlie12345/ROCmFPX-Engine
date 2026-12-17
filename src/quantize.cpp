@@ -753,26 +753,35 @@ TensorType parse_quant_type(const std::string & s, bool & is_copy, int & hybrid_
     std::string u = s;
     for (char & c : u) c = (char) std::toupper((unsigned char) c);
     if (u == "COPY" || u == "REPACK" || u == "AUTO") { is_copy = true; return TensorType::UNKNOWN; }
-    if (u == "HYBRID_I4_E8" || u == "HYBRID-I4-E8" || u == "HYBRID_E8_I4" || u == "I4_E8") {
-        hybrid_mode = 1;
-        return TensorType::Q4_0_ROCMI4;
-    }
-    if (u == "ROCME8_MOE" || u == "ROCME8-MOE" || u == "HYBRID_E8_ALL" || u == "E8_MOE") {
-        hybrid_mode = 2;
-        return TensorType::Q4_0_ROCMI4;
-    }
-    if (u == "DS41_TRELLIS" || u == "DS41-TRELLIS" || u == "DS41_T172" || u == "ROCMFPX_T172") {
+    // Canonical Standardized ROCmFPX Quant Tiers (FPX-1.8, FPX-2, FPX-3, FPX-4, FPX-4-HQ, FPX-6, FPX-8)
+    // plus full backward-compatible legacy & raw-codec aliases:
+    if (u == "FPX-1.8" || u == "FPX_1.8" || u == "FPX18" || u == "FPX-1.85" ||
+        u == "DS41_TRELLIS" || u == "DS41-TRELLIS" || u == "DS41_T172" || u == "ROCMFPX_T172" || u == "T172") {
         hybrid_mode = 3;
         return TensorType::Q1_5_ROCMFPX;
     }
-    if (u == "Q4_0_ROCMI4" || u == "ROCMI4" || u == "Q4_I4") return TensorType::Q4_0_ROCMI4;
+    if (u == "FPX-2" || u == "FPX_2" || u == "FPX2" ||
+        u == "ROCME8_MOE" || u == "ROCME8-MOE" || u == "HYBRID_E8_ALL" || u == "E8_MOE") {
+        hybrid_mode = 2;
+        return TensorType::Q4_0_ROCMI4;
+    }
+    if (u == "FPX-3" || u == "FPX_3" || u == "FPX3" ||
+        u == "HYBRID_I4_E8" || u == "HYBRID-I4-E8" || u == "HYBRID_E8_I4" || u == "I4_E8") {
+        hybrid_mode = 1;
+        return TensorType::Q4_0_ROCMI4;
+    }
+    if (u == "FPX-4" || u == "FPX_4" || u == "FPX4" ||
+        u == "Q4_0_ROCMI4" || u == "ROCMI4" || u == "Q4_I4") return TensorType::Q4_0_ROCMI4;
+    if (u == "FPX-4-HQ" || u == "FPX_4_HQ" || u == "FPX4-HQ" || u == "FPX4HQ" ||
+        u == "Q4_T_ROCMFPX" || u == "Q4_T" || u == "TRELLIS4") return TensorType::Q4_T_ROCMFPX;
+    if (u == "FPX-6" || u == "FPX_6" || u == "FPX6" ||
+        u == "Q6_0_ROCMFPX" || u == "ROCMFP6" || u == "Q6_FP6") return TensorType::Q6_0_ROCMFPX;
+    if (u == "FPX-8" || u == "FPX_8" || u == "FPX8" || u == "Q8_0") return TensorType::Q8_0;
+    // Raw low-level codec names (kept for advanced / research usage):
     if (u == "Q2_0_ROCME8" || u == "ROCME8" || u == "Q2_E8") return TensorType::Q2_0_ROCME8;
-    if (u == "Q6_0_ROCMFPX" || u == "ROCMFP6" || u == "Q6_FP6") return TensorType::Q6_0_ROCMFPX;
-    if (u == "Q4_T_ROCMFPX" || u == "Q4_T" || u == "TRELLIS4") return TensorType::Q4_T_ROCMFPX;
     if (u == "Q3_T_ROCMFPX" || u == "Q3_T" || u == "TRELLIS3") return TensorType::Q3_T_ROCMFPX;
     if (u == "Q2_T_ROCMFPX" || u == "Q2_T" || u == "TRELLIS2") return TensorType::Q2_T_ROCMFPX;
     if (u == "Q1_5_ROCMFPX" || u == "Q1_5" || u == "TRELLIS15") return TensorType::Q1_5_ROCMFPX;
-    if (u == "Q8_0") return TensorType::Q8_0;
     return TensorType::UNKNOWN;
 }
 
@@ -807,10 +816,20 @@ void print_usage() {
         "rocmfpx-quantize - Native Pre-Swizzled ROCmFPX .safetensors Quantizer & Repacker (MIT)\n"
         "Usage:\n"
         "  rocmfpx-quantize -i <input.gguf|input.safetensors|hf_dir> -o <out.safetensors> [options]\n"
+        "Standard ROCmFPX Quant Tiers (-t / --type):\n"
+        "  FPX-1.8                 ~1.85 bpw | Frontier 400B-600B+ MoEs (Trellis Q1_5/Q2_T MoE + Q6_0 trunk)\n"
+        "  FPX-2                   ~2.50 bpw | Large MoEs (E8-lattice Q2_0_ROCME8 MoE + Q4_0_ROCMI4 trunk + Q8_0 core)\n"
+        "  FPX-3                   ~3.05 bpw | High-throughput balanced (Q2_0_ROCME8 gate/up + Q4_0_ROCMI4 down/trunk)\n"
+        "  FPX-4                   ~4.25 bpw | Everyday sweet spot: max speed native AMD INT4 (Q4_0_ROCMI4 + Q8_0 core)\n"
+        "  FPX-4-HQ                ~4.30 bpw | Near-lossless 4-bit ROCmTrellis codebook (Q4_T_ROCMFPX + Q8_0 core)\n"
+        "  FPX-6                   ~6.25 bpw | High-precision branchless SWAR 6-bit (Q6_0_ROCMFPX + Q8_0 core)\n"
+        "  FPX-8                   ~8.50 bpw | Near-lossless reference / drafters (Q8_0 pre-swizzled)\n"
+        "  copy                    Lossless repack (GGUF/HF -> pre-swizzled AMD_TILE16_SWIZ .safetensors)\n"
+        "  (Legacy/raw codec aliases also accepted: DS41_TRELLIS, ROCME8_MOE, HYBRID_I4_E8, Q4_0_ROCMI4, Q4_T_ROCMFPX, Q3_T_ROCMFPX, Q2_T_ROCMFPX, Q1_5_ROCMFPX, Q2_0_ROCME8, Q6_0_ROCMFPX, Q8_0)\n"
         "Options:\n"
         "  -i, --input <path>      Input GGUF, .safetensors file, or Hugging Face model directory\n"
         "  -o, --output <path>     Output pre-swizzled ROCmFPX .safetensors file\n"
-        "  -t, --type <fmt>        copy | DS41_TRELLIS | HYBRID_I4_E8 | Q4_0_ROCMI4 | Q2_0_ROCME8 | Q6_0_ROCMFPX | Q4_T_ROCMFPX | Q3_T_ROCMFPX | Q2_T_ROCMFPX | Q1_5_ROCMFPX | Q8_0\n"
+        "  -t, --type <tier|fmt>   Standard tier (FPX-1.8..FPX-8, copy) or raw codec alias\n"
         "  --ple <path>            Attach external GGUF PLE/Engram shard (allows skipping missing split PLE shard)\n"
         "  --skip-ple              Do not emit per_layer_token_embd.weight in output (reuse external --ple shard)\n"
         "  --imatrix <path>        Optional FPXI0001 calibration importance matrix for Hessian-weighted GPU Viterbi\n"
@@ -1327,9 +1346,9 @@ int main(int argc, char ** argv) {
 
     auto t_start = std::chrono::steady_clock::now();
     const char * mode_lbl = copy_mode ? "repack"
-                          : (hybrid_mode == 1 ? "HYBRID_I4_E8"
-                          : (hybrid_mode == 2 ? "ROCME8_MOE"
-                          : (hybrid_mode == 3 ? "DS41_TRELLIS"
+                          : (hybrid_mode == 1 ? "FPX-3 (HYBRID_I4_E8)"
+                          : (hybrid_mode == 2 ? "FPX-2 (ROCME8_MOE)"
+                          : (hybrid_mode == 3 ? "FPX-1.8 (DS41_TRELLIS)"
                                               : get_type_traits(req_type).name)));
     if (json_progress) {
         std::printf("{\"event\":\"start\",\"total_tensors\":%zu,\"total_bytes\":%llu,\"mode\":\"%s\",\"preswizzle\":%s,\"hadamard\":%d,\"gpu\":%d}\n",
