@@ -37,9 +37,10 @@ struct ThinkGuardConfig {
     int   think_budget_tokens   = 0;     // Optional hard limit on tokens emitted inside <think> (0 = unlimited)
     int   answer_tail_tokens    = 256;   // Reserve final N tokens of max_new_tokens for the final answer (0 = disabled)
 
-    std::vector<int32_t> think_start_ids; // Exact token sequence entering <think> (e.g. <think>)
-    std::vector<int32_t> think_end_ids;   // Exact token sequence closing <think> (e.g. </think>)
-    std::vector<int32_t> breaker_ids;     // Structural sequence-breaker token IDs (e.g. \n, :, *, ")
+    std::vector<int32_t> think_start_ids;       // Exact token sequence entering <think> (e.g. <think>)
+    std::vector<int32_t> think_end_ids;         // Exact token sequence closing <think> (e.g. </think>)
+    std::vector<int32_t> think_exit_suffix_ids; // Optional clean paragraph break emitted after forced </think> (e.g. \n\n)
+    std::vector<int32_t> breaker_ids;           // Structural sequence-breaker token IDs (e.g. \n, :, ")
 };
 
 struct ThinkGuardStats {

@@ -2679,6 +2679,9 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
         } else if (!prof.think_end.empty()) {
             tg.think_end_ids = tk.encode(prof.think_end, false);
         }
+        if (!tg.think_end_ids.empty()) {
+            tg.think_exit_suffix_ids = tk.encode("\n\n", false);
+        }
     };
 
     std::printf("ROCmFPX %s listening on http://%s:%d (API: /v1, model='%s', template=%s, ctx=%d, parallel=%d, spec=%s, think_guard=%s, webui=%s, access=%s)\n",

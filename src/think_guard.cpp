@@ -79,8 +79,9 @@ int ThinkLoopGuard::max_spec_draft_k(int total_generated) const {
     }
     const int tail_res = effective_tail_reserve();
     if (tail_res > 0) {
-        // Reserve tail_res tokens AFTER the closing tag sequence.
-        const int trigger_at = max_new_tokens_ - tail_res - (int) cfg_.think_end_ids.size();
+        // Reserve tail_res tokens AFTER the closing tag (+ optional exit suffix) sequence.
+        const int close_len = (int) (cfg_.think_end_ids.size() + cfg_.think_exit_suffix_ids.size());
+        const int trigger_at = max_new_tokens_ - tail_res - close_len;
         const int rem_before_tail = trigger_at - total_generated;
         limit = std::min(limit, std::max(0, rem_before_tail));
     }
@@ -96,7 +97,8 @@ bool ThinkLoopGuard::check_and_arm_exit(int total_generated) {
     bool trigger_tail   = false;
     const int tail_res  = effective_tail_reserve();
     if (tail_res > 0) {
-        const int trigger_at = max_new_tokens_ - tail_res - (int) cfg_.think_end_ids.size();
+        const int close_len = (int) (cfg_.think_end_ids.size() + cfg_.think_exit_suffix_ids.size());
+        const int trigger_at = max_new_tokens_ - tail_res - close_len;
         if (total_generated >= trigger_at && total_generated < max_new_tokens_) {
             trigger_tail = true;
         }
@@ -105,6 +107,7 @@ bool ThinkLoopGuard::check_and_arm_exit(int total_generated) {
     if (!trigger_loop && !trigger_budget && !trigger_tail) return false;
 
     forced_queue_ = cfg_.think_end_ids;
+    forced_queue_.insert(forced_queue_.end(), cfg_.think_exit_suffix_ids.begin(), cfg_.think_exit_suffix_ids.end());
     force_cursor_ = 0;
     if (trigger_loop)        ++stats_.loop_forced_exits;
     else if (trigger_budget) ++stats_.budget_forced_exits;
@@ -286,8 +289,9 @@ std::vector<int32_t> ThinkLoopGuard::default_breaker_ids(int vocab_size,
     for (int32_t id = 0; id < vocab_size; ++id) {
         const std::string s = decode_fn(id);
         if (s.empty() || s.size() > 2) continue;
-        // Standard structural sequence breakers: newline, double-newline, colon, quote, asterisk.
-        if (s == "\n" || s == "\n\n" || s == "\r\n" || s == ":" || s == "\"" || s == "*" || s == ":\n") {
+        // Standard structural sequence breakers: newline, double-newline, colon, quote.
+        // Intentionally exclude bare "*" so repeating math loops (e.g. "3*7*? 3*7*?") are still caught by DRY.
+        if (s == "\n" || s == "\n\n" || s == "\r\n" || s == ":" || s == "\"" || s == ":\n") {
             out.push_back(id);
         }
     }

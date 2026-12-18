@@ -6441,6 +6441,24 @@ bool test_think_loop_guard() {
         const bool tiny_ok = !g3.check_and_arm_exit(10) && (g3.max_spec_draft_k(10) > 1000);
         ok &= tiny_ok;
 
+        // Forced exit suffix (\n\n) drains cleanly after </think> and bare "*" is excluded from default breakers
+        ThinkGuardConfig cfg_suf = cfg;
+        cfg_suf.think_exit_suffix_ids = { 777 };
+        ThinkLoopGuard g5;
+        g5.init(cfg_suf, 200); // trigger_at = 200 - 64 - 2 = 134
+        ok &= (g5.max_spec_draft_k(130) == 4);
+        ok &= g5.check_and_arm_exit(134);
+        const int32_t ft1 = g5.pop_forced_token();
+        const int32_t ft2 = g5.pop_forced_token();
+        ok &= (ft1 == TOK_THINK_END && ft2 == 777 && !g5.has_forced_token());
+        auto brk = ThinkLoopGuard::default_breaker_ids(4, [](int32_t id) -> std::string {
+            if (id == 0) return "\n";
+            if (id == 1) return "*";
+            if (id == 2) return ":";
+            return "a";
+        });
+        ok &= (brk.size() == 2 && brk[0] == 0 && brk[1] == 2);
+
         // Never penalize </think> even if </think> followed a matching prefix
         ThinkLoopGuard g4;
         cfg.span_aware_think_only = true;

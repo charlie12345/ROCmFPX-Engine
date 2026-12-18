@@ -1956,13 +1956,13 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                 (dl.exp_gate_type == TensorType::Q1_5_ROCMFPX || dl.exp_gate_type == TensorType::Q2_T_ROCMFPX) &&
                 (dl.exp_down_type == TensorType::Q1_5_ROCMFPX || dl.exp_down_type == TensorType::Q2_T_ROCMFPX);
 
-            // Wave 11J Zero-Copy PCIe Gen5 L2 Decode Mode:
-            //   ROCMFPX_DS41_ZC_L2=2 : ALL registered L2 experts read directly over PCIe Gen5 (0 DMA, 1 launch/layer!)
-            //   ROCMFPX_DS41_ZC_L2=1 : Registered L2 experts with cnt <= 2 go Zero-Copy; cnt >= 3 use 94 GB/s H2D!
-            //   ROCMFPX_DS41_ZC_L2=0 : Split L1 + 94 GB/s registered H2D Pass 2 (no Zero-Copy kernel reads)
+            // Wave 11J Pinned PCIe Gen5 L2 Decode Mode:
+            //   ROCMFPX_DS41_ZC_L2=0 (default): Overlapped L1 compute + 94.2 GB/s hardware SDMA hipMemcpyAsync -> GDDR6 ring!
+            //   ROCMFPX_DS41_ZC_L2=1 : Registered L2 experts with cnt <= 2 go shader Zero-Copy; cnt >= 3 use SDMA H2D
+            //   ROCMFPX_DS41_ZC_L2=2 : ALL registered L2 experts read directly via shader Zero-Copy over PCIe Gen5
             static const int zc_mode = []() {
                 if (const char * e = std::getenv("ROCMFPX_DS41_ZC_L2")) return std::atoi(e);
-                return 2;
+                return 0;
             }();
 
             auto dispatch_dedup_trellis = [&](int pass_idx, const int32_t * eids, const int * ent_idxs,
@@ -2001,9 +2001,9 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                                                          reuse_q8_flag, /*accumulate_y=*/true, cfg.swiglu_limit);
             };
 
-            // Use unified deduplicated + overlapped L1/L2 path for ALL Trellis swizzled layers (even when L2 is unpinned!):
-            // Registered layers get 94 GB/s Zero-Copy; unpinned layers get deduplicated overlapped DMA on dma_stream_!
-            if (is_trellis_swiz && zc_mode > 0) {
+            // Use unified deduplicated + overlapped L1/L2 path for ALL Trellis swizzled layers:
+            // Registered layers get 94.2 GB/s hardware SDMA H2D overlapped with L1 compute (or optional shader ZC)!
+            if (is_trellis_swiz) {
                 MoEExpertPtrs tier_ptrs[96];
                 uint8_t       tiers[96];
                 dr.moe_cache->lookup_l1_or_zc_exclusive(il, local_eids, (size_t) n_loc, tier_ptrs, tiers);
@@ -2023,7 +2023,7 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                 MoEExpertPtrs fast_ptrs[96];
                 int n_fast = 0, n_miss = 0;
                 for (int k = 0; k < n_loc; ++k) {
-                    const bool go_fast = (tiers[k] == 1) || (tiers[k] == 2 && (zc_mode >= 2 || eid_cnt[k] <= 2));
+                    const bool go_fast = (tiers[k] == 1) || (zc_mode > 0 && tiers[k] == 2 && (zc_mode >= 2 || eid_cnt[k] <= 2));
                     if (go_fast) {
                         fast_eids[n_fast] = local_eids[k];
                         fast_ent[n_fast]  = local_entry_idx[k];
