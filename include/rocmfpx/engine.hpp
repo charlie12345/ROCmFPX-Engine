@@ -683,6 +683,8 @@ public:
     }
     bool has_ds41_dspark() const;
     bool is_deepseek41() const { return ds41_ != nullptr; }
+    // Idle/post-response L1 hot-expert promotion (runs outside client TTFT & streaming ITL windows).
+    size_t rebalance_ds41_hot_experts(int max_swaps_per_layer = 8, uint64_t min_steps_interval = 64);
     bool dflash2_inject_context(int pos_start, int n_new, int skip_head = 0);
     bool mtp_forward_batch(const int32_t * token_ids, const float * d_h_seq, int n_tokens, int pos,
                            bool compute_logits, int32_t * out_top2_id = nullptr, float * out_top2_val = nullptr,
@@ -834,9 +836,15 @@ private:
                                   bool compute_all_logits, bool skip_argmax_sync);
     void ds41_set_verify_mode(bool on);
     bool ds41_commit_verify(int pos_start, int n_accepted_total);
+    bool ds41_dspark_run_layers(int32_t anchor_tok, int pos_anchor);
     bool ds41_dspark_draft(int32_t anchor_tok, int pos_anchor,
                            std::vector<int32_t> & out_tokens,
                            std::vector<float> & out_probs);
+    bool ds41_dspark_draft_stochastic(int32_t anchor_tok, int pos_anchor,
+                                      const SamplingParams & sp,
+                                      std::mt19937_64 & rng,
+                                      std::vector<int32_t> & out_tokens,
+                                      std::vector<std::vector<SampleCand>> & out_dists);
     void ds41_dspark_inject(int pos_start, int n_tokens, int feats_row_off = 0);
     void save_ds41_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens, bool save_kv);
     bool restore_ds41_prefix_checkpoint(int slot, bool need_kv_restore);

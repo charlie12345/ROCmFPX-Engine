@@ -61,6 +61,39 @@ void launch_ds41_hc_post(const float * sub_out,
                          int T, int D, int hc,
                          hipStream_t stream);
 
+// 4b. Wave 11L: Lightweight 2-in-1 Fused mHC (hc_post + hc_pre_rmsnorm) for Prefill T >= 32, hc == 4, D <= 5120!
+//     Eliminates hc_pre_rmsnorm's entire 640 MiB d_h_hc read with ~50 VGPRs & 0 B spills!
+void launch_ds41_hc_post_pre_rmsnorm(const float * sub_out,
+                                     float * h_hc,
+                                     const float * post_in,
+                                     const float * comb_in,
+                                     const float * pre_in,
+                                     const float * norm_w,
+                                     float * out_norm,
+                                     int T, int D, int hc,
+                                     float norm_eps,
+                                     hipStream_t stream);
+
+// 4c. Wave 11L: 3-in-1 Fused mHC (hc_post + hc_mixes_sinkhorn + hc_pre_rmsnorm) for Prefill T >= 32, hc == 4, D <= 8192!
+//     Reads d_h_hc ONCE instead of 3x (-44% HBM traffic, 3 launches -> 1 launch, 100% alias-safe on post/comb/h_hc!).
+void launch_ds41_hc_post_mix_pre_rmsnorm(const float * sub_out,
+                                         float * h_hc,
+                                         const float * post_in,
+                                         const float * comb_in,
+                                         const float * pre_in,
+                                         const float * hc_fn,
+                                         const float * hc_scale,
+                                         const float * hc_base,
+                                         const float * norm_w,
+                                         float * out_pre,
+                                         float * out_post,
+                                         float * out_comb,
+                                         float * out_norm,
+                                         int T, int D, int hc,
+                                         int sinkhorn_iters,
+                                         float norm_eps, float hc_eps,
+                                         hipStream_t stream);
+
 // 5. Capture hc-stream mean h.mean(dim=hc) into DSpark feature buffer d_feats[t, slot*D .. (slot+1)*D).
 void launch_ds41_hc_mean_capture(const float * h_in,
                                  float * d_feats,
@@ -78,7 +111,8 @@ void launch_ds41_engram_gate_add(float * h_hc,
                                  const float * gate_w,
                                  int T, int D, int hc,
                                  float eps,
-                                 hipStream_t stream);
+                                 hipStream_t stream,
+                                 bool slice_major = false);
 
 // 7. Interleaved adjacent-pair RoPE on the LAST rope_dim elements of X [T, n_head, head_dim].
 //    Position for token t is pos_start + t * pos_stride.
@@ -119,6 +153,12 @@ void launch_ds41_kv_ring_store(const float * kv_f32,
                                uint16_t * ring_f16,
                                int T, int D, int start_pos, int window_size,
                                hipStream_t stream);
+
+// 10b. Wave 11L: Single-launch multi-layer KV ring commit for speculative verify (40 launches -> 1!).
+void launch_ds41_kv_ring_store_batched(const float * const * kv_f32_ptrs,
+                                       uint16_t * const * ring_f16_ptrs,
+                                       int n_layers, int T, int D, int start_pos, int window_size,
+                                       hipStream_t stream);
 
 void launch_ds41_f32_to_f16_store(const float * src_f32,
                                   uint16_t * dst_f16,
@@ -188,7 +228,10 @@ void launch_ds41_sparse_swa_attn(const float * q_f32,
                                  float softmax_scale,
                                  bool is_dspark_draft, int ring_end_pos,
                                  hipStream_t stream,
-                                 const uint16_t * cur_kv_f16 = nullptr);
+                                 const uint16_t * cur_kv_f16 = nullptr,
+                                 int group_heads = 0,
+                                 float * splitkv_scratch = nullptr,
+                                 size_t splitkv_scratch_bytes = 0);
 
 // 15. DeepSeek-V4.1 Router: sqrt(softplus(logits)) + exp_probs_b selection bias -> unbiased Top-K renorm * scale.
 void launch_ds41_router_sqrtsoftplus(const float * logits,
@@ -255,6 +298,21 @@ void launch_ds41_p2p_allreduce_f32(float * local_buf,
                                    int count, int slot, uint32_t epoch,
                                    hipStream_t stream);
 
+// 20b. Wave 11L: Direct PCIe P2P 2-GPU BF16-Wire AllReduce (2x lower PCIe traffic, symmetric bit-exact bf16(a)+bf16(b)).
+void launch_ds41_p2p_allreduce_bf16(float * local_buf,
+                                    uint16_t * peer_recv_bf16,
+                                    const uint16_t * local_recv_bf16,
+                                    uint32_t * peer_sig,
+                                    uint32_t * local_sig,
+                                    int count, int slot, uint32_t epoch,
+                                    hipStream_t stream);
+
+// 20c. Wave 11L: GPU Q5_K Engram row dequantizer (176 B -> 256 FP32 per row, eliminates CPU Q5_K dequant & 5.8x H2D!).
+void launch_ds41_dequant_q5k_rows_f32(const uint8_t * raw_q5k,
+                                      float * out_f32,
+                                      int n_rows,
+                                      hipStream_t stream);
+
 // 21. Wave 11D: Tile-16 Preswizzled Pointer-Table Fused ROCmTrellis MoE (Q1_5_ROCMFPX & Q2_T_ROCMFPX)!
 //     0 LUTs, 100% coalesced 64B Wave32 loads, nullptr EP=2 skip, exact clamped SwiGLU, 0 B spills!
 bool launch_ds41_trellis_moe_ptrs_gpu(struct KernelContext & kctx,
@@ -302,5 +360,55 @@ bool launch_ds41_trellis_moe_dedup_gpu(struct KernelContext & kctx,
                                        bool reuse_q8,
                                        bool accumulate_y,
                                        float swiglu_limit);
+
+// 23. Wave 11L: L3-Resident Dequant-Once Zero-Atomic Batched Trellis->FP8 WMMA Prefill MoE (gfx1200/gfx1201)!
+//     Unpacks B_sub (<= 6, default 4 -> 45 MiB <= 64 MiB R9700 Infinity Cache) experts ONCE per expert
+//     into L3-hot W_fp8_pool, runs fully software-pipelined BM=64,BN=128,BK=64 FP8 WMMA with fused
+//     ClampedSwiGLU, and performs zero-atomic coalesced float4 scatter-reduce from L3-hot Y_pair!
+struct Ds41PfSubBatch {
+    const void * w[6];       // AMD_TILE16_SWIZ Q1_5 or Q2_T pointers for up to 6 experts
+    int32_t      pair_off[6];
+    int32_t      h_off[6];
+    int32_t      m_e[6];
+    int          n_exp;
+};
+
+struct Ds41PfSubTiles {
+    int16_t exp_idx[64];
+    int16_t n0[64];
+    int     n_tiles;
+};
+
+void launch_ds41_quant_f32_to_fp8_perrow(const float * X_f32,
+                                         uint32_t * X_fp8,
+                                         float * X_sc,
+                                         int64_t N, int64_t K,
+                                         hipStream_t stream);
+
+bool launch_ds41_trellis_moe_prefill_l3_fp8(TensorType gate_up_type,
+                                            TensorType down_type,
+                                            const Ds41PfSubBatch & sb_gate,
+                                            const Ds41PfSubBatch & sb_up,
+                                            const Ds41PfSubBatch & sb_down,
+                                            const Ds41PfSubTiles & tiles,
+                                            int total_sub_pairs,
+                                            const int32_t * d_pf_tids,
+                                            const float * d_pf_wts,
+                                            const uint32_t * X_norm_fp8,
+                                            const float * X_norm_sc,
+                                            uint32_t * W_fp8_pool,
+                                            float * H_f32,
+                                            uint32_t * H_fp8,
+                                            float * H_sc,
+                                            float * Y_pair,
+                                            const int32_t * d_act_tok,
+                                            const int32_t * d_act_rows,
+                                            const uint8_t * d_act_cnt,
+                                            int n_act_toks,
+                                            float * Y_f32,
+                                            int d_model,
+                                            int d_ff,
+                                            float swiglu_limit,
+                                            hipStream_t stream);
 
 } // namespace rocmfpx

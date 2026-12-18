@@ -1,6 +1,7 @@
 #pragma once
 
 #include "kernels.hpp"
+#include "kernels_ds41.hpp"
 #include "types.hpp"
 
 #include <hip/hip_runtime.h>
@@ -67,5 +68,24 @@ bool launch_ggml_moe_experts_ptrs_gpu(KernelContext & kctx,
                                       bool accumulate_y,
                                       bool use_geglu,
                                       float swiglu_limit);
+
+// Wave 11L: Active-Expert Deduplicated Parallel-U GGML MoE for T=1..16 (UD-IQ1_S / IQ2 / IQ3 / MXFP4 / K-Quants)!
+// Reuses LUT/weight loads across speculative tokens hitting the same expert, skips nullptr slots, 0 atomics, 0 B spills!
+bool launch_ggml_moe_dedup_gpu(KernelContext & kctx,
+                               TensorType gate_up_type,
+                               TensorType down_type,
+                               const Ds41MoeUniqDesc * uniq_descs_dev,
+                               int n_uniq,
+                               const float * X_f32,
+                               float * Y_f32,
+                               int64_t n_tokens,
+                               int d_model,
+                               int d_ff,
+                               int n_expert_used,
+                               hipStream_t stream,
+                               bool reuse_q8,
+                               bool accumulate_y,
+                               bool use_geglu,
+                               float swiglu_limit);
 
 } // namespace rocmfpx

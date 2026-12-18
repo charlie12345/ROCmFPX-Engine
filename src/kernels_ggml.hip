@@ -1967,4 +1967,368 @@ bool launch_ggml_moe_experts_ptrs_gpu(KernelContext & kctx,
     return true;
 }
 
+// =============================================================================
+// Wave 11L: Active-Expert Deduplicated Parallel-U GGML MoE (T=1..16, 0 B spills!)
+// =============================================================================
+
+namespace {
+
+template <TensorType TT>
+__device__ __forceinline__ void dev_dot_sub32_raw_quad(const uint8_t * blk, int ib,
+                                                       const int32_t * xq0, float xd0,
+                                                       const int32_t * xq1, float xd1,
+                                                       const int32_t * xq2, float xd2,
+                                                       const int32_t * xq3, float xd3,
+                                                       int c_cnt,
+                                                       float & acc0, float & acc1,
+                                                       float & acc2, float & acc3) {
+    if constexpr (TT == TensorType::IQ1_S) {
+        // Load IQ1_S block header & 4x 64-bit codebook entries ONCE and dot against up to 4 tokens!
+        const float d = dev_fp16_to_f32(dev_ld_u16(blk));
+        const uint16_t qh = dev_ld_u16(blk + 34 + 2 * ib);
+        const float dl = d * (float) (2 * ((qh >> 12) & 7u) + 1);
+        const float delta = (qh & 0x8000u) ? -k_ggml_iq1_delta : k_ggml_iq1_delta;
+        const uint8_t * qs = blk + 2 + 4 * ib;
+        int aq0 = 0, sx0 = 0, aq1 = 0, sx1 = 0, aq2 = 0, sx2 = 0, aq3 = 0, sx3 = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = (uint32_t) qs[l] | (((uint32_t) (qh >> (3 * l)) & 7u) << 8);
+            const uint64_t g = c_iq1s_grid[idx];
+            const int g0 = (int) (uint32_t) (g & 0xFFFFFFFFu);
+            const int g1 = (int) (uint32_t) (g >> 32);
+            const int32_t x0a = xq0[2 * l + 0], x0b = xq0[2 * l + 1];
+            aq0 = dev_sdot4(g0, x0a, aq0); aq0 = dev_sdot4(g1, x0b, aq0);
+            sx0 = dev_sdot4(0x01010101, x0a, sx0); sx0 = dev_sdot4(0x01010101, x0b, sx0);
+            if (c_cnt > 1) {
+                const int32_t x1a = xq1[2 * l + 0], x1b = xq1[2 * l + 1];
+                aq1 = dev_sdot4(g0, x1a, aq1); aq1 = dev_sdot4(g1, x1b, aq1);
+                sx1 = dev_sdot4(0x01010101, x1a, sx1); sx1 = dev_sdot4(0x01010101, x1b, sx1);
+            }
+            if (c_cnt > 2) {
+                const int32_t x2a = xq2[2 * l + 0], x2b = xq2[2 * l + 1];
+                aq2 = dev_sdot4(g0, x2a, aq2); aq2 = dev_sdot4(g1, x2b, aq2);
+                sx2 = dev_sdot4(0x01010101, x2a, sx2); sx2 = dev_sdot4(0x01010101, x2b, sx2);
+            }
+            if (c_cnt > 3) {
+                const int32_t x3a = xq3[2 * l + 0], x3b = xq3[2 * l + 1];
+                aq3 = dev_sdot4(g0, x3a, aq3); aq3 = dev_sdot4(g1, x3b, aq3);
+                sx3 = dev_sdot4(0x01010101, x3a, sx3); sx3 = dev_sdot4(0x01010101, x3b, sx3);
+            }
+        }
+        acc0 += xd0 * dl * ((float) aq0 + delta * (float) sx0);
+        if (c_cnt > 1) acc1 += xd1 * dl * ((float) aq1 + delta * (float) sx1);
+        if (c_cnt > 2) acc2 += xd2 * dl * ((float) aq2 + delta * (float) sx2);
+        if (c_cnt > 3) acc3 += xd3 * dl * ((float) aq3 + delta * (float) sx3);
+    } else if constexpr (TT == TensorType::IQ2_XXS) {
+        const float d = dev_fp16_to_f32(dev_ld_u16(blk));
+        const uint32_t aux0 = dev_ld_u32(blk + 2 + ib * 8);
+        const uint32_t aux1 = dev_ld_u32(blk + 6 + ib * 8);
+        const float dl = d * (0.5f + (float) (aux1 >> 28)) * 0.25f;
+        int a0_s = 0, a1_s = 0, a2_s = 0, a3_s = 0;
+#pragma nounroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = c_iq2xxs_grid[(aux0 >> (8 * l)) & 0xFFu];
+            const uint8_t sg = dev_iq2_signs((aux1 >> (7 * l)) & 127u);
+            const int2 w = dev_iq_neg8(g, sg);
+            a0_s = dev_sdot4(w.x, xq0[2 * l + 0], a0_s); a0_s = dev_sdot4(w.y, xq0[2 * l + 1], a0_s);
+            if (c_cnt > 1) { a1_s = dev_sdot4(w.x, xq1[2 * l + 0], a1_s); a1_s = dev_sdot4(w.y, xq1[2 * l + 1], a1_s); }
+            if (c_cnt > 2) { a2_s = dev_sdot4(w.x, xq2[2 * l + 0], a2_s); a2_s = dev_sdot4(w.y, xq2[2 * l + 1], a2_s); }
+            if (c_cnt > 3) { a3_s = dev_sdot4(w.x, xq3[2 * l + 0], a3_s); a3_s = dev_sdot4(w.y, xq3[2 * l + 1], a3_s); }
+        }
+        acc0 += xd0 * dl * (float) a0_s;
+        if (c_cnt > 1) acc1 += xd1 * dl * (float) a1_s;
+        if (c_cnt > 2) acc2 += xd2 * dl * (float) a2_s;
+        if (c_cnt > 3) acc3 += xd3 * dl * (float) a3_s;
+    } else {
+        acc0 += dev_dot_sub32_raw<TT>(blk, ib, xq0, xd0);
+        if (c_cnt > 1) acc1 += dev_dot_sub32_raw<TT>(blk, ib, xq1, xd1);
+        if (c_cnt > 2) acc2 += dev_dot_sub32_raw<TT>(blk, ib, xq2, xd2);
+        if (c_cnt > 3) acc3 += dev_dot_sub32_raw<TT>(blk, ib, xq3, xd3);
+    }
+}
+
+template <TensorType TT>
+__global__ void k_moe_ggml_gate_up_dedup(const Ds41MoeUniqDesc * __restrict__ descs,
+                                         const int32_t * __restrict__ in_qs,
+                                         const float * __restrict__ in_d,
+                                         int32_t * __restrict__ h_qs,
+                                         float * __restrict__ h_d,
+                                         int d_ff, int d_model,
+                                         bool use_geglu, float swiglu_limit) {
+    const int grp32 = (int) blockIdx.x;
+    const int uid   = (int) blockIdx.y;
+    const Ds41MoeUniqDesc & desc = descs[uid];
+    const uint8_t * wg = (const uint8_t *) desc.gate;
+    const uint8_t * wu = (const uint8_t *) desc.up;
+    const int cnt = desc.cnt;
+    if (!wg || !wu || cnt <= 0) return;
+
+    const int nb32 = d_model / 32;
+    const int lane = (int) threadIdx.x;
+    const int wid  = (int) threadIdx.y; // 0..7
+    constexpr size_t BB = ggml_blk_bytes<TT>();
+
+    __shared__ float s_act[4][32];
+    __shared__ int   s_toks[4];
+    __shared__ int   s_ents[4];
+
+    for (int c0 = 0; c0 < cnt; c0 += 4) {
+        const int c_cnt = min(4, cnt - c0);
+        if (wid == 0 && lane < 4) {
+            s_toks[lane] = (lane < c_cnt) ? desc.toks[c0 + lane]    : 0;
+            s_ents[lane] = (lane < c_cnt) ? desc.entries[c0 + lane] : 0;
+        }
+        __syncthreads();
+        const int32_t * xq0 = in_qs + (int64_t) s_toks[0] * nb32 * 8;
+        const float *   xd0 = in_d  + (int64_t) s_toks[0] * nb32;
+        const int32_t * xq1 = in_qs + (int64_t) s_toks[1] * nb32 * 8;
+        const float *   xd1 = in_d  + (int64_t) s_toks[1] * nb32;
+        const int32_t * xq2 = in_qs + (int64_t) s_toks[2] * nb32 * 8;
+        const float *   xd2 = in_d  + (int64_t) s_toks[2] * nb32;
+        const int32_t * xq3 = in_qs + (int64_t) s_toks[3] * nb32 * 8;
+        const float *   xd3 = in_d  + (int64_t) s_toks[3] * nb32;
+
+#pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const int r_loc = pass * 8 + wid;
+            const int row   = grp32 * 32 + r_loc;
+            float gv0 = 0.0f, uv0 = 0.0f, gv1 = 0.0f, uv1 = 0.0f;
+            float gv2 = 0.0f, uv2 = 0.0f, gv3 = 0.0f, uv3 = 0.0f;
+            if constexpr (ggml_is_blk32<TT>()) {
+                const uint8_t * rg = wg + (size_t) row * (size_t) nb32 * BB;
+                const uint8_t * ru = wu + (size_t) row * (size_t) nb32 * BB;
+                for (int bk = lane; bk < nb32; bk += WAVE) {
+                    const uint8_t * bg = rg + (size_t) bk * BB;
+                    const uint8_t * bu = ru + (size_t) bk * BB;
+                    gv0 += dev_dot_blk32<TT, false>(bg, 0, xq0 + bk * 8, xd0[bk]);
+                    uv0 += dev_dot_blk32<TT, false>(bu, 0, xq0 + bk * 8, xd0[bk]);
+                    if (c_cnt > 1) { gv1 += dev_dot_blk32<TT, false>(bg, 0, xq1 + bk * 8, xd1[bk]); uv1 += dev_dot_blk32<TT, false>(bu, 0, xq1 + bk * 8, xd1[bk]); }
+                    if (c_cnt > 2) { gv2 += dev_dot_blk32<TT, false>(bg, 0, xq2 + bk * 8, xd2[bk]); uv2 += dev_dot_blk32<TT, false>(bu, 0, xq2 + bk * 8, xd2[bk]); }
+                    if (c_cnt > 3) { gv3 += dev_dot_blk32<TT, false>(bg, 0, xq3 + bk * 8, xd3[bk]); uv3 += dev_dot_blk32<TT, false>(bu, 0, xq3 + bk * 8, xd3[bk]); }
+                }
+            } else {
+                const int nb   = d_model / 256;
+                const int ib   = lane & 7;
+                const int kgrp = lane >> 3;
+                const uint8_t * rg = wg + (size_t) row * (size_t) nb * BB;
+                const uint8_t * ru = wu + (size_t) row * (size_t) nb * BB;
+                for (int bk = kgrp; bk < nb; bk += 4) {
+                    const int q8i = bk * 8 + ib;
+                    dev_dot_sub32_raw_quad<TT>(rg + (size_t) bk * BB, ib,
+                                               xq0 + q8i * 8, xd0[q8i], xq1 + q8i * 8, xd1[q8i],
+                                               xq2 + q8i * 8, xd2[q8i], xq3 + q8i * 8, xd3[q8i],
+                                               c_cnt, gv0, gv1, gv2, gv3);
+                    dev_dot_sub32_raw_quad<TT>(ru + (size_t) bk * BB, ib,
+                                               xq0 + q8i * 8, xd0[q8i], xq1 + q8i * 8, xd1[q8i],
+                                               xq2 + q8i * 8, xd2[q8i], xq3 + q8i * 8, xd3[q8i],
+                                               c_cnt, uv0, uv1, uv2, uv3);
+                }
+            }
+            gv0 = dev_warp_sum(gv0); uv0 = dev_warp_sum(uv0);
+            if (lane == 0) s_act[0][r_loc] = dev_moe_act(gv0, uv0, use_geglu, swiglu_limit);
+            if (c_cnt > 1) { gv1 = dev_warp_sum(gv1); uv1 = dev_warp_sum(uv1); if (lane == 0) s_act[1][r_loc] = dev_moe_act(gv1, uv1, use_geglu, swiglu_limit); }
+            if (c_cnt > 2) { gv2 = dev_warp_sum(gv2); uv2 = dev_warp_sum(uv2); if (lane == 0) s_act[2][r_loc] = dev_moe_act(gv2, uv2, use_geglu, swiglu_limit); }
+            if (c_cnt > 3) { gv3 = dev_warp_sum(gv3); uv3 = dev_warp_sum(uv3); if (lane == 0) s_act[3][r_loc] = dev_moe_act(gv3, uv3, use_geglu, swiglu_limit); }
+        }
+        __syncthreads();
+
+        if (wid < c_cnt) {
+            const float v = s_act[wid][lane];
+            float amax = fabsf(v);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor(amax, off, WAVE));
+            const float d = amax / 127.0f;
+            const float inv_d = (d > 0.0f) ? (127.0f / amax) : 0.0f;
+            const int32_t q = max(-127, min(127, (int32_t) lrintf(v * inv_d)));
+            const int64_t out_blk = (int64_t) s_ents[wid] * (d_ff / 32) + grp32;
+            if (lane == 0) h_d[out_blk] = d;
+            const int32_t q0 = q & 0xFF;
+            const int32_t q1 = __shfl_down(q0, 1, WAVE);
+            const int32_t q2 = __shfl_down(q0, 2, WAVE);
+            const int32_t q3 = __shfl_down(q0, 3, WAVE);
+            if ((lane & 3) == 0) {
+                h_qs[out_blk * 8 + (lane >> 2)] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+template <TensorType TT>
+__global__ void k_moe_ggml_down_dedup_par(const Ds41MoeUniqDesc * __restrict__ descs,
+                                          const int32_t * __restrict__ h_qs,
+                                          const float * __restrict__ h_d,
+                                          const float * __restrict__ topk_weights,
+                                          float * __restrict__ partial_Y,
+                                          int d_model, int d_ff, int n_tokens) {
+    const int tile = (int) blockIdx.x;
+    const int uid  = (int) blockIdx.y;
+    const int lane = (int) threadIdx.x;
+    const int wid  = (int) threadIdx.y; // 0..7
+    const int nb32 = d_ff / 32;
+    constexpr size_t BB = ggml_blk_bytes<TT>();
+
+    const Ds41MoeUniqDesc & desc = descs[uid];
+    const uint8_t * wd = (const uint8_t *) desc.down;
+    const int cnt = desc.cnt;
+    float * py_u = partial_Y + (int64_t) uid * (int64_t) n_tokens * d_model;
+
+    __shared__ float s_y[16][16];
+    __shared__ int   s_ents[16];
+    __shared__ int   s_toks[16];
+    if (wid == 0 && lane < 16) {
+        s_ents[lane] = (lane < cnt) ? desc.entries[lane] : 0;
+        s_toks[lane] = (lane < cnt) ? desc.toks[lane]    : 0;
+    }
+    if (lane < n_tokens) {
+        s_y[wid][lane]     = 0.0f;
+        s_y[wid + 8][lane] = 0.0f;
+    }
+    __syncthreads();
+
+    if (wd && cnt > 0) {
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int r_loc = pass * 8 + wid;
+            const int row   = tile * 16 + r_loc;
+            if (row >= d_model) continue;
+            for (int c0 = 0; c0 < cnt; c0 += 4) {
+                const int c_cnt = min(4, cnt - c0);
+                const int ent0 = s_ents[c0 + 0];
+                const int ent1 = (c_cnt > 1) ? s_ents[c0 + 1] : ent0;
+                const int ent2 = (c_cnt > 2) ? s_ents[c0 + 2] : ent0;
+                const int ent3 = (c_cnt > 3) ? s_ents[c0 + 3] : ent0;
+                const int32_t * xq0 = h_qs + (int64_t) ent0 * nb32 * 8;
+                const float *   xd0 = h_d  + (int64_t) ent0 * nb32;
+                const int32_t * xq1 = h_qs + (int64_t) ent1 * nb32 * 8;
+                const float *   xd1 = h_d  + (int64_t) ent1 * nb32;
+                const int32_t * xq2 = h_qs + (int64_t) ent2 * nb32 * 8;
+                const float *   xd2 = h_d  + (int64_t) ent2 * nb32;
+                const int32_t * xq3 = h_qs + (int64_t) ent3 * nb32 * 8;
+                const float *   xd3 = h_d  + (int64_t) ent3 * nb32;
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                if constexpr (ggml_is_blk32<TT>()) {
+                    const uint8_t * rd = wd + (size_t) row * (size_t) nb32 * BB;
+                    for (int bk = lane; bk < nb32; bk += WAVE) {
+                        const uint8_t * bd = rd + (size_t) bk * BB;
+                        s0 += dev_dot_blk32<TT, false>(bd, 0, xq0 + bk * 8, xd0[bk]);
+                        if (c_cnt > 1) s1 += dev_dot_blk32<TT, false>(bd, 0, xq1 + bk * 8, xd1[bk]);
+                        if (c_cnt > 2) s2 += dev_dot_blk32<TT, false>(bd, 0, xq2 + bk * 8, xd2[bk]);
+                        if (c_cnt > 3) s3 += dev_dot_blk32<TT, false>(bd, 0, xq3 + bk * 8, xd3[bk]);
+                    }
+                } else {
+                    const int nb   = d_ff / 256;
+                    const int ib   = lane & 7;
+                    const int kgrp = lane >> 3;
+                    const uint8_t * rd = wd + (size_t) row * (size_t) nb * BB;
+                    for (int bk = kgrp; bk < nb; bk += 4) {
+                        const int q8i = bk * 8 + ib;
+                        dev_dot_sub32_raw_quad<TT>(rd + (size_t) bk * BB, ib,
+                                                   xq0 + q8i * 8, xd0[q8i], xq1 + q8i * 8, xd1[q8i],
+                                                   xq2 + q8i * 8, xd2[q8i], xq3 + q8i * 8, xd3[q8i],
+                                                   c_cnt, s0, s1, s2, s3);
+                    }
+                }
+                s0 = dev_warp_sum(s0);
+                if (lane == 0) s_y[r_loc][s_toks[c0 + 0]] += s0 * topk_weights[ent0];
+                if (c_cnt > 1) { s1 = dev_warp_sum(s1); if (lane == 0) s_y[r_loc][s_toks[c0 + 1]] += s1 * topk_weights[ent1]; }
+                if (c_cnt > 2) { s2 = dev_warp_sum(s2); if (lane == 0) s_y[r_loc][s_toks[c0 + 2]] += s2 * topk_weights[ent2]; }
+                if (c_cnt > 3) { s3 = dev_warp_sum(s3); if (lane == 0) s_y[r_loc][s_toks[c0 + 3]] += s3 * topk_weights[ent3]; }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Coalesced write of partial_Y[uid, tk, tile*16 + r]
+    if (lane < 16) {
+        const int row = tile * 16 + lane;
+        if (row < d_model) {
+            for (int tk = wid; tk < n_tokens; tk += 8) {
+                py_u[(int64_t) tk * d_model + row] = s_y[lane][tk];
+            }
+        }
+    }
+}
+
+__global__ void k_ggml_moe_down_reduce(const float * __restrict__ partial_Y,
+                                       float * __restrict__ Y,
+                                       int n_uniq, int n_tokens, int d_model,
+                                       bool accumulate_y) {
+    const int d  = (int) blockIdx.x * blockDim.x + (int) threadIdx.x;
+    const int tk = (int) blockIdx.y;
+    if (d >= d_model || tk >= n_tokens) return;
+    float acc = 0.0f;
+    const size_t stride = (size_t) n_tokens * (size_t) d_model;
+    const size_t off    = (size_t) tk * (size_t) d_model + (size_t) d;
+    for (int u = 0; u < n_uniq; ++u) {
+        acc += partial_Y[(size_t) u * stride + off];
+    }
+    if (accumulate_y) Y[off] += acc;
+    else              Y[off]  = acc;
+}
+
+} // namespace
+
+bool launch_ggml_moe_dedup_gpu(KernelContext & kctx,
+                               TensorType gate_up_type,
+                               TensorType down_type,
+                               const Ds41MoeUniqDesc * uniq_descs_dev,
+                               int n_uniq,
+                               const float * X_f32,
+                               float * Y_f32,
+                               int64_t n_tokens,
+                               int d_model,
+                               int d_ff,
+                               int n_expert_used,
+                               hipStream_t stream,
+                               bool reuse_q8,
+                               bool accumulate_y,
+                               bool use_geglu,
+                               float swiglu_limit) {
+    if (n_uniq <= 0) return true;
+    if (!is_ggml_moe_quant(gate_up_type) || !is_ggml_moe_quant(down_type)) return false;
+    const auto tr_gu = get_type_traits(gate_up_type);
+    const auto tr_dn = get_type_traits(down_type);
+    if (n_tokens <= 0 || n_tokens > 16 || (d_model % tr_gu.block_elems != 0) ||
+        (d_ff % tr_dn.block_elems != 0) || (d_ff % 32 != 0) || (d_model % 16 != 0)) {
+        return false;
+    }
+    if ((size_t) n_tokens * (size_t) d_model > kctx.q8_act_elems) return false;
+    const size_t n_entries = (size_t) n_tokens * (size_t) n_expert_used;
+    if (n_entries * (size_t) d_ff > kctx.moe_inter_gate_elems) return false;
+    const size_t par_f32_elems   = (size_t) n_uniq * (size_t) n_tokens * (size_t) d_model;
+    const size_t staging_f32_cap = kctx.bf16_weight_elems / 2;
+    if (!kctx.bf16_weight_buf || par_f32_elems > staging_f32_cap) return false;
+
+    if (!reuse_q8) {
+        const int64_t nblk = (n_tokens * d_model) / 32;
+        hipLaunchKernelGGL(k_ggml_quant_f32_to_q8, dim3((uint32_t) ((nblk + 3) / 4)), dim3(32, 4), 0, stream,
+                           X_f32, kctx.q8_x_qs, kctx.q8_x_d, nblk);
+    }
+
+    int32_t * h_qs = (int32_t *) kctx.moe_inter_up;
+    float *   h_d  = kctx.moe_inter_out;
+
+    const dim3 grid_gu((uint32_t) (d_ff / 32), (uint32_t) n_uniq);
+    dispatch_ggml_moe_type(gate_up_type, [&](auto tag) {
+        constexpr TensorType TT = decltype(tag)::value;
+        hipLaunchKernelGGL((k_moe_ggml_gate_up_dedup<TT>), grid_gu, dim3(32, 8), 0, stream,
+                           uniq_descs_dev, kctx.q8_x_qs, kctx.q8_x_d,
+                           h_qs, h_d, d_ff, d_model, use_geglu, swiglu_limit);
+    });
+
+    float * partial_Y = (float *) kctx.bf16_weight_buf;
+    const dim3 grid_dn((uint32_t) (d_model / 16), (uint32_t) n_uniq);
+    dispatch_ggml_moe_type(down_type, [&](auto tag) {
+        constexpr TensorType TT = decltype(tag)::value;
+        hipLaunchKernelGGL((k_moe_ggml_down_dedup_par<TT>), grid_dn, dim3(32, 8), 0, stream,
+                           uniq_descs_dev, h_qs, h_d, kctx.moe_topk_weights,
+                           partial_Y, d_model, d_ff, (int) n_tokens);
+    });
+    hipLaunchKernelGGL(k_ggml_moe_down_reduce,
+                       dim3((uint32_t) ((d_model + 255) / 256), (uint32_t) n_tokens), dim3(256), 0, stream,
+                       partial_Y, Y_f32, n_uniq, (int) n_tokens, d_model, accumulate_y);
+    return true;
+}
+
 } // namespace rocmfpx

@@ -693,7 +693,7 @@ bool MoEExpertCache::fetch_experts(int layer_id,
                 if (p2) {
                     ++stats_.l2_hits;
                     stats_.l2_to_l1_bytes += tot_bytes;
-                    // Wave 11C Zero-Copy Direct H2D from pageable DDR5 RAM -> VRAM (85+ GB/s agg across 2x R9700, 0 CPU memcpy!)
+                    // Direct PCIe Gen5 H2D from DDR5 L2 RAM -> VRAM (0 CPU WC staging copy!)
                     l2_copies.push_back({ dst_ring, p2, tot_bytes });
                 } else {
                     ++stats_.l3_misses;
@@ -710,7 +710,7 @@ bool MoEExpertCache::fetch_experts(int layer_id,
                 }
             }
 
-            // 1. Launch direct zero-copy PCIe Gen5 H2D for all L2 RAM hits FIRST (ZERO CPU memcpy, ZERO WC staging!)
+            // 1. Launch direct PCIe Gen5 H2D for all L2 RAM hits FIRST
             if (!l2_copies.empty()) {
                 const auto t0 = std::chrono::steady_clock::now();
                 for (const auto & cp : l2_copies) {
@@ -795,14 +795,17 @@ bool MoEExpertCache::fetch_experts(int layer_id,
         const uint64_t key = make_key(layer_id, eid);
         uint16_t & f = pt.freq[key];
         if (f < 65535u) ++f;
-        batch_keys[key] = 1;
+        auto bk_it = batch_keys.find(key);
+        if (bk_it == batch_keys.end()) {
+            bk_it = batch_keys.emplace(key, (uint8_t) 1).first;
+        }
 
         auto it1 = pt.l1_idx.find(key);
         if (it1 != pt.l1_idx.end()) {
             ++stats_.l1_hits;
             pt.l1_lru.splice(pt.l1_lru.begin(), pt.l1_lru, it1->second);
             resolved_base[i] = pt.vram_base + it1->second->slot * pt.slot_bytes;
-            if (batch_keys[key] == 1) { batch_keys[key] = 2; ++uniq_l1_hits; }
+            if (bk_it->second == 1) { bk_it->second = 2; ++uniq_l1_hits; }
         } else {
             if (miss_pos.find(eid) == miss_pos.end()) {
                 miss_pos[eid] = uniq_miss.size();
@@ -1522,7 +1525,7 @@ size_t MoEExpertCache::rebalance_l1_hot(int max_swaps_per_layer) {
     for (size_t l = 0; l < layers_.size(); ++l) {
         auto & l1_row   = excl_l1_ptr_[l];
         auto & l2_row   = excl_l2_ptr_[l];
-        const auto & fr = excl_freq_[l];
+        auto & fr       = excl_freq_[l];
         l1_cands.clear();
         l2_cands.clear();
         for (int32_t eid = excl_exp_start_; eid < excl_exp_end_; ++eid) {
@@ -1539,8 +1542,9 @@ size_t MoEExpertCache::rebalance_l1_hot(int max_swaps_per_layer) {
                                + ((b.exp_bytes[2] + 63ULL) & ~63ULL);
         const size_t lim = std::min({ (size_t) max_swaps_per_layer, l1_cands.size(), l2_cands.size() });
         for (size_t k = 0; k < lim; ++k) {
-            // Require strictly higher frequency (+2 hysteresis, min freq >= 3) to avoid swapping 1-hit scans!
-            if (l2_cands[k].freq < 3u || l2_cands[k].freq < l1_cands[k].freq + 2u) break;
+            // Require strictly higher frequency (+max(2, 25%) hysteresis, min freq >= 3) to stop churn on hot layers!
+            const uint32_t margin = std::max<uint32_t>(2u, l1_cands[k].freq >> 2u);
+            if (l2_cands[k].freq < 3u || l2_cands[k].freq < l1_cands[k].freq + margin) break;
             const int32_t cold_e = l1_cands[k].eid;
             const int32_t hot_e  = l2_cands[k].eid;
             uint8_t * p_vram = l1_row[(size_t) cold_e];
@@ -1559,6 +1563,10 @@ size_t MoEExpertCache::rebalance_l1_hot(int max_swaps_per_layer) {
             l2_row[(size_t) hot_e]  = nullptr;
             l2_row[(size_t) cold_e] = p_ram;
             ++total_swapped;
+        }
+        // Gentle exponential recency decay (0.75x) so switching workloads (chat -> code -> tool-use) promotes smoothly!
+        for (int32_t eid = excl_exp_start_; eid < excl_exp_end_; ++eid) {
+            fr[(size_t) eid] = (fr[(size_t) eid] * 3u) >> 2u;
         }
     }
     return total_swapped;

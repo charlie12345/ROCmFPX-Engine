@@ -158,6 +158,17 @@ bool launch_linear_pair_t1(KernelContext & kctx,
                            const float * X_f32, float * Y1, float * Y2,
                            bool reuse_q8, hipStream_t stream);
 
+// Wave 11L: Single-launch Batched Grouped GEMM for T=1..16 (e.g. DeepSeek-V4.1 4/8-group w_o_a)!
+// Takes group-major X [G, T, K], quantizes ONCE, computes ALL G groups in 1 kernel launch,
+// and writes DIRECTLY to token-major Y [T, G * M_g] (eliminates G-1 GEMMs, G-1 quantizes, and transpose!).
+bool launch_linear_grouped_t16(KernelContext & kctx,
+                               const DeviceTensor * W_groups,
+                               int n_groups,
+                               const float * X_group_major,
+                               float * Y_token_major,
+                               int64_t n_tokens,
+                               hipStream_t stream);
+
 // 5. Fused SwiGLU MLP / Gate+Up projection:
 //    Out = SiLU(X @ W_gate^T) * (X @ W_up^T)
 void launch_fused_gate_up_silu(KernelContext & kctx,

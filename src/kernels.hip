@@ -13036,6 +13036,100 @@ __global__ void k_wmma_i8_gemm_swiz_k4_t16(const uint8_t * __restrict__ W,
     }
 }
 
+struct GroupedW8 {
+    const uint8_t * ptr[8];
+    float scale[8];
+};
+
+// Wave 11L: Batched Grouped 4-Warp K-Parallel RDNA4 INT8-WMMA GEMM (T=1..16, G<=8)!
+// Grid: (M_g / 16, G), Block: (32, 4). Reads group-major quantized X [G, T, K], writes token-major Y [T, G * M_g]!
+template <int WTYPE>
+__global__ void k_wmma_i8_gemm_swiz_grouped_k4_t16(GroupedW8 gw,
+                                                   const int32_t * __restrict__ x_qs,
+                                                   const float * __restrict__ x_d,
+                                                   float * __restrict__ y,
+                                                   int64_t M_g, int64_t K, int64_t n_tokens, int n_groups) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int64_t n_blocks_k = K / 32;
+    const int64_t q_stride   = K / 4;
+    const int64_t d_stride   = K / 32;
+    const int64_t tile       = (int64_t) blockIdx.x;
+    const int     g          = (int) blockIdx.y;
+    if (g >= n_groups || tile * 16 >= M_g) return;
+    const uint8_t * W        = gw.ptr[g];
+    const float     scale_w  = gw.scale[g];
+    const int     t_loc      = (int) n_tokens;
+    const int     lane       = (int) threadIdx.x;
+    const int     warp       = __builtin_amdgcn_readfirstlane((int) threadIdx.y); // 0..3
+    const int     r          = lane & 15;
+    const int     h          = lane >> 4;
+    const int64_t tok_r      = (r < t_loc) ? ((int64_t) g * n_tokens + r) : -1;
+    constexpr size_t tile_bytes = (WTYPE == 1) ? (16 * 34) : ((WTYPE == 2) ? (16 * 26) : (16 * 17));
+
+    __shared__ float sRed[4][16][17];
+
+    rfp_f32x8 acc = {0,0,0,0,0,0,0,0};
+    const rfp_i32x8 z = {0,0,0,0,0,0,0,0};
+    const uint8_t * tb = W + ((size_t) tile * (size_t) n_blocks_k + (size_t) warp) * tile_bytes;
+
+#pragma unroll 2
+    for (int64_t bk = warp; bk < n_blocks_k; bk += 4) {
+        rfp_i32x2 b_lo, b_hi;
+        float dx;
+        dev_wmma_load_x_direct(x_qs, x_d, tok_r, q_stride, d_stride, bk, h, b_lo, b_hi, dx);
+        if constexpr (WTYPE == 2) {
+            rfp_i32x2 a_lo, a_hi;
+            float dw0_l, dw1_l;
+            dev_rocmfp6_load_wmma(tb, r, h, a_lo, a_hi, dw0_l, dw1_l);
+            rfp_i32x8 p0 = dev_wmma_i8_16x16x16(a_lo, b_lo, z);
+            rfp_i32x8 p1 = dev_wmma_i8_16x16x16(a_hi, b_hi, z);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float dw0 = __shfl(dw0_l, h * 8 + i, WAVE_SIZE);
+                const float dw1 = __shfl(dw1_l, h * 8 + i, WAVE_SIZE);
+                acc[i] = fmaf(dx, fmaf(dw0, (float) p0[i], dw1 * (float) p1[i]), acc[i]);
+            }
+        } else if constexpr (WTYPE == 1) {
+            const uint32_t * q32 = (const uint32_t *) tb;
+            const rfp_i32x2 a_lo = { (int32_t) q32[(h * 2 + 0) * 16 + r], (int32_t) q32[(h * 2 + 1) * 16 + r] };
+            const rfp_i32x2 a_hi = { (int32_t) q32[(4 + h * 2 + 0) * 16 + r], (int32_t) q32[(4 + h * 2 + 1) * 16 + r] };
+            const rfp_i32x8 p = dev_wmma_i8_16x16x16(a_hi, b_hi, dev_wmma_i8_16x16x16(a_lo, b_lo, z));
+            dev_wmma_acc_fp16(tb + 512, h, dx, p, acc);
+        } else {
+            const uint32_t * q32 = (const uint32_t *) tb;
+            const int2 v0 = dev_rocmi4_unpack_nibbles(q32[(h * 2 + 0) * 16 + r]);
+            const int2 v1 = dev_rocmi4_unpack_nibbles(q32[(h * 2 + 1) * 16 + r]);
+            const rfp_i32x2 a_lo = { v0.x, v1.x };
+            const rfp_i32x2 a_hi = { v0.y, v1.y };
+            const rfp_i32x8 p = dev_wmma_i8_16x16x16(a_hi, b_hi, dev_wmma_i8_16x16x16(a_lo, b_lo, z));
+            dev_wmma_acc_ue4m3(tb + 256, h, dx, p, acc);
+        }
+        tb += 4u * tile_bytes;
+    }
+
+    if (r < t_loc) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sRed[warp][r][h * 8 + i] = acc[i];
+    }
+    __syncthreads();
+
+    if (warp == 0 && r < t_loc) {
+        const int64_t row0 = tile * 16 + h * 8;
+        const int64_t M_tot = (int64_t) n_groups * M_g;
+        float * dst = y + (size_t) r * (size_t) M_tot + (size_t) g * (size_t) M_g + row0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (row0 + i < M_g) {
+                const int col = h * 8 + i;
+                dst[i] = ((sRed[0][r][col] + sRed[1][r][col]) + (sRed[2][r][col] + sRed[3][r][col])) * scale_w;
+            }
+        }
+    }
+#else
+    (void) gw; (void) x_qs; (void) x_d; (void) y; (void) M_g; (void) K; (void) n_tokens; (void) n_groups;
+#endif
+}
+
 // Wave 10H: 2-Tile-per-Block 4-Warp K-Parallel RDNA4 INT8-WMMA GEMM for T=2..16 & M=4096..8192!
 // Halves x_qs/x_d L2 traffic (1 load shared across 32 rows), batches both tiles' weight loads in flight, exact CU multiple!
 template <int WTYPE>
@@ -13963,6 +14057,95 @@ __global__ void k_wmma_i8_gemm_q6k_swiz_k4_t32(const uint8_t * __restrict__ W,
     };
     reduce_emit(t_base, t_loc0, acc0);
     if (t_loc1 > 0) reduce_emit(t_base + 16, t_loc1, acc1);
+#endif
+}
+
+// Wave 11L: Batched Grouped Q6_K Swizzled 4-Warp K-Parallel RDNA4 INT8-WMMA GEMM (T=1..16, G<=8)!
+__global__ void k_wmma_i8_gemm_q6k_swiz_grouped_k4_t16(GroupedW8 gw,
+                                                       const int32_t * __restrict__ x_qs,
+                                                       const float * __restrict__ x_d,
+                                                       float * __restrict__ y,
+                                                       int64_t M_g, int64_t K, int64_t n_tokens, int n_groups) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int64_t n_blocks_k = K / 256;
+    const int64_t n_half_k   = n_blocks_k * 2;
+    const int64_t q_stride   = K / 4;
+    const int64_t d_stride   = K / 32;
+    const int64_t tile       = (int64_t) blockIdx.x;
+    const int     g          = (int) blockIdx.y;
+    if (g >= n_groups || tile * 16 >= M_g) return;
+    const uint8_t * W        = gw.ptr[g];
+    const float     scale_w  = gw.scale[g];
+    const int     t_loc      = (int) n_tokens;
+    const int     lane       = (int) threadIdx.x;
+    const int     warp       = __builtin_amdgcn_readfirstlane((int) threadIdx.y); // 0..3
+    const int     r          = lane & 15;
+    const int     h          = lane >> 4;
+    const int     q0         = h * 2;
+    const int64_t tok_r      = (r < t_loc) ? ((int64_t) g * n_tokens + r) : -1;
+
+    __shared__ float sRed[4][16][17];
+    rfp_f32x8 acc = {0,0,0,0,0,0,0,0};
+    const rfp_i32x8 z = {0,0,0,0,0,0,0,0};
+    const uint8_t * wt = W + (size_t) tile * (size_t) n_blocks_k * (16 * 210);
+
+    for (int64_t hk = warp; hk < n_half_k; hk += 4) {
+        const int64_t bk = hk >> 1;
+        const int     n  = (int) (hk & 1);
+        const uint8_t *  tb   = wt + (size_t) bk * (16 * 210);
+        const uint32_t * ql32 = (const uint32_t *) tb;
+        const uint32_t * qh32 = (const uint32_t *) (tb + 2048);
+        const uint32_t * sc32 = (const uint32_t *) (tb + 3072);
+        const uint4      d_v  = ((const uint4 *) (tb + 3328))[h];
+#pragma nounroll
+        for (int qg = 0; qg < 4; ++qg) {
+            const int64_t q8_blk = bk * 8 + n * 4 + qg;
+            const int sc_row = (2 * n + (qg >= 2 ? 1 : 0)) * 16 + h * 8;
+            const int sc_sh0 = (qg & 1) * 16;
+            const int ql_w0  = 16 * n + ((qg & 1) ? 8 : 0);
+            const int qh_w0  = 8 * n;
+            const int ql_sh  = (qg >= 2) ? 4 : 0;
+            const int qh_sh  = qg * 2;
+            const uint4 sc_a = ((const uint4 *) (sc32 + sc_row))[0];
+            const uint4 sc_b = ((const uint4 *) (sc32 + sc_row))[1];
+            const rfp_i32x2 a0 = {
+                dev_q6k_unpack4(ql32[(ql_w0 + q0)     * 16 + r], qh32[(qh_w0 + q0)     * 16 + r], ql_sh, qh_sh),
+                dev_q6k_unpack4(ql32[(ql_w0 + q0 + 1) * 16 + r], qh32[(qh_w0 + q0 + 1) * 16 + r], ql_sh, qh_sh)
+            };
+            const rfp_i32x2 a1 = {
+                dev_q6k_unpack4(ql32[(ql_w0 + 4 + q0)     * 16 + r], qh32[(qh_w0 + 4 + q0)     * 16 + r], ql_sh, qh_sh),
+                dev_q6k_unpack4(ql32[(ql_w0 + 4 + q0 + 1) * 16 + r], qh32[(qh_w0 + 4 + q0 + 1) * 16 + r], ql_sh, qh_sh)
+            };
+            rfp_i32x2 b0, b1;
+            float dx;
+            dev_wmma_load_x_direct(x_qs, x_d, tok_r, q_stride, d_stride, q8_blk, h, b0, b1, dx);
+            const rfp_i32x8 p0 = dev_wmma_i8_16x16x16(a0, b0, z);
+            const rfp_i32x8 p1 = dev_wmma_i8_16x16x16(a1, b1, z);
+            dev_q6k_mac8(acc, p0, dx, d_v, sc_a, sc_b, sc_sh0);
+            dev_q6k_mac8(acc, p1, dx, d_v, sc_a, sc_b, sc_sh0 + 8);
+        }
+    }
+
+    if (r < t_loc) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sRed[warp][r][h * 8 + i] = acc[i];
+    }
+    __syncthreads();
+
+    if (warp == 0 && r < t_loc) {
+        const int64_t row0 = tile * 16 + h * 8;
+        const int64_t M_tot = (int64_t) n_groups * M_g;
+        float * dst = y + (size_t) r * (size_t) M_tot + (size_t) g * (size_t) M_g + row0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (row0 + i < M_g) {
+                const int col = h * 8 + i;
+                dst[i] = ((sRed[0][r][col] + sRed[1][r][col]) + (sRed[2][r][col] + sRed[3][r][col])) * scale_w;
+            }
+        }
+    }
+#else
+    (void) gw; (void) x_qs; (void) x_d; (void) y; (void) M_g; (void) K; (void) n_tokens; (void) n_groups;
 #endif
 }
 
@@ -23905,6 +24088,61 @@ bool launch_linear_pair_t1(KernelContext & kctx,
                        (const uint8_t *) W1.ptr, (const uint8_t *) W2.ptr,
                        kctx.q8_x_qs, kctx.q8_x_d, Y1, Y2, W1.ne[1], W2.ne[1], t1, K,
                        W1.tensor_scale, W2.tensor_scale);
+    return true;
+}
+
+bool launch_linear_grouped_t16(KernelContext & kctx,
+                               const DeviceTensor * W_groups,
+                               int n_groups,
+                               const float * X_group_major,
+                               float * Y_token_major,
+                               int64_t n_tokens,
+                               hipStream_t stream) {
+    if (!kctx.is_gfx12 || !W_groups || n_groups <= 1 || n_groups > 8 || n_tokens <= 0 || n_tokens > 16) {
+        return false;
+    }
+    const TensorType tt = W_groups[0].type;
+    const int64_t K     = W_groups[0].ne[0];
+    const int64_t M_g   = W_groups[0].ne[1];
+    if ((K % 32 != 0) || M_g < 16) return false;
+    if (tt != TensorType::Q6_0_ROCMFPX && tt != TensorType::Q8_0 &&
+        tt != TensorType::Q4_0_ROCMI4  && tt != TensorType::Q6_K) {
+        return false;
+    }
+    if (tt == TensorType::Q6_K && (K % 256 != 0)) return false;
+    if ((size_t) n_groups * (size_t) n_tokens * (size_t) K > kctx.q8_act_elems) return false;
+
+    GroupedW8 gw{};
+    for (int g = 0; g < n_groups; ++g) {
+        const auto & wg = W_groups[g];
+        if (wg.type != tt || wg.layout != WeightLayout::AMD_TILE16_SWIZ ||
+            wg.tier != MemoryTier::VRAM || wg.has_hadamard ||
+            wg.ne[0] != K || wg.ne[1] != M_g || !wg.ptr) {
+            return false;
+        }
+        gw.ptr[g]   = (const uint8_t *) wg.ptr;
+        gw.scale[g] = wg.tensor_scale;
+    }
+
+    const int64_t nblk = ((int64_t) n_groups * n_tokens * K) / 32;
+    hipLaunchKernelGGL(k_quantize_f32_to_q8, dim3((uint32_t) ((nblk + 3) / 4)), dim3(32, 4), 0, stream,
+                       X_group_major, kctx.q8_x_qs, kctx.q8_x_d, nblk);
+
+    const uint32_t tiles_m = (uint32_t) ((M_g + 15) / 16);
+    const dim3 grid(tiles_m, (uint32_t) n_groups);
+    if (tt == TensorType::Q6_0_ROCMFPX) {
+        hipLaunchKernelGGL((k_wmma_i8_gemm_swiz_grouped_k4_t16<2>), grid, dim3(32, 4), 0, stream,
+                           gw, kctx.q8_x_qs, kctx.q8_x_d, Y_token_major, M_g, K, n_tokens, n_groups);
+    } else if (tt == TensorType::Q8_0) {
+        hipLaunchKernelGGL((k_wmma_i8_gemm_swiz_grouped_k4_t16<1>), grid, dim3(32, 4), 0, stream,
+                           gw, kctx.q8_x_qs, kctx.q8_x_d, Y_token_major, M_g, K, n_tokens, n_groups);
+    } else if (tt == TensorType::Q4_0_ROCMI4) {
+        hipLaunchKernelGGL((k_wmma_i8_gemm_swiz_grouped_k4_t16<0>), grid, dim3(32, 4), 0, stream,
+                           gw, kctx.q8_x_qs, kctx.q8_x_d, Y_token_major, M_g, K, n_tokens, n_groups);
+    } else {
+        hipLaunchKernelGGL(k_wmma_i8_gemm_q6k_swiz_grouped_k4_t16, grid, dim3(32, 4), 0, stream,
+                           gw, kctx.q8_x_qs, kctx.q8_x_d, Y_token_major, M_g, K, n_tokens, n_groups);
+    }
     return true;
 }
 

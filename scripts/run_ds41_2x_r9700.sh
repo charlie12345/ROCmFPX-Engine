@@ -12,12 +12,13 @@
 #   --quant fpx-1.8|ud-iq1s Model quant to load (default: fpx-1.8; aliases: t172)
 #   --model-dir <dir>      Directory holding ROCmFPX-T172/, UD-IQ1_S/, UD-Q2_K_XL/, dspark-*.gguf
 #   --devices <list>       HIP device list (default: 0,1)
-#   --ctx <N>              Context length (default: 16384)
-#   --batch <N>            Prefill chunk size (default: 2048; supports up to 8192)
+#   --ctx <N>              Context length (default: 131072)
+#   --batch <N>            Prefill chunk size (default: 8192)
 #   --port <N>             OpenAI API / WebUI port when using --serve (default: 8095)
 #   --host <addr>          Server bind address (default: 127.0.0.1)
 #   --conf <F>             DSpark confidence threshold (default: 0.25)
 #   --no-dspark            Disable DSpark speculative decoding
+#   --no-think-guard       Disable ThinkLoopGuard (enabled by default in --serve)
 #   --serve                Launch OpenAI-compatible HTTP/SSE server + WebUI
 #   -h, --help             Show this help
 set -euo pipefail
@@ -29,12 +30,13 @@ ENGINE_BIN="${ROCMFPX_ENGINE_BIN:-${REPO_DIR}/build/rocmfpx-engine}"
 MODEL_DIR="${DS41_MODEL_DIR:-}"
 QUANT="t172"
 DEVICES="0,1"
-CTX="16384"
-BATCH=""
+CTX="131072"
+BATCH="8192"
 PORT="8095"
 HOST="127.0.0.1"
 DSPARK_CONF="${ROCMFPX_DSPARK_CONF:-0.25}"
 USE_DSPARK=1
+USE_TLG=1
 SERVE=0
 EXTRA_ARGS=()
 
@@ -52,8 +54,9 @@ while [[ $# -gt 0 ]]; do
         --port)       PORT="$2"; shift 2 ;;
         --host)       HOST="$2"; shift 2 ;;
         --conf)       DSPARK_CONF="$2"; shift 2 ;;
-        --no-dspark)  USE_DSPARK=0; shift ;;
-        --serve)      SERVE=1; shift ;;
+        --no-dspark)      USE_DSPARK=0; shift ;;
+        --no-think-guard) USE_TLG=0; shift ;;
+        --serve)          SERVE=1; shift ;;
         -h|--help)    usage; exit 0 ;;
         --)           shift; EXTRA_ARGS+=("$@"); break ;;
         *)            EXTRA_ARGS+=("$1"); shift ;;
@@ -73,7 +76,13 @@ fi
 
 case "${QUANT}" in
     fpx-1.8|FPX-1.8|fpx18|t172|rocmfpx|ROCmFPX-T172)
-        MODEL_PATH="${MODEL_DIR}/ROCmFPX-T172/DeepSeek-V4.1-Flash-1214-ROCmFPX-T172.safetensors"
+        if [[ -d "${MODEL_DIR}/FPX-1.8" ]]; then
+            MODEL_PATH="${MODEL_DIR}/FPX-1.8"
+        elif [[ -f "${MODEL_DIR}/ROCmFPX-T172/DeepSeek-V4.1-Flash-1214-ROCmFPX-T172.safetensors" ]]; then
+            MODEL_PATH="${MODEL_DIR}/ROCmFPX-T172/DeepSeek-V4.1-Flash-1214-ROCmFPX-T172.safetensors"
+        else
+            MODEL_PATH="${MODEL_DIR}/ROCmFPX-T172"
+        fi
         ALIAS="deepseek-v4.1-flash-rocmfpx-t172"
         ;;
     ud-iq1s|iq1s|UD-IQ1_S)
@@ -89,8 +98,8 @@ esac
 PLE_PATH="${MODEL_DIR}/UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00007-of-00007.gguf"
 DSPARK_PATH="${MODEL_DIR}/dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"
 
-if [[ ! -f "${MODEL_PATH}" ]]; then
-    echo "Error: model file not found: ${MODEL_PATH}" >&2
+if [[ ! -e "${MODEL_PATH}" ]]; then
+    echo "Error: model path not found: ${MODEL_PATH}" >&2
     exit 1
 fi
 if [[ ! -f "${PLE_PATH}" ]]; then
@@ -123,6 +132,9 @@ fi
 
 if [[ "${SERVE}" -eq 1 ]]; then
     CMD+=(--server --host "${HOST}" --port "${PORT}" --alias "${ALIAS}")
+    if [[ "${USE_TLG}" -eq 1 ]]; then
+        CMD+=(--think-loop-guard --answer-tail 8192)
+    fi
 fi
 
 if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then

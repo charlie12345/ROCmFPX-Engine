@@ -1614,7 +1614,32 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
         }
     } else {
         base_dir = dirname_of(path);
-        shard_paths.push_back(path);
+        // Auto-discover sibling multi-shard .safetensors when given "...-00001-of-00003.safetensors" directly!
+        const size_t suf_len = std::strlen(".safetensors");
+        const size_t min_pat = 14 + suf_len; // "-00001-of-00003.safetensors"
+        bool found_siblings = false;
+        if (path.size() > min_pat) {
+            const size_t p_of = path.rfind("-of-", path.size() - suf_len);
+            if (p_of != std::string::npos && p_of >= 6 && path[p_of - 6] == '-') {
+                const std::string total_s = path.substr(p_of + 4, path.size() - suf_len - (p_of + 4));
+                const int n_tot = std::atoi(total_s.c_str());
+                if (n_tot >= 2 && n_tot <= 999) {
+                    const std::string pfx = path.substr(0, p_of - 5);
+                    std::vector<std::string> cand;
+                    for (int idx = 1; idx <= n_tot; ++idx) {
+                        char num[32];
+                        std::snprintf(num, sizeof(num), "%05d-of-%05d", idx, n_tot);
+                        const std::string sp = pfx + num + ".safetensors";
+                        if (std::filesystem::exists(std::filesystem::path(sp), ec)) cand.push_back(sp);
+                    }
+                    if ((int) cand.size() == n_tot) {
+                        shard_paths = std::move(cand);
+                        found_siblings = true;
+                    }
+                }
+            }
+        }
+        if (!found_siblings) shard_paths.push_back(path);
     }
 
     if (shard_paths.empty()) {

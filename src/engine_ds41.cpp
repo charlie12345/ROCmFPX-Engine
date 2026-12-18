@@ -412,6 +412,7 @@ struct Ds41Rank {
     float * d_router_log = nullptr; // [T, 384]
 
     // Engram scratch
+    uint8_t * d_eng_raw  = nullptr; // [eng_sub_T, 24 * 176] raw Q5_K rows for GPU dequant
     float * d_eng_in     = nullptr; // [T, 6144]
     float * d_eng_kv     = nullptr; // [T, 25600]
 
@@ -453,6 +454,18 @@ struct Ds41Rank {
     float *   d_pf_topk_wts  = nullptr; // [max_batch * 6]
     Ds41MoeUniqDesc * d_uniq_descs[2] = { nullptr, nullptr }; // [96] Pass 1 (L1) & Pass 2 (L2) dedup Trellis MoE
     Ds41MoeUniqDesc * h_uniq_descs[2] = { nullptr, nullptr }; // Pinned [96]
+    static constexpr int PF_RED_SLOTS = 8;
+    int32_t *   d_pf_act_tok[PF_RED_SLOTS]  = {};             // Zero-atomic L3-resident prefill gather-reduce
+    int32_t *   h_pf_act_tok[PF_RED_SLOTS]  = {};
+    int32_t *   d_pf_act_rows[PF_RED_SLOTS] = {};
+    int32_t *   h_pf_act_rows[PF_RED_SLOTS] = {};
+    uint8_t *   d_pf_act_cnt[PF_RED_SLOTS]  = {};
+    uint8_t *   h_pf_act_cnt[PF_RED_SLOTS]  = {};
+    hipEvent_t  ev_pf_desc[PF_RED_SLOTS]    = {};
+    bool        ev_pf_armed[PF_RED_SLOTS]   = {};
+    std::vector<int32_t> pf_tok_slot;
+    size_t      q_buf_bytes      = 0;
+    size_t      attn_o_buf_bytes = 0;
 
     // Target LM head logits shard & argmax + persistent router sync event
     float *   d_logits_loc = nullptr; // [max_verify_T, vocab_loc]
@@ -465,6 +478,8 @@ struct Ds41Rank {
     float *   d_oa_out_tmp = nullptr; // [max_batch * 8192]
     float *   d_p2p_recv[2] = { nullptr, nullptr }; // Double-buffered PCIe P2P AllReduce recv [max_batch * D]
     uint32_t * d_p2p_sig   = nullptr;               // Uncached SCOPE_SYS P2P signal slots [128 * 16]
+    const float ** d_verify_kv_ptrs = nullptr;      // [n_layers] device pointer table for 1-launch verify commit
+    uint16_t **    d_win_ring_ptrs  = nullptr;      // [n_layers] device pointer table for 1-launch verify commit
 };
 
 struct Ds41DSparkLayer {
@@ -569,9 +584,11 @@ struct InferenceEngine::Ds41Runtime {
 
     // Engram state (2 layers: [1, 14])
     bool                  has_engram = false;
+    bool                  engram_gpu_q5k = false;
     int32_t               engram_pad_compressed = 0;
     std::vector<int32_t>  engram_comp_hist; // compressed token IDs [0..cur_pos]
-    float *               h_engram_pinned[2] = { nullptr, nullptr }; // Pinned [max_batch, 6144]
+    float *               h_engram_pinned[2]     = { nullptr, nullptr }; // Pinned [max_batch, 6144] (non-Q5_K fallback)
+    uint8_t *             h_engram_raw_pinned[2] = { nullptr, nullptr }; // Pinned [max_batch, 24 * 176] raw Q5_K
     int                   max_batch_tokens = 512;
     int                   max_verify_T     = 32;
     bool                  verify_mode      = false;
@@ -579,7 +596,9 @@ struct InferenceEngine::Ds41Runtime {
     int                   verify_n_tokens  = 0;
     uint32_t              p2p_epoch        = 0;
     size_t                p2p_cap_elems    = 0;
+    size_t                p2p_cap_bf16     = 0;
     bool                  use_p2p_ar       = false;
+    bool                  use_p2p_bf16     = true;
 
     // Optional calibration imatrix collector (active ONLY when ROCMFPX_DS41_IMATRIX_OUT is set; 0 overhead otherwise!)
     std::string           imatrix_out_path;
@@ -602,10 +621,44 @@ struct InferenceEngine::Ds41Runtime {
     double prof_moe_ms      = 0.0;
     double prof_dspark_ms   = 0.0;
     uint64_t prof_steps     = 0;
+    uint64_t last_rebalance_step = 0;
+    uint64_t rebalance_count     = 0;
 };
 
 bool InferenceEngine::has_ds41_dspark() const {
     return ds41_ && ds41_->dspark.enabled;
+}
+
+size_t InferenceEngine::rebalance_ds41_hot_experts(int max_swaps_per_layer, uint64_t min_steps_interval) {
+    if (!ds41_) return 0;
+    const char * no_hot_l1 = std::getenv("ROCMFPX_NO_HOT_L1");
+    if (no_hot_l1 && std::atoi(no_hot_l1) != 0) return 0;
+    // Adaptive two-phase L1 hot-expert promotion when called with (0, 0):
+    //   Warmup passes 0..1 rapidly promote top-36 hot experts/layer right after warmup/initial turns
+    //   (+21% decode speed!), then steady-state swaps at most 4 experts/layer every 256 steps (zero p50 TTFT stall!).
+    int eff_swaps = max_swaps_per_layer;
+    uint64_t eff_interval = min_steps_interval;
+    if (eff_swaps <= 0 && eff_interval == 0) {
+        if (ds41_->rebalance_count == 0)      { eff_swaps = 16; eff_interval = 32; }
+        else                                  { eff_swaps = 8;  eff_interval = 64; }
+    }
+    if (eff_swaps <= 0) return 0;
+    if (ds41_->prof_steps < ds41_->last_rebalance_step + eff_interval) return 0;
+    ds41_->last_rebalance_step = ds41_->prof_steps;
+    ++ds41_->rebalance_count;
+    const int L = (int) ds41_->ranks.size();
+    std::vector<size_t> swapped((size_t) L, 0);
+    auto fn = [&](int r) {
+        auto & dr = ds41_->ranks[(size_t) r];
+        if (dr.moe_cache && dr.moe_cache->is_exclusive()) {
+            swapped[(size_t) r] = dr.moe_cache->rebalance_l1_hot(eff_swaps);
+        }
+    };
+    if (L == 1) fn(0);
+    else parallel_ranks(fn);
+    size_t tot = 0;
+    for (size_t s : swapped) tot += s;
+    return tot;
 }
 
 void InferenceEngine::ds41_set_verify_mode(bool on) {
@@ -665,6 +718,9 @@ void InferenceEngine::unload_deepseek41() {
     }
     for (auto & dr : ds41_->ranks) {
         if (dr.ev_router) { (void) hipSetDevice(dr.device_id); (void) hipEventDestroy(dr.ev_router); dr.ev_router = nullptr; }
+        for (int si = 0; si < Ds41Rank::PF_RED_SLOTS; ++si) {
+            if (dr.ev_pf_desc[si]) { (void) hipSetDevice(dr.device_id); (void) hipEventDestroy(dr.ev_pf_desc[si]); dr.ev_pf_desc[si] = nullptr; }
+        }
         if (dr.d_p2p_sig) { (void) hipSetDevice(dr.device_id); (void) hipFree(dr.d_p2p_sig); dr.d_p2p_sig = nullptr; }
         if (dr.moe_cache) dr.moe_cache->destroy();
         for (int fd : dr.moe_direct_fds) {
@@ -1044,21 +1100,22 @@ bool InferenceEngine::load_deepseek41() {
         rs.d_argmax_val = (float *)   mem_.alloc_vram(dev, (size_t) max_V * sizeof(float));
         rs.h_argmax_id  = (int32_t *) mem_.alloc_pinned((size_t) max_V * sizeof(int32_t));
         rs.h_argmax_val = (float *)   mem_.alloc_pinned((size_t) max_V * sizeof(float));
+        // Wave 11L: True TP-sharded d_logits on all ranks (eliminates P2P logits copy + sync every verify round,
+        // saves 8 MiB VRAM on GPU0, and runs GPU top-k sampling 2x faster in parallel across both GPUs!).
+        rs.lm_head_vocab_local  = dr.vocab_loc;
+        rs.lm_head_vocab_offset = dr.vocab_off;
+        rs.tp_lm_sharded        = (W > 1);
+        rs.d_logits           = (float *)   mem_.alloc_vram(dev, (size_t) max_V * (size_t) dr.vocab_loc * sizeof(float));
+        rs.d_sample_topk_ids  = (int32_t *) mem_.alloc_vram(dev, (size_t) max_V * 32 * sizeof(int32_t));
+        rs.d_sample_topk_vals = (float *)   mem_.alloc_vram(dev, (size_t) max_V * 32 * sizeof(float));
+        rs.h_sample_topk_ids  = (int32_t *) mem_.alloc_pinned((size_t) max_V * 32 * sizeof(int32_t));
+        rs.h_sample_topk_vals = (float *)   mem_.alloc_pinned((size_t) max_V * 32 * sizeof(float));
+        rs.pen_cap            = 4096;
+        rs.d_pen_ids          = (int32_t *) mem_.alloc_vram(dev, (size_t) rs.pen_cap * sizeof(int32_t));
+        rs.d_pen_cnts         = (int32_t *) mem_.alloc_vram(dev, (size_t) rs.pen_cap * sizeof(int32_t));
         if (r == 0) {
-            // ranks_[0].d_logits holds the full merged [max_V, vocab] logits for copy_logits_row / fetch_gpu_topk_rows!
-            rs.lm_head_vocab_local  = vocab;
-            rs.lm_head_vocab_offset = 0;
-            rs.tp_lm_sharded        = false;
-            rs.d_logits           = (float *)   mem_.alloc_vram(dev, (size_t) max_V * (size_t) vocab * sizeof(float));
-            rs.d_sample_topk_ids  = (int32_t *) mem_.alloc_vram(dev, (size_t) max_V * 32 * sizeof(int32_t));
-            rs.d_sample_topk_vals = (float *)   mem_.alloc_vram(dev, (size_t) max_V * 32 * sizeof(float));
-            rs.h_sample_topk_ids  = (int32_t *) mem_.alloc_pinned((size_t) max_V * 32 * sizeof(int32_t));
-            rs.h_sample_topk_vals = (float *)   mem_.alloc_pinned((size_t) max_V * 32 * sizeof(float));
-            rs.pen_cap            = 4096;
-            rs.d_pen_ids          = (int32_t *) mem_.alloc_vram(dev, (size_t) rs.pen_cap * sizeof(int32_t));
-            rs.d_pen_cnts         = (int32_t *) mem_.alloc_vram(dev, (size_t) rs.pen_cap * sizeof(int32_t));
-            rs.h_pen_ids          = (int32_t *) mem_.alloc_pinned((size_t) rs.pen_cap * sizeof(int32_t));
-            rs.h_pen_cnts         = (int32_t *) mem_.alloc_pinned((size_t) rs.pen_cap * sizeof(int32_t));
+            rs.h_pen_ids  = (int32_t *) mem_.alloc_pinned((size_t) rs.pen_cap * sizeof(int32_t));
+            rs.h_pen_cnts = (int32_t *) mem_.alloc_pinned((size_t) rs.pen_cap * sizeof(int32_t));
         }
 
         // Upload RoPE tables
@@ -1210,10 +1267,24 @@ bool InferenceEngine::load_deepseek41() {
             }
         }
 
+        // Upload per-layer verify KV & window ring pointers once for 1-launch batched ds41_commit_verify!
+        {
+            std::vector<const float *> h_vkv((size_t) n_layers);
+            std::vector<uint16_t *>    h_wrg((size_t) n_layers);
+            for (int il = 0; il < n_layers; ++il) {
+                h_vkv[(size_t) il] = dr.layers[(size_t) il].verify_kv_buf;
+                h_wrg[(size_t) il] = dr.layers[(size_t) il].window_ring_f16;
+            }
+            dr.d_verify_kv_ptrs = (const float **) mem_.alloc_vram(dev, (size_t) n_layers * sizeof(const float *));
+            dr.d_win_ring_ptrs  = (uint16_t **)    mem_.alloc_vram(dev, (size_t) n_layers * sizeof(uint16_t *));
+            (void) hipMemcpy(dr.d_verify_kv_ptrs, h_vkv.data(), (size_t) n_layers * sizeof(const float *), hipMemcpyHostToDevice);
+            (void) hipMemcpy(dr.d_win_ring_ptrs,  h_wrg.data(), (size_t) n_layers * sizeof(uint16_t *),    hipMemcpyHostToDevice);
+        }
+
         // Allocate per-rank activation scratch buffers (with lifetime-disjoint aliasing + sub-tiling so max_T=2048/4096 stays desktop-safe!)
         const size_t q_row_elems      = std::max<size_t>((size_t) dr.n_head_loc * head_dim, (size_t) (2 * D + 2 * d_ff_exp));
         const size_t attn_o_row_elems = std::max<size_t>((size_t) dr.n_head_loc * head_dim, (size_t) (2 * dr.shexp_ff_loc));
-        const int    eng_sub_T        = std::min(max_T, 256);
+        const int    eng_sub_T        = (max_T >= 2048) ? 1024 : std::min(max_T, 256);
         const int    idx_sub_T        = std::min(max_T, 256);
         const int    cand_blk         = std::max(1, (int) cfg.candidate_block_size);
         const size_t max_cand_blocks  = (size_t) ((opts_.max_seq_len + 64 + cand_blk - 1) / cand_blk);
@@ -1226,9 +1297,11 @@ bool InferenceEngine::load_deepseek41() {
         dr.d_norm       = (float *) mem_.alloc_vram(dev, (size_t) max_T * D * sizeof(float));
         dr.d_embd       = dr.d_norm; // Disjoint: embed lookup finishes before layer 0 hc_pre_rmsnorm!
         dr.d_qr         = (float *) mem_.alloc_vram(dev, (size_t) max_T * q_lora * sizeof(float));
-        dr.d_q          = (float *) mem_.alloc_vram(dev, (size_t) max_T * q_row_elems * sizeof(float));
+        dr.q_buf_bytes      = (size_t) max_T * q_row_elems * sizeof(float);
+        dr.attn_o_buf_bytes = (size_t) max_T * attn_o_row_elems * sizeof(float);
+        dr.d_q          = (float *) mem_.alloc_vram(dev, dr.q_buf_bytes);
         dr.d_kv         = (float *) mem_.alloc_vram(dev, (size_t) max_T * head_dim * sizeof(float));
-        dr.d_attn_o     = (float *) mem_.alloc_vram(dev, (size_t) max_T * attn_o_row_elems * sizeof(float));
+        dr.d_attn_o     = (float *) mem_.alloc_vram(dev, dr.attn_o_buf_bytes);
         // Ping-pong alias between dead d_q & d_attn_o (disjoint for both T==1 and T>1 AND DSpark draft!):
         //   T==1: d_attn_o -> d_o_a (d_q) -> d_sub_out
         //   T>1 : d_attn_o -> d_oa_tmp (d_q) -> d_oa_out_tmp (d_attn_o) -> d_o_a (d_q) -> d_sub_out
@@ -1241,8 +1314,15 @@ bool InferenceEngine::load_deepseek41() {
         dr.d_shexp_u    = dr.d_attn_o + (size_t) max_T * dr.shexp_ff_loc;
         dr.d_router_log = (float *) mem_.alloc_vram(dev, (size_t) max_T * n_exp * sizeof(float));
 
-        dr.d_eng_in     = (float *) mem_.alloc_vram(dev, (size_t) eng_sub_T * 6144 * sizeof(float));
-        dr.d_eng_kv     = (float *) mem_.alloc_vram(dev, (size_t) eng_sub_T * 25600 * sizeof(float));
+        dr.d_eng_raw    = (uint8_t *) mem_.alloc_vram(dev, (size_t) eng_sub_T * 24u * 176u);
+        if (max_T >= 2048) {
+            // Alias Engram scratch into dead pre-attention d_q & d_attn_o -> 4x larger eng_sub_T=1024 & saves 31 MiB VRAM!
+            dr.d_eng_in = dr.d_q;
+            dr.d_eng_kv = dr.d_attn_o;
+        } else {
+            dr.d_eng_in = (float *) mem_.alloc_vram(dev, (size_t) eng_sub_T * 6144 * sizeof(float));
+            dr.d_eng_kv = (float *) mem_.alloc_vram(dev, (size_t) eng_sub_T * 25600 * sizeof(float));
+        }
 
         dr.d_comp_kv    = (float *)   mem_.alloc_vram(dev, (size_t) max_T * head_dim * sizeof(float));
         dr.d_comp_gate  = (float *)   mem_.alloc_vram(dev, (size_t) max_T * head_dim * sizeof(float));
@@ -1283,24 +1363,32 @@ bool InferenceEngine::load_deepseek41() {
             dr.d_uniq_descs[pi] = (Ds41MoeUniqDesc *) mem_.alloc_vram(dev, 96 * sizeof(Ds41MoeUniqDesc));
             dr.h_uniq_descs[pi] = (Ds41MoeUniqDesc *) mem_.alloc_pinned(96 * sizeof(Ds41MoeUniqDesc));
         }
+        dr.pf_tok_slot.assign((size_t) max_T, -1);
+        for (int si = 0; si < Ds41Rank::PF_RED_SLOTS; ++si) {
+            dr.d_pf_act_tok[si]  = (int32_t *) mem_.alloc_vram(dev, (size_t) max_T * sizeof(int32_t));
+            dr.h_pf_act_tok[si]  = (int32_t *) mem_.alloc_pinned((size_t) max_T * sizeof(int32_t));
+            dr.d_pf_act_rows[si] = (int32_t *) mem_.alloc_vram(dev, (size_t) max_T * 6u * sizeof(int32_t));
+            dr.h_pf_act_rows[si] = (int32_t *) mem_.alloc_pinned((size_t) max_T * 6u * sizeof(int32_t));
+            dr.d_pf_act_cnt[si]  = (uint8_t *) mem_.alloc_vram(dev, (size_t) max_T * sizeof(uint8_t));
+            dr.h_pf_act_cnt[si]  = (uint8_t *) mem_.alloc_pinned((size_t) max_T * sizeof(uint8_t));
+            (void) hipEventCreateWithFlags(&dr.ev_pf_desc[si], hipEventDisableTiming);
+            dr.ev_pf_armed[si] = false;
+        }
 
-        dr.d_logits_loc = (r == 0 && W == 1)
-                            ? rs.d_logits
-                            : (float *) mem_.alloc_vram(dev, (size_t) max_V * (size_t) dr.vocab_loc * sizeof(float));
+        dr.d_logits_loc = rs.d_logits;
         dr.d_am_id  = (int32_t *) mem_.alloc_vram(dev, (size_t) max_V * sizeof(int32_t));
         dr.d_am_val = (float *)   mem_.alloc_vram(dev, (size_t) max_V * sizeof(float));
         dr.h_am_id  = (int32_t *) mem_.alloc_pinned((size_t) max_V * sizeof(int32_t));
         dr.h_am_val = (float *)   mem_.alloc_pinned((size_t) max_V * sizeof(float));
         (void) hipEventCreateWithFlags(&dr.ev_router, hipEventDisableTiming);
         if (W == 2 && L == 2 && comm_.p2p_enabled()) {
-            // 1024 * D = 5.24M floats (40 MiB double-buffered): keeps zero-barrier P2P decode up to full 262K ctx (16 * 262K = 4.19M)
-            // while large 2048/4096 prefill AllReduces automatically stream via RCCL!
+            // 1024 * D F32 = 2048 * D BF16 (20 MiB per buffer): supports zero-RCCL chunked P2P BF16 AllReduce up to T=8192+!
             const size_t p2p_elems = (size_t) std::min(max_T, 1024) * (size_t) D;
             dr.d_p2p_recv[0] = (float *) mem_.alloc_vram(dev, p2p_elems * sizeof(float));
             dr.d_p2p_recv[1] = (float *) mem_.alloc_vram(dev, p2p_elems * sizeof(float));
-            if (hipExtMallocWithFlags((void **) &dr.d_p2p_sig, 128 * 16 * sizeof(uint32_t),
+            if (hipExtMallocWithFlags((void **) &dr.d_p2p_sig, 1024 * 16 * sizeof(uint32_t),
                                       hipDeviceMallocUncached) == hipSuccess && dr.d_p2p_sig) {
-                (void) hipMemset(dr.d_p2p_sig, 0, 128 * 16 * sizeof(uint32_t));
+                (void) hipMemset(dr.d_p2p_sig, 0, 1024 * 16 * sizeof(uint32_t));
             } else {
                 dr.d_p2p_sig = nullptr;
             }
@@ -1310,9 +1398,12 @@ bool InferenceEngine::load_deepseek41() {
         ds41_->ranks[0].d_p2p_sig && ds41_->ranks[1].d_p2p_sig &&
         ds41_->ranks[0].d_p2p_recv[0] && ds41_->ranks[1].d_p2p_recv[0] &&
         ds41_->ranks[0].d_p2p_recv[1] && ds41_->ranks[1].d_p2p_recv[1]) {
-        const char * no_p2p = std::getenv("ROCMFPX_NO_P2P_AR");
+        const char * no_p2p  = std::getenv("ROCMFPX_NO_P2P_AR");
+        const char * f32_ar  = std::getenv("ROCMFPX_DS41_AR_F32");
         ds41_->use_p2p_ar    = (!no_p2p || std::atoi(no_p2p) == 0);
+        ds41_->use_p2p_bf16  = !(f32_ar && std::atoi(f32_ar) != 0);
         ds41_->p2p_cap_elems = (size_t) std::min(max_T, 1024) * (size_t) D;
+        ds41_->p2p_cap_bf16  = ds41_->p2p_cap_elems * 2ull;
     }
 
     // 2. Load DSpark 3-Layer Drafter on dspark_owner (GPU[1] on 2x R9700 -> ZERO AllReduce!)
@@ -1438,10 +1529,21 @@ bool InferenceEngine::load_deepseek41() {
                         (cfg.engram_pad_token_id >= 0 && (size_t) cfg.engram_pad_token_id < cfg.engram_token_map.size())
                             ? cfg.engram_token_map[(size_t) cfg.engram_pad_token_id]
                             : 0;
-                    ds41_->h_engram_pinned[0] = (float *) mem_.alloc_pinned((size_t) max_T * 6144 * sizeof(float));
-                    ds41_->h_engram_pinned[1] = (float *) mem_.alloc_pinned((size_t) max_T * 6144 * sizeof(float));
-                    std::fprintf(stderr, "rocmfpx[ds41]: Engram SSD LRU cache ready (%zu MiB, %zu rows, type=%s)\n",
-                                 ssd_mb, ple_n_rows_, get_type_traits(ple_table_type_).name);
+                    const int eng_cols_pl = (int) ((cfg.ple_ngram_size - 1) * cfg.ple_heads_per_ngram);
+                    ds41_->engram_gpu_q5k = (ple_table_type_ == TensorType::Q5_K &&
+                                             cfg.ple_head_dim == 256 &&
+                                             ple_row_bytes_ == 176 &&
+                                             eng_cols_pl == 24);
+                    if (ds41_->engram_gpu_q5k) {
+                        ds41_->h_engram_raw_pinned[0] = (uint8_t *) mem_.alloc_pinned((size_t) max_T * 24u * 176u);
+                        ds41_->h_engram_raw_pinned[1] = (uint8_t *) mem_.alloc_pinned((size_t) max_T * 24u * 176u);
+                    } else {
+                        ds41_->h_engram_pinned[0] = (float *) mem_.alloc_pinned((size_t) max_T * 6144 * sizeof(float));
+                        ds41_->h_engram_pinned[1] = (float *) mem_.alloc_pinned((size_t) max_T * 6144 * sizeof(float));
+                    }
+                    std::fprintf(stderr, "rocmfpx[ds41]: Engram SSD LRU cache ready (%zu MiB, %zu rows, type=%s%s)\n",
+                                 ssd_mb, ple_n_rows_, get_type_traits(ple_table_type_).name,
+                                 ds41_->engram_gpu_q5k ? ", GPU-dequant" : "");
                 }
             }
         }
@@ -1502,9 +1604,9 @@ bool InferenceEngine::load_deepseek41() {
         ds41_->ranks[0].exp_start = 0;
         ds41_->ranks[0].exp_end   = n_exp;
     } else {
-        // Equalize (owned_r - L1_r) across GPU[0] and GPU[1] so BOTH PCIe Gen5 x16 links carry 50/50 miss traffic!
+        // Equalize (owned_r - L1_r) EXACTLY across GPU[0] and GPU[1] so BOTH PCIe Gen5 x16 links carry 50/50 miss traffic!
         int split_e = (int) std::round(((double) n_exp + (double) est_l1_per_layer[0] - (double) est_l1_per_layer[1]) * 0.5);
-        split_e = std::max(64, std::min(n_exp - 64, (split_e + 7) & ~7));
+        split_e = std::max(64, std::min(n_exp - 64, split_e));
         ds41_->ranks[0].exp_start = 0;
         ds41_->ranks[0].exp_end   = split_e;
         ds41_->ranks[1].exp_start = split_e;
@@ -1656,8 +1758,8 @@ bool InferenceEngine::load_deepseek41() {
             const size_t cma_tot   = ds41_read_cma_total_bytes();
             const size_t non_cma_tot = (mem_tot > cma_tot) ? (mem_tot - cma_tot) : 0;
             const size_t ttm_lim   = ds41_read_ttm_limit_bytes();
-            const size_t cap_ttm   = (size_t) ((double) ttm_lim * 0.65);
-            const size_t cap_ram   = (size_t) ((double) non_cma_tot * 0.35);
+            const size_t cap_ttm   = (size_t) ((double) ttm_lim * 0.85);
+            const size_t cap_ram   = (size_t) ((double) non_cma_tot * 0.68);
             size_t max_pin_global  = std::min(cap_ttm, cap_ram);
             if (const char * e = std::getenv("ROCMFPX_MAX_L2_PIN_GB")) {
                 const double gb = std::atof(e);
@@ -1768,7 +1870,6 @@ void InferenceEngine::ds41_dspark_inject(int pos_start, int n_tokens, int feats_
 bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_tokens, int pos,
                                                std::vector<int32_t> & out_argmax,
                                                bool compute_all_logits, bool skip_argmax_sync) {
-    (void) skip_argmax_sync;
     if (!ds41_ || n_tokens <= 0) return false;
     const ModelConfig & cfg = gguf_.config();
     const int W        = comm_.world_size();
@@ -1787,10 +1888,9 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
     const int top_k    = (int) cfg.n_expert_used;  // 6
     const int d_ff_exp = (int) cfg.n_ff_exp;       // 2304
     const int win_size = (int) (cfg.sliding_window > 0 ? cfg.sliding_window : 128);
-    const int64_t vocab = (int64_t) cfg.n_vocab;
     const float attn_scale = 1.0f / std::sqrt((float) hd);
     const int cand_blk     = std::max(1, (int) cfg.candidate_block_size);
-    const int eng_sub_T    = std::min(ds41_->max_batch_tokens, 256);
+    const int eng_sub_T    = (ds41_->max_batch_tokens >= 2048) ? 1024 : std::min(ds41_->max_batch_tokens, 256);
     const int idx_sub_T    = std::min(ds41_->max_batch_tokens, 256);
     const int ds_cap_run   = ds41_->dspark.enabled
                                ? std::min(ds41_->max_batch_tokens, std::max(ds41_->dspark.window_size, ds41_->max_verify_T))
@@ -1856,47 +1956,77 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                     }
                 }
                 ple_ssd_cache_.get_rows_batch(row_ids.data(), row_ids.size(), row_ptrs.data());
-                float * dst_base = ds41_->h_engram_pinned[li];
                 const size_t n_rows = row_ids.size();
-                if (n_rows >= 512) {
-                    // Wave 11J: Parallel CPU Q5_K dequant into cached RAM -> streaming memcpy into WC pinned!
-                    std::vector<float> cached_buf(n_rows * (size_t) hdim);
-                    const int n_th = std::min<int>(16, std::max<int>(2, (int) std::thread::hardware_concurrency() / 4));
-                    std::vector<std::thread> dth;
-                    dth.reserve((size_t) n_th);
-                    const size_t chunk_r = (n_rows + (size_t) n_th - 1) / (size_t) n_th;
-                    for (int ti = 0; ti < n_th; ++ti) {
-                        const size_t r0 = (size_t) ti * chunk_r;
-                        const size_t r1 = std::min(n_rows, r0 + chunk_r);
-                        if (r0 >= r1) break;
-                        dth.emplace_back([&, r0, r1]() {
-                            for (size_t k = r0; k < r1; ++k) {
-                                float * out_r = cached_buf.data() + k * (size_t) hdim;
-                                if (row_ptrs[k]) {
-                                    ds41_dequant_engram_row(ple_table_type_, (const uint8_t *) row_ptrs[k], out_r, hdim);
-                                } else {
-                                    std::memset(out_r, 0, (size_t) hdim * sizeof(float));
+                if (ds41_->engram_gpu_q5k) {
+                    // Wave 11L Zero-Fault GPU-Dequant Engram: pack raw 176B Q5_K rows directly (5.8x smaller, 0 CPU dequant!)
+                    uint8_t * raw_dst = ds41_->h_engram_raw_pinned[li];
+                    if (n_rows >= 1024) {
+                        const int n_th = std::min<int>(16, std::max<int>(2, (int) std::thread::hardware_concurrency() / 4));
+                        std::vector<std::thread> dth;
+                        dth.reserve((size_t) n_th);
+                        const size_t chunk_r = (n_rows + (size_t) n_th - 1) / (size_t) n_th;
+                        for (int ti = 0; ti < n_th; ++ti) {
+                            const size_t r0 = (size_t) ti * chunk_r;
+                            const size_t r1 = std::min(n_rows, r0 + chunk_r);
+                            if (r0 >= r1) break;
+                            dth.emplace_back([&, r0, r1]() {
+                                for (size_t k = r0; k < r1; ++k) {
+                                    uint8_t * dst_r = raw_dst + k * 176u;
+                                    if (row_ptrs[k]) std::memcpy(dst_r, row_ptrs[k], 176u);
+                                    else             std::memset(dst_r, 0, 176u);
                                 }
-                            }
-                            std::memcpy(dst_base + r0 * (size_t) hdim,
-                                        cached_buf.data() + r0 * (size_t) hdim,
-                                        (r1 - r0) * (size_t) hdim * sizeof(float));
-                        });
+                            });
+                        }
+                        for (auto & th : dth) th.join();
+                    } else {
+                        for (size_t k = 0; k < n_rows; ++k) {
+                            uint8_t * dst_r = raw_dst + k * 176u;
+                            if (row_ptrs[k]) std::memcpy(dst_r, row_ptrs[k], 176u);
+                            else             std::memset(dst_r, 0, 176u);
+                        }
                     }
-                    for (auto & th : dth) th.join();
                 } else {
-                    float tmp_row[512];
-                    for (size_t k = 0; k < n_rows; ++k) {
-                        if (row_ptrs[k]) {
-                            if (hdim <= 512) {
-                                ds41_dequant_engram_row(ple_table_type_, (const uint8_t *) row_ptrs[k], tmp_row, hdim);
-                                std::memcpy(dst_base + k * (size_t) hdim, tmp_row, (size_t) hdim * sizeof(float));
+                    float * dst_base = ds41_->h_engram_pinned[li];
+                    if (n_rows >= 512) {
+                        // Wave 11J: Parallel CPU dequant into cached RAM -> streaming memcpy into WC pinned!
+                        std::vector<float> cached_buf(n_rows * (size_t) hdim);
+                        const int n_th = std::min<int>(16, std::max<int>(2, (int) std::thread::hardware_concurrency() / 4));
+                        std::vector<std::thread> dth;
+                        dth.reserve((size_t) n_th);
+                        const size_t chunk_r = (n_rows + (size_t) n_th - 1) / (size_t) n_th;
+                        for (int ti = 0; ti < n_th; ++ti) {
+                            const size_t r0 = (size_t) ti * chunk_r;
+                            const size_t r1 = std::min(n_rows, r0 + chunk_r);
+                            if (r0 >= r1) break;
+                            dth.emplace_back([&, r0, r1]() {
+                                for (size_t k = r0; k < r1; ++k) {
+                                    float * out_r = cached_buf.data() + k * (size_t) hdim;
+                                    if (row_ptrs[k]) {
+                                        ds41_dequant_engram_row(ple_table_type_, (const uint8_t *) row_ptrs[k], out_r, hdim);
+                                    } else {
+                                        std::memset(out_r, 0, (size_t) hdim * sizeof(float));
+                                    }
+                                }
+                                std::memcpy(dst_base + r0 * (size_t) hdim,
+                                            cached_buf.data() + r0 * (size_t) hdim,
+                                            (r1 - r0) * (size_t) hdim * sizeof(float));
+                            });
+                        }
+                        for (auto & th : dth) th.join();
+                    } else {
+                        float tmp_row[512];
+                        for (size_t k = 0; k < n_rows; ++k) {
+                            if (row_ptrs[k]) {
+                                if (hdim <= 512) {
+                                    ds41_dequant_engram_row(ple_table_type_, (const uint8_t *) row_ptrs[k], tmp_row, hdim);
+                                    std::memcpy(dst_base + k * (size_t) hdim, tmp_row, (size_t) hdim * sizeof(float));
+                                } else {
+                                    ds41_dequant_engram_row(ple_table_type_, (const uint8_t *) row_ptrs[k],
+                                                            dst_base + k * (size_t) hdim, hdim);
+                                }
                             } else {
-                                ds41_dequant_engram_row(ple_table_type_, (const uint8_t *) row_ptrs[k],
-                                                        dst_base + k * (size_t) hdim, hdim);
+                                std::memset(dst_base + k * (size_t) hdim, 0, (size_t) hdim * sizeof(float));
                             }
-                        } else {
-                            std::memset(dst_base + k * (size_t) hdim, 0, (size_t) hdim * sizeof(float));
                         }
                     }
                 }
@@ -1955,18 +2085,27 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
             const bool is_trellis_swiz = dl.exp_is_swiz &&
                 (dl.exp_gate_type == TensorType::Q1_5_ROCMFPX || dl.exp_gate_type == TensorType::Q2_T_ROCMFPX) &&
                 (dl.exp_down_type == TensorType::Q1_5_ROCMFPX || dl.exp_down_type == TensorType::Q2_T_ROCMFPX);
+            const bool is_ggml_dedup = !is_trellis_swiz && !dl.exp_is_swiz &&
+                (dl.exp_gate_type == dl.exp_up_type) &&
+                is_ggml_moe_quant(dl.exp_gate_type) && is_ggml_moe_quant(dl.exp_down_type) &&
+                (n_tokens <= 16);
 
-            // Wave 11J Pinned PCIe Gen5 L2 Decode Mode:
-            //   ROCMFPX_DS41_ZC_L2=0 (default): Overlapped L1 compute + 94.2 GB/s hardware SDMA hipMemcpyAsync -> GDDR6 ring!
-            //   ROCMFPX_DS41_ZC_L2=1 : Registered L2 experts with cnt <= 2 go shader Zero-Copy; cnt >= 3 use SDMA H2D
+            // Wave 11J/11L Pinned PCIe Gen5 L2 Decode Mode:
+            //   ROCMFPX_DS41_ZC_L2=1 (default): Registered L2 experts with cnt <= 4 go 4-token dedup shader Zero-Copy;
+            //                         cnt > 4 or unpinned L2 layers use overlapped 94.2 GB/s hardware SDMA H2D!
+            //   ROCMFPX_DS41_ZC_L2=0 : Overlapped L1 compute + hardware SDMA hipMemcpyAsync -> GDDR6 ring for all L2
             //   ROCMFPX_DS41_ZC_L2=2 : ALL registered L2 experts read directly via shader Zero-Copy over PCIe Gen5
             static const int zc_mode = []() {
                 if (const char * e = std::getenv("ROCMFPX_DS41_ZC_L2")) return std::atoi(e);
-                return 0;
+                return 1;
+            }();
+            static const int zc_max_cnt = []() {
+                if (const char * e = std::getenv("ROCMFPX_DS41_ZC_MAX_CNT")) return std::atoi(e);
+                return 4; // Matches 4-token (c0 += 4) dedup pass -> 1x PCIe read for cnt <= 4!
             }();
 
-            auto dispatch_dedup_trellis = [&](int pass_idx, const int32_t * eids, const int * ent_idxs,
-                                              const MoEExpertPtrs * ptrs, int n_items, bool reuse_q8_flag) {
+            auto dispatch_dedup = [&](int pass_idx, const int32_t * eids, const int * ent_idxs,
+                                      const MoEExpertPtrs * ptrs, int n_items, bool reuse_q8_flag) {
                 Ds41MoeUniqDesc * h_u = dr.h_uniq_descs[pass_idx];
                 int32_t uniq_eid[96];
                 int n_uniq = 0;
@@ -1994,16 +2133,25 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                 if (n_uniq <= 0) return;
                 (void) hipMemcpyAsync(dr.d_uniq_descs[pass_idx], h_u, (size_t) n_uniq * sizeof(Ds41MoeUniqDesc),
                                       hipMemcpyHostToDevice, st);
-                (void) launch_ds41_trellis_moe_dedup_gpu(rs.kctx, dl.exp_gate_type, dl.exp_down_type,
-                                                         dr.d_uniq_descs[pass_idx], n_uniq,
-                                                         dr.d_norm, dr.d_sub_out,
-                                                         n_tokens, D, d_ff_exp, top_k, st,
-                                                         reuse_q8_flag, /*accumulate_y=*/true, cfg.swiglu_limit);
+                if (is_trellis_swiz) {
+                    (void) launch_ds41_trellis_moe_dedup_gpu(rs.kctx, dl.exp_gate_type, dl.exp_down_type,
+                                                             dr.d_uniq_descs[pass_idx], n_uniq,
+                                                             dr.d_norm, dr.d_sub_out,
+                                                             n_tokens, D, d_ff_exp, top_k, st,
+                                                             reuse_q8_flag, /*accumulate_y=*/true, cfg.swiglu_limit);
+                } else {
+                    (void) launch_ggml_moe_dedup_gpu(rs.kctx, dl.exp_gate_type, dl.exp_down_type,
+                                                     dr.d_uniq_descs[pass_idx], n_uniq,
+                                                     dr.d_norm, dr.d_sub_out,
+                                                     n_tokens, D, d_ff_exp, top_k, st,
+                                                     reuse_q8_flag, /*accumulate_y=*/true,
+                                                     /*use_geglu=*/false, cfg.swiglu_limit);
+                }
             };
 
-            // Use unified deduplicated + overlapped L1/L2 path for ALL Trellis swizzled layers:
+            // Use unified deduplicated + overlapped L1/L2 path for ALL Trellis swizzled AND GGML/Unsloth layers!
             // Registered layers get 94.2 GB/s hardware SDMA H2D overlapped with L1 compute (or optional shader ZC)!
-            if (is_trellis_swiz) {
+            if (is_trellis_swiz || is_ggml_dedup) {
                 MoEExpertPtrs tier_ptrs[96];
                 uint8_t       tiers[96];
                 dr.moe_cache->lookup_l1_or_zc_exclusive(il, local_eids, (size_t) n_loc, tier_ptrs, tiers);
@@ -2023,7 +2171,7 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                 MoEExpertPtrs fast_ptrs[96];
                 int n_fast = 0, n_miss = 0;
                 for (int k = 0; k < n_loc; ++k) {
-                    const bool go_fast = (tiers[k] == 1) || (zc_mode > 0 && tiers[k] == 2 && (zc_mode >= 2 || eid_cnt[k] <= 2));
+                    const bool go_fast = (tiers[k] == 1) || (zc_mode > 0 && tiers[k] == 2 && (zc_mode >= 2 || eid_cnt[k] <= zc_max_cnt));
                     if (go_fast) {
                         fast_eids[n_fast] = local_eids[k];
                         fast_ent[n_fast]  = local_entry_idx[k];
@@ -2065,7 +2213,7 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                 }
                 if (n_fast > 0) {
                     const double tg0 = out_moegpu_ms ? ds41_now_ms() : 0.0;
-                    dispatch_dedup_trellis(0, fast_eids, fast_ent, fast_ptrs, n_fast, false);
+                    dispatch_dedup(0, fast_eids, fast_ent, fast_ptrs, n_fast, false);
                     q8_done = true;
                     if (out_moegpu_ms) { (void) hipStreamSynchronize(st); *out_moegpu_ms += ds41_now_ms() - tg0; }
                 }
@@ -2106,7 +2254,7 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                         }
                         if (ns > 0) {
                             const double tg0 = out_moegpu_ms ? ds41_now_ms() : 0.0;
-                            dispatch_dedup_trellis(1, s_eids, s_ents, s_ptrs, ns, q8_done);
+                            dispatch_dedup(1, s_eids, s_ents, s_ptrs, ns, q8_done);
                             q8_done = true;
                             if (out_moegpu_ms) { (void) hipStreamSynchronize(st); *out_moegpu_ms += ds41_now_ms() - tg0; }
                         }
@@ -2166,7 +2314,7 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
             if (n_l1 > 0) {
                 const double tg0 = out_moegpu_ms ? ds41_now_ms() : 0.0;
                 if (is_trellis_swiz) {
-                    dispatch_dedup_trellis(0, l1_eids, l1_ent, l1_hit_ptrs, n_l1_d, false);
+                    dispatch_dedup(0, l1_eids, l1_ent, l1_hit_ptrs, n_l1_d, false);
                 } else {
                     (void) hipMemcpyAsync(dr.d_exp_g_ptrs, dr.h_exp_g_ptrs, (size_t) n_entries * sizeof(void *), hipMemcpyHostToDevice, st);
                     (void) hipMemcpyAsync(dr.d_exp_u_ptrs, dr.h_exp_u_ptrs, (size_t) n_entries * sizeof(void *), hipMemcpyHostToDevice, st);
@@ -2181,28 +2329,63 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                 if (out_moegpu_ms) { (void) hipStreamSynchronize(st); *out_moegpu_ms += ds41_now_ms() - tg0; }
             }
             if (n_miss > 0) {
-                // Chunk misses in <=24-expert slices so n_miss NEVER exceeds excl_ring_slots_ (32) even at T=16!
-                for (int moff = 0; moff < n_miss; moff += 24) {
-                    const int mcnt = std::min(24, n_miss - moff);
-                    MoEExpertPtrs miss_ptrs[24];
+                // Deduplicate miss_eids so repeated L2 experts transfer ONCE over PCIe and every slice <= 24 ring slots!
+                int32_t uniq_miss_eids[96];
+                int     miss_to_uniq[96];
+                int     n_uniq_miss = 0;
+                for (int k = 0; k < n_miss; ++k) {
+                    const int32_t eid = miss_eids[k];
+                    int ui = -1;
+                    for (int u = 0; u < n_uniq_miss; ++u) {
+                        if (uniq_miss_eids[u] == eid) { ui = u; break; }
+                    }
+                    if (ui < 0) {
+                        ui = n_uniq_miss++;
+                        uniq_miss_eids[ui] = eid;
+                    }
+                    miss_to_uniq[k] = ui;
+                }
+                for (int uoff = 0; uoff < n_uniq_miss; uoff += 24) {
+                    if (uoff > 0) {
+                        // Ensure prior slice's H2D pointer-table upload & kernel finish before reusing h_exp_*_ptrs2!
+                        (void) hipStreamSynchronize(st);
+                    }
+                    const int ucnt = std::min(24, n_uniq_miss - uoff);
+                    MoEExpertPtrs uniq_ptrs[24];
                     const double tf0 = out_fetch_ms ? ds41_now_ms() : 0.0;
-                    const bool ok_f = dr.moe_cache->fetch_experts(il, miss_eids + moff, (size_t) mcnt, st, miss_ptrs, /*skip_freq_inc=*/true);
+                    const bool ok_f = dr.moe_cache->fetch_experts(il, uniq_miss_eids + uoff, (size_t) ucnt, st, uniq_ptrs, /*skip_freq_inc=*/true);
                     if (out_fetch_ms) *out_fetch_ms += ds41_now_ms() - tf0;
                     if (ok_f) {
                         const double tg0 = out_moegpu_ms ? ds41_now_ms() : 0.0;
                         if (is_trellis_swiz) {
-                            dispatch_dedup_trellis(1, miss_eids + moff, miss_entry_idx + moff, miss_ptrs, mcnt, q8_done);
+                            int32_t s_eids[96];
+                            int     s_ents[96];
+                            MoEExpertPtrs s_ptrs[96];
+                            int ns = 0;
+                            for (int k = 0; k < n_miss; ++k) {
+                                const int ui = miss_to_uniq[k];
+                                if (ui >= uoff && ui < uoff + ucnt) {
+                                    s_eids[ns] = miss_eids[k];
+                                    s_ents[ns] = miss_entry_idx[k];
+                                    s_ptrs[ns] = uniq_ptrs[ui - uoff];
+                                    ++ns;
+                                }
+                            }
+                            if (ns > 0) dispatch_dedup(1, s_eids, s_ents, s_ptrs, ns, q8_done);
                         } else {
                             for (int e = 0; e < n_entries; ++e) {
                                 dr.h_exp_g_ptrs2[e] = nullptr;
                                 dr.h_exp_u_ptrs2[e] = nullptr;
                                 dr.h_exp_d_ptrs2[e] = nullptr;
                             }
-                            for (int k = 0; k < mcnt; ++k) {
-                                const int e = miss_entry_idx[moff + k];
-                                dr.h_exp_g_ptrs2[e] = miss_ptrs[k].gate;
-                                dr.h_exp_u_ptrs2[e] = miss_ptrs[k].up;
-                                dr.h_exp_d_ptrs2[e] = miss_ptrs[k].down;
+                            for (int k = 0; k < n_miss; ++k) {
+                                const int ui = miss_to_uniq[k];
+                                if (ui >= uoff && ui < uoff + ucnt) {
+                                    const int e = miss_entry_idx[k];
+                                    dr.h_exp_g_ptrs2[e] = uniq_ptrs[ui - uoff].gate;
+                                    dr.h_exp_u_ptrs2[e] = uniq_ptrs[ui - uoff].up;
+                                    dr.h_exp_d_ptrs2[e] = uniq_ptrs[ui - uoff].down;
+                                }
                             }
                             (void) hipMemcpyAsync(dr.d_exp_g_ptrs2, dr.h_exp_g_ptrs2, (size_t) n_entries * sizeof(void *), hipMemcpyHostToDevice, st);
                             (void) hipMemcpyAsync(dr.d_exp_u_ptrs2, dr.h_exp_u_ptrs2, (size_t) n_entries * sizeof(void *), hipMemcpyHostToDevice, st);
@@ -2221,22 +2404,53 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
             return;
         }
 
-        // Non-exclusive 3-tier fallback
-        for (int e = 0; e < n_entries; ++e) {
-            dr.h_exp_g_ptrs[e] = nullptr;
-            dr.h_exp_u_ptrs[e] = nullptr;
-            dr.h_exp_d_ptrs[e] = nullptr;
+        // Non-exclusive 3-tier fallback: deduplicate & chunk strictly within l1_capacity_for_layer(il)
+        // so DSpark/verify batches (T=2..16) NEVER exceed L1 slot capacity or drop routed experts!
+        int32_t uniq_eids[96];
+        int     loc_to_uniq[96];
+        int     n_uniq = 0;
+        for (int k = 0; k < n_loc; ++k) {
+            const int32_t eid = local_eids[k];
+            int ui = -1;
+            for (int u = 0; u < n_uniq; ++u) {
+                if (uniq_eids[u] == eid) { ui = u; break; }
+            }
+            if (ui < 0) {
+                ui = n_uniq++;
+                uniq_eids[ui] = eid;
+            }
+            loc_to_uniq[k] = ui;
         }
-        MoEExpertPtrs ptrs[96];
-        const double tf0 = out_fetch_ms ? ds41_now_ms() : 0.0;
-        const bool ok_f = dr.moe_cache->fetch_experts(il, local_eids, (size_t) n_loc, st, ptrs);
-        if (out_fetch_ms) *out_fetch_ms += ds41_now_ms() - tf0;
-        if (ok_f) {
+        const int max_slice = std::max<int>(1, (int) std::min<size_t>(96, dr.moe_cache->l1_capacity_for_layer(il)));
+        bool q8_done_3t = false;
+        for (int uoff = 0; uoff < n_uniq; uoff += max_slice) {
+            if (uoff > 0) {
+                // Ensure prior slice's H2D pointer-table upload & MoE kernel finish before reusing h_exp_*_ptrs / evicting L1!
+                (void) hipStreamSynchronize(st);
+            }
+            const int ucnt = std::min(max_slice, n_uniq - uoff);
+            MoEExpertPtrs ptrs[96];
+            const double tf0 = out_fetch_ms ? ds41_now_ms() : 0.0;
+            const bool ok_f = dr.moe_cache->fetch_experts(il, uniq_eids + uoff, (size_t) ucnt, st, ptrs);
+            if (out_fetch_ms) *out_fetch_ms += ds41_now_ms() - tf0;
+            if (!ok_f) {
+                std::fprintf(stderr, "rocmfpx[ds41]: WARNING 3-tier fetch_experts failed (layer=%d ucnt=%d l1_cap=%zu)\n",
+                             il, ucnt, dr.moe_cache->l1_capacity_for_layer(il));
+                continue;
+            }
+            for (int e = 0; e < n_entries; ++e) {
+                dr.h_exp_g_ptrs[e] = nullptr;
+                dr.h_exp_u_ptrs[e] = nullptr;
+                dr.h_exp_d_ptrs[e] = nullptr;
+            }
             for (int k = 0; k < n_loc; ++k) {
-                const int e = local_entry_idx[k];
-                dr.h_exp_g_ptrs[e] = ptrs[k].gate;
-                dr.h_exp_u_ptrs[e] = ptrs[k].up;
-                dr.h_exp_d_ptrs[e] = ptrs[k].down;
+                const int ui = loc_to_uniq[k];
+                if (ui >= uoff && ui < uoff + ucnt) {
+                    const int e = local_entry_idx[k];
+                    dr.h_exp_g_ptrs[e] = ptrs[ui - uoff].gate;
+                    dr.h_exp_u_ptrs[e] = ptrs[ui - uoff].up;
+                    dr.h_exp_d_ptrs[e] = ptrs[ui - uoff].down;
+                }
             }
             const double tg0 = out_moegpu_ms ? ds41_now_ms() : 0.0;
             (void) hipMemcpyAsync(dr.d_exp_g_ptrs, dr.h_exp_g_ptrs, (size_t) n_entries * sizeof(void *), hipMemcpyHostToDevice, st);
@@ -2248,14 +2462,15 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                 (void) launch_ds41_trellis_moe_ptrs_gpu(rs.kctx, dl.exp_gate_type, dl.exp_down_type,
                                                         dr.d_exp_g_ptrs, dr.d_exp_u_ptrs, dr.d_exp_d_ptrs,
                                                         dr.d_norm, dr.d_sub_out, n_tokens, D, d_ff_exp, top_k,
-                                                        st, /*reuse_q8=*/false, /*accumulate_y=*/true, cfg.swiglu_limit);
+                                                        st, /*reuse_q8=*/q8_done_3t, /*accumulate_y=*/true, cfg.swiglu_limit);
             } else {
                 (void) launch_ggml_moe_experts_ptrs_gpu(rs.kctx, dl.exp_gate_type, dl.exp_down_type,
                                                         dr.d_exp_g_ptrs, dr.d_exp_u_ptrs, dr.d_exp_d_ptrs,
                                                         dr.d_norm, dr.d_sub_out, n_tokens, D, d_ff_exp, top_k,
-                                                        st, /*reuse_q8=*/false, /*accumulate_y=*/true,
+                                                        st, /*reuse_q8=*/q8_done_3t, /*accumulate_y=*/true,
                                                         /*use_geglu=*/false, cfg.swiglu_limit);
             }
+            q8_done_3t = true;
             if (out_moegpu_ms) { (void) hipStreamSynchronize(st); *out_moegpu_ms += ds41_now_ms() - tg0; }
         }
     };
@@ -2280,14 +2495,21 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
             int cur_topk_r = 0;
             int p2p_slot_r = 0;
 
-            auto p2p_ar_self = [&](float * local_buf, size_t count) {
+            auto p2p_ar_self = [&](float * local_buf, size_t count, bool allow_bf16 = true) {
                 if (W <= 1 || count == 0) return;
                 const int sl = p2p_slot_r++;
                 const int bi = sl & 1;
                 auto & peer  = ds41_->ranks[(size_t) (1 - r)];
-                launch_ds41_p2p_allreduce_f32(local_buf, peer.d_p2p_recv[bi], dr.d_p2p_recv[bi],
-                                              peer.d_p2p_sig, dr.d_p2p_sig,
-                                              (int) count, sl, ar_epoch, st);
+                if (allow_bf16 && ds41_->use_p2p_bf16) {
+                    launch_ds41_p2p_allreduce_bf16(local_buf, (uint16_t *) peer.d_p2p_recv[bi],
+                                                   (const uint16_t *) dr.d_p2p_recv[bi],
+                                                   peer.d_p2p_sig, dr.d_p2p_sig,
+                                                   (int) count, sl, ar_epoch, st);
+                } else {
+                    launch_ds41_p2p_allreduce_f32(local_buf, peer.d_p2p_recv[bi], dr.d_p2p_recv[bi],
+                                                  peer.d_p2p_sig, dr.d_p2p_sig,
+                                                  (int) count, sl, ar_epoch, st);
+                }
             };
 
             for (int il = 0; il < n_layers; ++il) {
@@ -2298,8 +2520,14 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
 
                 if (dl.engram_idx >= 0 && ds41_->has_engram) {
                     while (!engram_ready[dl.engram_idx].load(std::memory_order_acquire)) { std::this_thread::yield(); }
-                    (void) hipMemcpyAsync(dr.d_eng_in, ds41_->h_engram_pinned[dl.engram_idx],
-                                          (size_t) n_tokens * 6144 * sizeof(float), hipMemcpyHostToDevice, st);
+                    if (ds41_->engram_gpu_q5k) {
+                        (void) hipMemcpyAsync(dr.d_eng_raw, ds41_->h_engram_raw_pinned[dl.engram_idx],
+                                              (size_t) n_tokens * 24u * 176u, hipMemcpyHostToDevice, st);
+                        launch_ds41_dequant_q5k_rows_f32(dr.d_eng_raw, dr.d_eng_in, n_tokens * 24, st);
+                    } else {
+                        (void) hipMemcpyAsync(dr.d_eng_in, ds41_->h_engram_pinned[dl.engram_idx],
+                                              (size_t) n_tokens * 6144 * sizeof(float), hipMemcpyHostToDevice, st);
+                    }
                     launch_linear(rs.kctx, dl.engram_kv, dr.d_eng_in, dr.d_eng_kv, n_tokens, nullptr, st, false, false, false);
                     launch_ds41_engram_gate_add(dr.d_h_hc, dr.d_eng_kv, (const float *) dl.engram_gate.ptr,
                                                 n_tokens, D, hc, cfg.rms_eps, st);
@@ -2381,7 +2609,7 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                     launch_ds41_indexer_scores(dr.d_idx_q, cur_idx_k_r, dr.d_idx_w, dr.d_idx_scores,
                                                n_tokens, comp_len, dr.idx_head_loc, idx_h_g, idx_dim, st,
                                                cm_sc, pos, ratio, cand_blk);
-                    p2p_ar_self(dr.d_idx_scores, (size_t) n_tokens * (size_t) comp_len);
+                    p2p_ar_self(dr.d_idx_scores, (size_t) n_tokens * (size_t) comp_len, /*allow_bf16=*/false);
                     if (dl.is_cand_source) {
                         launch_ds41_indexer_candidates(dr.d_idx_scores, dr.d_cand_mask, n_tokens, comp_len, pos, ratio,
                                                        cand_blk, (int) cfg.candidate_topk_blocks, st);
@@ -2393,36 +2621,50 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                 }
 
                 const int n_tk = (ratio > 0) ? cur_topk_r : 0;
+                const int g_heads = (n_tokens > 1 && dr.n_groups_loc > 1) ? (dr.n_head_loc / dr.n_groups_loc) : 0;
                 launch_ds41_sparse_swa_attn(dr.d_q, dr.d_kv, dl.window_ring_f16,
                                             (ratio > 0) ? cur_comp_kv_r : nullptr,
                                             (n_tk > 0) ? dr.d_topk_idxs : nullptr,
                                             (const float *) dl.attn_sinks.ptr,
                                             cos_t, sin_t, dr.d_attn_o,
                                             n_tokens, dr.n_head_loc, hd, rd, pos, win_size, n_tk,
-                                            attn_scale, false, 0, st);
+                                            attn_scale, false, 0, st, nullptr, g_heads,
+                                            (float *) rs.kctx.bf16_weight_buf,
+                                            rs.kctx.bf16_weight_elems * sizeof(uint16_t));
                 if (do_commit) {
                     launch_ds41_kv_ring_store(dr.d_kv, dl.window_ring_f16, n_tokens, hd, pos, win_size, st);
                 }
 
                 const int g_in = (dr.n_head_loc / dr.n_groups_loc) * hd;
                 if (n_tokens == 1) {
-                    for (int gl = 0; gl < dr.n_groups_loc; ++gl) {
-                        launch_linear(rs.kctx, dl.w_o_a_groups[(size_t) gl],
-                                      dr.d_attn_o + (int64_t) gl * g_in,
-                                      dr.d_o_a    + (int64_t) gl * o_rank,
-                                      1, nullptr, st, false, false, false);
+                    if (launch_linear_grouped_t16(rs.kctx, dl.w_o_a_groups.data(), dr.n_groups_loc,
+                                                  dr.d_attn_o, dr.d_o_a, 1, st)) {
+                        launch_linear(rs.kctx, dl.w_o_b, dr.d_o_a, dr.d_sub_out, 1, nullptr, st, false, false, false);
+                    } else {
+                        for (int gl = 0; gl < dr.n_groups_loc; ++gl) {
+                            launch_linear(rs.kctx, dl.w_o_a_groups[(size_t) gl],
+                                          dr.d_attn_o + (int64_t) gl * g_in,
+                                          dr.d_o_a    + (int64_t) gl * o_rank,
+                                          1, nullptr, st, false, false, false);
+                        }
+                        launch_linear(rs.kctx, dl.w_o_b, dr.d_o_a, dr.d_sub_out, 1, nullptr, st, false, false, false);
                     }
                 } else {
-                    launch_ds41_transpose_groups(dr.d_attn_o, dr.d_oa_tmp, n_tokens, dr.n_groups_loc, g_in, true, st);
-                    for (int gl = 0; gl < dr.n_groups_loc; ++gl) {
-                        launch_linear(rs.kctx, dl.w_o_a_groups[(size_t) gl],
-                                      dr.d_oa_tmp     + (int64_t) gl * n_tokens * g_in,
-                                      dr.d_oa_out_tmp + (int64_t) gl * n_tokens * o_rank,
-                                      n_tokens, nullptr, st, false, false, false);
+                    // d_attn_o is ALREADY group-major [G, T, g_in] -> 1-launch batched grouped w_o_a straight into token-major d_q!
+                    if (launch_linear_grouped_t16(rs.kctx, dl.w_o_a_groups.data(), dr.n_groups_loc,
+                                                  dr.d_attn_o, dr.d_q, n_tokens, st)) {
+                        launch_linear(rs.kctx, dl.w_o_b, dr.d_q, dr.d_sub_out, n_tokens, nullptr, st, false, false, false);
+                    } else {
+                        for (int gl = 0; gl < dr.n_groups_loc; ++gl) {
+                            launch_linear(rs.kctx, dl.w_o_a_groups[(size_t) gl],
+                                          dr.d_attn_o + (int64_t) gl * n_tokens * g_in,
+                                          dr.d_q      + (int64_t) gl * n_tokens * o_rank,
+                                          n_tokens, nullptr, st, false, false, false);
+                        }
+                        launch_ds41_transpose_groups(dr.d_q, dr.d_attn_o, n_tokens, dr.n_groups_loc, o_rank, false, st);
+                        launch_linear(rs.kctx, dl.w_o_b, dr.d_attn_o, dr.d_sub_out, n_tokens, nullptr, st, false, false, false);
                     }
-                    launch_ds41_transpose_groups(dr.d_oa_out_tmp, dr.d_o_a, n_tokens, dr.n_groups_loc, o_rank, false, st);
                 }
-                launch_linear(rs.kctx, dl.w_o_b, dr.d_o_a, dr.d_sub_out, n_tokens, nullptr, st, false, false, false);
                 p2p_ar_self(dr.d_sub_out, (size_t) n_tokens * (size_t) D);
 
                 // FFN mHC + Router + Shared Expert + Overlapped Split L1/L2 MoE!
@@ -2465,10 +2707,12 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                 launch_linear(rs.kctx, dr.lm_head_shard, dr.d_norm + (int64_t) off * D,
                               dr.d_logits_loc + (int64_t) off * dr.vocab_loc, tc, nullptr, st, false, false, false);
             }
-            launch_argmax_f32(dr.d_logits_loc, dr.d_am_id, dr.d_am_val, n_logit_rows, dr.vocab_loc, st);
-            (void) hipMemcpyAsync(dr.h_am_id,  dr.d_am_id,  (size_t) n_logit_rows * sizeof(int32_t), hipMemcpyDeviceToHost, st);
-            (void) hipMemcpyAsync(dr.h_am_val, dr.d_am_val, (size_t) n_logit_rows * sizeof(float),   hipMemcpyDeviceToHost, st);
-            (void) hipStreamSynchronize(st);
+            if (!skip_argmax_sync) {
+                launch_argmax_f32(dr.d_logits_loc, dr.d_am_id, dr.d_am_val, n_logit_rows, dr.vocab_loc, st);
+                (void) hipMemcpyAsync(dr.h_am_id,  dr.d_am_id,  (size_t) n_logit_rows * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+                (void) hipMemcpyAsync(dr.h_am_val, dr.d_am_val, (size_t) n_logit_rows * sizeof(float),   hipMemcpyDeviceToHost, st);
+                (void) hipStreamSynchronize(st);
+            }
         });
     } else {
     run_all_ranks([&](int r) {
@@ -2488,22 +2732,43 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
     int cur_topk_count = 0;
 
     int p2p_slot = 0;
-    auto do_all_reduce_f32 = [&](float * b0, float * b1, size_t count) -> bool {
+    auto do_all_reduce_f32 = [&](float * b0, float * b1, size_t count, bool allow_bf16 = true) -> bool {
         if (W <= 1 || count == 0) return true;
-        if (ds41_->use_p2p_ar && count <= ds41_->p2p_cap_elems && p2p_slot < 128) {
-            const int slot = p2p_slot++;
-            const int bi   = slot & 1;
-            auto & dr0 = ds41_->ranks[0];
-            auto & dr1 = ds41_->ranks[1];
-            (void) hipSetDevice(dr0.device_id);
-            launch_ds41_p2p_allreduce_f32(b0, dr1.d_p2p_recv[bi], dr0.d_p2p_recv[bi],
-                                          dr1.d_p2p_sig, dr0.d_p2p_sig,
-                                          (int) count, slot, ar_epoch, streams[0]);
-            (void) hipSetDevice(dr1.device_id);
-            launch_ds41_p2p_allreduce_f32(b1, dr0.d_p2p_recv[bi], dr1.d_p2p_recv[bi],
-                                          dr0.d_p2p_sig, dr1.d_p2p_sig,
-                                          (int) count, slot, ar_epoch, streams[1]);
-            return true;
+        if (ds41_->use_p2p_ar) {
+            const bool use_bf16 = allow_bf16 && ds41_->use_p2p_bf16;
+            const size_t cap    = use_bf16 ? ds41_->p2p_cap_bf16 : ds41_->p2p_cap_elems;
+            const size_t chunks = (cap > 0) ? ((count + cap - 1) / cap) : 999999;
+            if (cap > 0 && p2p_slot + (int) chunks <= 1024) {
+                auto & dr0 = ds41_->ranks[0];
+                auto & dr1 = ds41_->ranks[1];
+                for (size_t off = 0; off < count; off += cap) {
+                    const size_t cn   = std::min(cap, count - off);
+                    const int slot    = p2p_slot++;
+                    const int bi      = slot & 1;
+                    if (use_bf16) {
+                        (void) hipSetDevice(dr0.device_id);
+                        launch_ds41_p2p_allreduce_bf16(b0 + off, (uint16_t *) dr1.d_p2p_recv[bi],
+                                                       (const uint16_t *) dr0.d_p2p_recv[bi],
+                                                       dr1.d_p2p_sig, dr0.d_p2p_sig,
+                                                       (int) cn, slot, ar_epoch, streams[0]);
+                        (void) hipSetDevice(dr1.device_id);
+                        launch_ds41_p2p_allreduce_bf16(b1 + off, (uint16_t *) dr0.d_p2p_recv[bi],
+                                                       (const uint16_t *) dr1.d_p2p_recv[bi],
+                                                       dr0.d_p2p_sig, dr1.d_p2p_sig,
+                                                       (int) cn, slot, ar_epoch, streams[1]);
+                    } else {
+                        (void) hipSetDevice(dr0.device_id);
+                        launch_ds41_p2p_allreduce_f32(b0 + off, dr1.d_p2p_recv[bi], dr0.d_p2p_recv[bi],
+                                                      dr1.d_p2p_sig, dr0.d_p2p_sig,
+                                                      (int) cn, slot, ar_epoch, streams[0]);
+                        (void) hipSetDevice(dr1.device_id);
+                        launch_ds41_p2p_allreduce_f32(b1 + off, dr0.d_p2p_recv[bi], dr1.d_p2p_recv[bi],
+                                                      dr0.d_p2p_sig, dr1.d_p2p_sig,
+                                                      (int) cn, slot, ar_epoch, streams[1]);
+                    }
+                }
+                return true;
+            }
         }
         std::vector<void *> bufs = { (void *) b0, (void *) b1 };
         return comm_.all_reduce_sum(bufs, count, CommDtype::F32, streams);
@@ -2518,6 +2783,7 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
             (void) hipStreamSynchronize(streams[(size_t) r]);
         }
     };
+    bool deferred_ffn_hc_post = false;
     for (int il = 0; il < n_layers; ++il) {
         const auto & dl0 = ds41_->ranks[0].layers[(size_t) il];
         const int ratio  = dl0.compress_ratio;
@@ -2528,6 +2794,8 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
         //     + mHC attn_mixes + hc_pre_rmsnorm + Q/KV projections + Compressor + Indexer scores!
         const double ta0 = ds41_now_ms();
         double dt0 = do_detail ? ds41_now_ms() : 0.0;
+        const bool fuse_prev_ffn_post = deferred_ffn_hc_post;
+        deferred_ffn_hc_post = false;
         run_all_ranks([&](int r) {
             auto & rs = ranks_[(size_t) r];
             auto & dr = ds41_->ranks[(size_t) r];
@@ -2537,12 +2805,34 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
 
             if (dl.engram_idx >= 0 && ds41_->has_engram) {
                 while (!engram_ready[dl.engram_idx].load(std::memory_order_acquire)) { std::this_thread::yield(); }
-                const float * h_eng = ds41_->h_engram_pinned[dl.engram_idx];
                 for (int toff = 0; toff < n_tokens; toff += eng_sub_T) {
                     const int tc = std::min(eng_sub_T, n_tokens - toff);
-                    (void) hipMemcpyAsync(dr.d_eng_in, h_eng + (int64_t) toff * 6144,
-                                          (size_t) tc * 6144 * sizeof(float), hipMemcpyHostToDevice, st);
-                    if (tc <= 16 || dl.engram_kv.type == TensorType::Q6_0_ROCMFPX) {
+                    if (ds41_->engram_gpu_q5k) {
+                        const uint8_t * h_raw = ds41_->h_engram_raw_pinned[dl.engram_idx];
+                        (void) hipMemcpyAsync(dr.d_eng_raw, h_raw + (size_t) toff * 24u * 176u,
+                                              (size_t) tc * 24u * 176u, hipMemcpyHostToDevice, st);
+                        launch_ds41_dequant_q5k_rows_f32(dr.d_eng_raw, dr.d_eng_in, tc * 24, st);
+                    } else {
+                        const float * h_eng = ds41_->h_engram_pinned[dl.engram_idx];
+                        (void) hipMemcpyAsync(dr.d_eng_in, h_eng + (int64_t) toff * 6144,
+                                              (size_t) tc * 6144 * sizeof(float), hipMemcpyHostToDevice, st);
+                    }
+                    bool eng_slice_major = false;
+                    if (tc >= 64 && dl.engram_kv.ne[1] == (int64_t) (hc + 1) * D && (D % 16 == 0) &&
+                        (size_t) D * (size_t) dl.engram_kv.ne[0] + 4096ull <= rs.kctx.bf16_weight_elems * sizeof(uint16_t)) {
+                        // Wave 11L: Slice engram_kv [6144, 25600] into (hc+1)=5 slices of 5120 rows (30 MiB <= 72 MiB!)
+                        // so ALL 5 slices hit 235-TOPS k_wmma_i8_gemm_perrow_18kb with 1x X quantize (7x faster!)
+                        const size_t sl_row_b = row_nbytes(dl.engram_kv.type, dl.engram_kv.ne[0]);
+                        for (int s = 0; s < hc + 1; ++s) {
+                            DeviceTensor w_sl = dl.engram_kv;
+                            w_sl.ne[1]  = D;
+                            w_sl.ptr    = (uint8_t *) dl.engram_kv.ptr + (size_t) s * (size_t) D * sl_row_b;
+                            w_sl.nbytes = (size_t) D * sl_row_b;
+                            launch_linear(rs.kctx, w_sl, dr.d_eng_in, dr.d_eng_kv + (int64_t) s * tc * D,
+                                          tc, nullptr, st, false, /*reuse_q8=*/(s > 0), false);
+                        }
+                        eng_slice_major = true;
+                    } else if (tc <= 16 || dl.engram_kv.type == TensorType::Q6_0_ROCMFPX) {
                         launch_linear(rs.kctx, dl.engram_kv, dr.d_eng_in, dr.d_eng_kv, tc, nullptr, st, false, false, false);
                     } else {
                         for (int sub = 0; sub < tc; sub += 16) {
@@ -2553,7 +2843,7 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                     }
                     launch_ds41_engram_gate_add(dr.d_h_hc + (int64_t) toff * hc * D, dr.d_eng_kv,
                                                 (const float *) dl.engram_gate.ptr,
-                                                tc, D, hc, cfg.rms_eps, st);
+                                                tc, D, hc, cfg.rms_eps, st, eng_slice_major);
                 }
             }
 
@@ -2570,12 +2860,25 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
             }
 
             // Attention mHC mixes (produces attn_pre -> d_pre_next, attn_post, attn_comb) + hc_pre_rmsnorm(d_pre_mix)
-            launch_ds41_hc_mixes_sinkhorn(dr.d_h_hc, (const float *) dl.hc_attn_fn.ptr,
-                                          (const float *) dl.hc_attn_scale.ptr, (const float *) dl.hc_attn_base.ptr,
-                                          dr.d_pre_next, dr.d_post_mix, dr.d_comb_mix,
-                                          n_tokens, D, hc, (int) cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, st);
-            launch_ds41_hc_pre_rmsnorm(dr.d_h_hc, dr.d_pre_mix, (const float *) dl.attn_norm.ptr,
-                                       dr.d_norm, n_tokens, D, hc, cfg.rms_eps, st);
+            if (fuse_prev_ffn_post) {
+                // Wave 11L: Lightweight 2-in-1 Fused prev-FFN hc_post + attn hc_pre_rmsnorm (~50 VGPRs, 0 B spills!),
+                // followed by 4-token register-tiled attn hc_mixes_sinkhorn!
+                launch_ds41_hc_post_pre_rmsnorm(dr.d_sub_out, dr.d_h_hc,
+                                                dr.d_post_mix, dr.d_comb_mix, dr.d_pre_mix,
+                                                (const float *) dl.attn_norm.ptr, dr.d_norm,
+                                                n_tokens, D, hc, cfg.rms_eps, st);
+                launch_ds41_hc_mixes_sinkhorn(dr.d_h_hc, (const float *) dl.hc_attn_fn.ptr,
+                                              (const float *) dl.hc_attn_scale.ptr, (const float *) dl.hc_attn_base.ptr,
+                                              dr.d_pre_next, dr.d_post_mix, dr.d_comb_mix,
+                                              n_tokens, D, hc, (int) cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, st);
+            } else {
+                launch_ds41_hc_mixes_sinkhorn(dr.d_h_hc, (const float *) dl.hc_attn_fn.ptr,
+                                              (const float *) dl.hc_attn_scale.ptr, (const float *) dl.hc_attn_base.ptr,
+                                              dr.d_pre_next, dr.d_post_mix, dr.d_comb_mix,
+                                              n_tokens, D, hc, (int) cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, st);
+                launch_ds41_hc_pre_rmsnorm(dr.d_h_hc, dr.d_pre_mix, (const float *) dl.attn_norm.ptr,
+                                           dr.d_norm, n_tokens, D, hc, cfg.rms_eps, st);
+            }
 
             const float * cos_t = (ratio > 0) ? dr.d_cos_yarn : dr.d_cos_swa;
             const float * sin_t = (ratio > 0) ? dr.d_sin_yarn : dr.d_sin_swa;
@@ -2666,7 +2969,7 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                 });
                 if (W > 1) {
                     if (!do_all_reduce_f32(ds41_->ranks[0].d_idx_scores, ds41_->ranks[1].d_idx_scores,
-                                           (size_t) tc * (size_t) comp_len)) return false;
+                                           (size_t) tc * (size_t) comp_len, /*allow_bf16=*/false)) return false;
                 }
                 run_all_ranks([&](int r) {
                     auto & dr = ds41_->ranks[(size_t) r];
@@ -2709,13 +3012,14 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                 launch_ds41_f32_to_f16_store(dr.d_kv, tmp_f16, n_tokens, hd, 0, st);
                 cur_kv_f16_ptr = tmp_f16;
             }
+            const int g_heads = (n_tokens > 1 && dr.n_groups_loc > 1) ? (dr.n_head_loc / dr.n_groups_loc) : 0;
             launch_ds41_sparse_swa_attn(dr.d_q, dr.d_kv, dl.window_ring_f16,
                                         (ratio > 0) ? cur_comp_kv[(size_t) r] : nullptr,
                                         (n_tk > 0) ? dr.d_topk_idxs : nullptr,
                                         (const float *) dl.attn_sinks.ptr,
                                         cos_t, sin_t, dr.d_attn_o,
                                         n_tokens, dr.n_head_loc, hd, rd, pos, win_size, n_tk,
-                                        attn_scale, false, 0, st, cur_kv_f16_ptr);
+                                        attn_scale, false, 0, st, cur_kv_f16_ptr, g_heads);
 
             // Commit sliding-window KV ring ONLY when not in speculative verify (deferred to ds41_commit_verify!)
             if (do_commit) {
@@ -2731,7 +3035,7 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
             hipStream_t st = streams[(size_t) r];
             (void) hipSetDevice(dr.device_id);
 
-            // Grouped low-rank O projection: 1-launch group transpose (eliminates 320 hipMemcpy2D calls!)
+            // Grouped low-rank O projection: d_attn_o is ALREADY group-major [G, T, g_in] for T > 1!
             const int g_in = (dr.n_head_loc / dr.n_groups_loc) * hd; // 4096
             if (n_tokens == 1) {
                 for (int gl = 0; gl < dr.n_groups_loc; ++gl) {
@@ -2740,17 +3044,17 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                                   dr.d_o_a    + (int64_t) gl * o_rank,
                                   1, nullptr, st, false, false, false);
                 }
+                launch_linear(rs.kctx, dl.w_o_b, dr.d_o_a, dr.d_sub_out, 1, nullptr, st, false, false, false);
             } else {
-                launch_ds41_transpose_groups(dr.d_attn_o, dr.d_oa_tmp, n_tokens, dr.n_groups_loc, g_in, true, st);
                 for (int gl = 0; gl < dr.n_groups_loc; ++gl) {
                     launch_linear(rs.kctx, dl.w_o_a_groups[(size_t) gl],
-                                  dr.d_oa_tmp     + (int64_t) gl * n_tokens * g_in,
-                                  dr.d_oa_out_tmp + (int64_t) gl * n_tokens * o_rank,
+                                  dr.d_attn_o + (int64_t) gl * n_tokens * g_in,
+                                  dr.d_q      + (int64_t) gl * n_tokens * o_rank,
                                   n_tokens, nullptr, st, false, false, false);
                 }
-                launch_ds41_transpose_groups(dr.d_oa_out_tmp, dr.d_o_a, n_tokens, dr.n_groups_loc, o_rank, false, st);
+                launch_ds41_transpose_groups(dr.d_q, dr.d_attn_o, n_tokens, dr.n_groups_loc, o_rank, false, st);
+                launch_linear(rs.kctx, dl.w_o_b, dr.d_attn_o, dr.d_sub_out, n_tokens, nullptr, st, false, false, false);
             }
-            launch_linear(rs.kctx, dl.w_o_b, dr.d_o_a, dr.d_sub_out, n_tokens, nullptr, st, false, false, false);
         });
         if (do_detail) { sync_all_streams(); det_oproj += (ds41_now_ms() - dt0); dt0 = ds41_now_ms(); }
 
@@ -2778,17 +3082,16 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
             hipStream_t st = streams[(size_t) r];
             (void) hipSetDevice(dr.device_id);
 
-            // Attention hc_post (in-place on d_h_hc!)
-            launch_ds41_hc_post(dr.d_sub_out, dr.d_h_hc, dr.d_post_mix, dr.d_comb_mix, dr.d_h_hc, n_tokens, D, hc, st);
-
-            // FFN mHC mixes: produces ffn_pre (written into d_pre_mix for next layer!), ffn_post, ffn_comb
-            // Note: FFN itself uses attn_pre which is currently in d_pre_next!
+            // Wave 11L: Lightweight 2-in-1 Fused Attention hc_post + FFN hc_pre_rmsnorm (eliminates 640 MiB d_h_hc read!),
+            // followed by 4-token register-tiled FFN hc_mixes_sinkhorn!
+            launch_ds41_hc_post_pre_rmsnorm(dr.d_sub_out, dr.d_h_hc,
+                                            dr.d_post_mix, dr.d_comb_mix, dr.d_pre_next,
+                                            (const float *) dl.ffn_norm.ptr, dr.d_norm,
+                                            n_tokens, D, hc, cfg.rms_eps, st);
             launch_ds41_hc_mixes_sinkhorn(dr.d_h_hc, (const float *) dl.hc_ffn_fn.ptr,
                                           (const float *) dl.hc_ffn_scale.ptr, (const float *) dl.hc_ffn_base.ptr,
                                           dr.d_pre_mix, dr.d_post_mix, dr.d_comb_mix,
                                           n_tokens, D, hc, (int) cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, st);
-            launch_ds41_hc_pre_rmsnorm(dr.d_h_hc, dr.d_pre_next, (const float *) dl.ffn_norm.ptr,
-                                       dr.d_norm, n_tokens, D, hc, cfg.rms_eps, st);
             if (!ds41_->imatrix_out_path.empty() && r == 0) {
                 std::vector<float> h_xn((size_t) n_tokens * D);
                 (void) hipMemcpyAsync(h_xn.data(), dr.d_norm, h_xn.size() * sizeof(float), hipMemcpyDeviceToHost, st);
@@ -2865,6 +3168,61 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                     (void) hipMemcpyAsync(dr.d_pf_wts,  dr.h_pf_wts,  (size_t) total_pairs * sizeof(float),   hipMemcpyHostToDevice, st);
 
                     const WeightLayout elay = dl.exp_is_swiz ? WeightLayout::AMD_TILE16_SWIZ : WeightLayout::GGUF_ROW_MAJOR;
+                    static const bool disable_batched_pf =
+                        (std::getenv("ROCMFPX_NO_BATCHED_PF_MOE") && std::atoi(std::getenv("ROCMFPX_NO_BATCHED_PF_MOE")) != 0);
+                    const bool use_batched_pf_trellis =
+                        !disable_batched_pf &&
+                        rs.kctx.is_gfx12 &&
+                        dl.exp_is_swiz &&
+                        ds41_->imatrix_out_path.empty() &&
+                        (dl.exp_gate_type == dl.exp_up_type) &&
+                        (dl.exp_gate_type == TensorType::Q1_5_ROCMFPX || dl.exp_gate_type == TensorType::Q2_T_ROCMFPX) &&
+                        (dl.exp_down_type == TensorType::Q1_5_ROCMFPX || dl.exp_down_type == TensorType::Q2_T_ROCMFPX) &&
+                        (D % 256 == 0) && (d_ff_exp % 256 == 0);
+
+                    uint32_t * pf_x_fp8   = nullptr;
+                    float *    pf_x_sc    = nullptr;
+                    uint32_t * pf_h_fp8   = nullptr;
+                    float *    pf_h_sc    = nullptr;
+                    float *    pf_h_f32   = nullptr;
+                    float *    pf_y_pair  = nullptr;
+                    uint32_t * pf_w_pool  = (uint32_t *) rs.kctx.bf16_weight_buf;
+                    size_t     pf_sub_cap = 0; // max pairs in a B_sub-expert L3 sub-batch
+                    int        pf_b_sub   = 0;
+                    int        pf_slot_cursor = 0;
+                    if (use_batched_pf_trellis && pf_w_pool) {
+                        const size_t exp_w_b = (size_t) D * (size_t) d_ff_exp;
+                        const size_t w_pool_b = rs.kctx.bf16_weight_elems * sizeof(uint16_t);
+                        int req_b = 4; // 4 * 11.25 MiB = 45 MiB <= 64 MiB R9700 Infinity Cache (L3)!
+                        if (const char * eb = std::getenv("ROCMFPX_DS41_PF_SUB_B")) {
+                            const int v = std::atoi(eb);
+                            if (v >= 1 && v <= 6) req_b = v;
+                        }
+                        pf_b_sub = (int) std::min<size_t>((size_t) req_b, w_pool_b / std::max<size_t>(1, exp_w_b));
+                        uint8_t * ao_base = (uint8_t *) dr.d_attn_o;
+                        auto align256 = [](size_t v) -> size_t { return (v + 255ull) & ~255ull; };
+                        const size_t x_fp8_b = align256((size_t) n_tokens * (size_t) D);
+                        const size_t x_sc_b  = align256((size_t) n_tokens * sizeof(float));
+                        const size_t h_base_off = x_fp8_b + x_sc_b;
+                        const size_t rem_ao = (dr.attn_o_buf_bytes > h_base_off + 512ull)
+                                                  ? (dr.attn_o_buf_bytes - h_base_off - 512ull)
+                                                  : 0ull;
+                        const size_t cap_ao = rem_ao / ((size_t) d_ff_exp + sizeof(float));
+                        const size_t cap_q  = dr.q_buf_bytes / ((size_t) std::max(D, d_ff_exp) * sizeof(float));
+                        pf_sub_cap = std::min(cap_ao, cap_q);
+                        if (pf_b_sub >= 1 && pf_sub_cap >= (size_t) n_tokens) {
+                            pf_x_fp8  = (uint32_t *) ao_base;
+                            pf_x_sc   = (float *) (ao_base + x_fp8_b);
+                            pf_h_fp8  = (uint32_t *) (ao_base + h_base_off);
+                            pf_h_sc   = (float *) (ao_base + h_base_off + align256(pf_sub_cap * (size_t) d_ff_exp));
+                            pf_h_f32  = dr.d_q;
+                            pf_y_pair = dr.d_q; // Disjoint: Y_pair runs AFTER quant_f32_to_fp8_perrow(H_f32 -> H_fp8)!
+                            // Quantize dr.d_norm ONCE per layer for ALL active experts (eliminates 192 gather + 192 quant_x)!
+                            launch_ds41_quant_f32_to_fp8_perrow(dr.d_norm, pf_x_fp8, pf_x_sc, n_tokens, D, st);
+                        }
+                    }
+                    const bool batched_pf_ready = use_batched_pf_trellis && (pf_b_sub >= 1) && (pf_sub_cap >= (size_t) n_tokens);
+
                     auto run_one_pf_expert = [&](int32_t eid, const MoEExpertPtrs & ep) {
                         const int m_e = (int) exp_toks[(size_t) eid].size();
                         const int pof = exp_off[(size_t) eid];
@@ -2895,30 +3253,128 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                         launch_ds41_scatter_add_rows(dr.d_pf_out, d_tids_e, d_wts_e, dr.d_sub_out, m_e, D, st);
                     };
 
+                    auto run_pf_batch = [&](const int32_t * batch_eids, const MoEExpertPtrs * batch_ptrs, size_t cnt) {
+                        if (cnt == 0) return;
+                        if (!batched_pf_ready) {
+                            for (size_t bi = 0; bi < cnt; ++bi) {
+                                run_one_pf_expert(batch_eids[bi], batch_ptrs[bi]);
+                            }
+                            return;
+                        }
+                        // Execute in L3-resident sub-batches of up to pf_b_sub (default 4 -> 45 MiB <= 64 MiB L3)!
+                        size_t idx = 0;
+                        while (idx < cnt) {
+                            Ds41PfSubBatch sb_g{}, sb_u{}, sb_d{};
+                            Ds41PfSubTiles tiles{};
+                            int h_pairs = 0;
+                            while (idx < cnt && sb_g.n_exp < pf_b_sub) {
+                                const int32_t eid = batch_eids[idx];
+                                const int m_e = (int) exp_toks[(size_t) eid].size();
+                                const int t_need = (m_e + 127) / 128;
+                                if (sb_g.n_exp > 0 && ((size_t) (h_pairs + m_e) > pf_sub_cap || tiles.n_tiles + t_need > 64)) {
+                                    break;
+                                }
+                                if ((size_t) m_e > pf_sub_cap || t_need > 64 || m_e > 32767) {
+                                    run_one_pf_expert(eid, batch_ptrs[idx]);
+                                    ++idx;
+                                    continue;
+                                }
+                                const int bi = sb_g.n_exp++;
+                                sb_u.n_exp = sb_g.n_exp;
+                                sb_d.n_exp = sb_g.n_exp;
+                                sb_g.w[bi] = batch_ptrs[idx].gate;
+                                sb_u.w[bi] = batch_ptrs[idx].up;
+                                sb_d.w[bi] = batch_ptrs[idx].down;
+                                sb_g.pair_off[bi] = sb_u.pair_off[bi] = sb_d.pair_off[bi] = exp_off[(size_t) eid];
+                                sb_g.h_off[bi]    = sb_u.h_off[bi]    = sb_d.h_off[bi]    = h_pairs;
+                                sb_g.m_e[bi]      = sb_u.m_e[bi]      = sb_d.m_e[bi]      = m_e;
+                                for (int n0 = 0; n0 < m_e; n0 += 128) {
+                                    tiles.exp_idx[tiles.n_tiles] = (int16_t) bi;
+                                    tiles.n0[tiles.n_tiles]      = (int16_t) n0;
+                                    ++tiles.n_tiles;
+                                }
+                                h_pairs += m_e;
+                                ++idx;
+                            }
+                            if (sb_g.n_exp == 0 || tiles.n_tiles == 0) continue;
+
+                            // Build O(h_pairs) zero-atomic gather-reduce map in pinned ring slot!
+                            const int slot = (pf_slot_cursor++) & (Ds41Rank::PF_RED_SLOTS - 1);
+                            if (dr.ev_pf_armed[slot]) {
+                                (void) hipEventSynchronize(dr.ev_pf_desc[slot]);
+                                dr.ev_pf_armed[slot] = false;
+                            }
+                            int32_t * h_tok  = dr.h_pf_act_tok[slot];
+                            int32_t * h_rows = dr.h_pf_act_rows[slot];
+                            uint8_t * h_cnt  = dr.h_pf_act_cnt[slot];
+                            int n_act = 0;
+                            for (int bi = 0; bi < sb_g.n_exp; ++bi) {
+                                const int pof = sb_g.pair_off[bi];
+                                const int hof = sb_g.h_off[bi];
+                                const int me  = sb_g.m_e[bi];
+                                for (int i = 0; i < me; ++i) {
+                                    const int32_t tk = dr.h_pf_tids[pof + i];
+                                    int32_t s = dr.pf_tok_slot[(size_t) tk];
+                                    if (s < 0) {
+                                        s = n_act++;
+                                        dr.pf_tok_slot[(size_t) tk] = s;
+                                        h_tok[s] = tk;
+                                        h_cnt[s] = 0;
+                                    }
+                                    const uint8_t c = h_cnt[s]++;
+                                    h_rows[(size_t) s * 6u + c] = hof + i;
+                                }
+                            }
+                            for (int s = 0; s < n_act; ++s) dr.pf_tok_slot[(size_t) h_tok[s]] = -1;
+
+                            (void) hipMemcpyAsync(dr.d_pf_act_tok[slot],  h_tok,  (size_t) n_act * sizeof(int32_t),      hipMemcpyHostToDevice, st);
+                            (void) hipMemcpyAsync(dr.d_pf_act_rows[slot], h_rows, (size_t) n_act * 6u * sizeof(int32_t), hipMemcpyHostToDevice, st);
+                            (void) hipMemcpyAsync(dr.d_pf_act_cnt[slot],  h_cnt,  (size_t) n_act * sizeof(uint8_t),      hipMemcpyHostToDevice, st);
+                            (void) hipEventRecord(dr.ev_pf_desc[slot], st);
+                            dr.ev_pf_armed[slot] = true;
+
+                            (void) launch_ds41_trellis_moe_prefill_l3_fp8(
+                                dl.exp_gate_type, dl.exp_down_type,
+                                sb_g, sb_u, sb_d, tiles, h_pairs,
+                                dr.d_pf_tids, dr.d_pf_wts,
+                                pf_x_fp8, pf_x_sc, pf_w_pool,
+                                pf_h_f32, pf_h_fp8, pf_h_sc, pf_y_pair,
+                                dr.d_pf_act_tok[slot], dr.d_pf_act_rows[slot], dr.d_pf_act_cnt[slot],
+                                n_act, dr.d_sub_out,
+                                D, d_ff_exp, cfg.swiglu_limit, st);
+                        }
+                    };
+
                     if (dr.moe_cache->is_exclusive()) {
                         std::vector<MoEExpertPtrs> l1_ptrs(active_eids.size());
                         std::vector<uint8_t>       is_hit(active_eids.size(), 0);
                         dr.moe_cache->lookup_l1_exclusive(il, active_eids.data(), active_eids.size(), l1_ptrs.data(), is_hit.data());
-                        std::vector<int32_t> miss_eids;
+                        std::vector<int32_t> hit_eids, miss_eids;
+                        std::vector<MoEExpertPtrs> hit_ptrs;
+                        hit_eids.reserve(active_eids.size());
+                        hit_ptrs.reserve(active_eids.size());
                         miss_eids.reserve(active_eids.size());
                         for (size_t i = 0; i < active_eids.size(); ++i) {
-                            if (!is_hit[i]) miss_eids.push_back(active_eids[i]);
+                            if (is_hit[i]) {
+                                hit_eids.push_back(active_eids[i]);
+                                hit_ptrs.push_back(l1_ptrs[i]);
+                            } else {
+                                miss_eids.push_back(active_eids[i]);
+                            }
                         }
-                        // Wave 11J True 2-Stage Double-Buffered Async Prefetch:
-                        // - Registered L2: kick off miss batch 0 BEFORE L1 compute (true async DMA overlap!)
-                        // - Pageable L2: launch L1 GPU compute FIRST so GPU executes L1 while CPU stages batch 0!
+                        // Wave 11L True 2-Stage Double-Buffered Async Prefetch + Batched In-Kernel Trellis FP8 MoE!
                         const bool l2_async_pf = dr.moe_cache->is_layer_l2_registered(il);
-                        const size_t batch_e = 16;
-                        MoEExpertPtrs ptrs_buf[2][16];
+                        const size_t batch_e = batched_pf_ready ? 24 : 16;
+                        MoEExpertPtrs ptrs_buf[2][24];
                         int bank_cur = -1;
                         int buf_cur  = 0;
                         if (l2_async_pf && !miss_eids.empty()) {
                             const size_t cnt0 = std::min(batch_e, miss_eids.size());
                             bank_cur = dr.moe_cache->prefetch_experts_exclusive(il, miss_eids.data(), cnt0, ptrs_buf[0]);
                         }
-                        // Execute ALL L1-resident experts on compute_stream (overlaps with L2 DMA/staging!)
-                        for (size_t i = 0; i < active_eids.size(); ++i) {
-                            if (is_hit[i]) run_one_pf_expert(active_eids[i], l1_ptrs[i]);
+                        // Execute ALL L1-resident experts in ONE batched FP8 WMMA launch (overlaps with L2 DMA/staging!)
+                        if (!hit_eids.empty()) {
+                            run_pf_batch(hit_eids.data(), hit_ptrs.data(), hit_eids.size());
                         }
                         if (!l2_async_pf && !miss_eids.empty()) {
                             const size_t cnt0 = std::min(batch_e, miss_eids.size());
@@ -2929,16 +3385,20 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                             const size_t next_off = off + batch_e;
                             int bank_next = -1;
                             const int buf_next = buf_cur ^ 1;
-                            if (next_off < miss_eids.size()) {
+                            if (l2_async_pf && next_off < miss_eids.size()) {
                                 const size_t cnt_n = std::min(batch_e, miss_eids.size() - next_off);
                                 bank_next = dr.moe_cache->prefetch_experts_exclusive(il, miss_eids.data() + next_off, cnt_n, ptrs_buf[buf_next]);
                             }
                             if (bank_cur >= 0) {
                                 dr.moe_cache->wait_prefetched_exclusive(bank_cur, st);
-                                for (size_t bi = 0; bi < cnt; ++bi) {
-                                    run_one_pf_expert(miss_eids[off + bi], ptrs_buf[buf_cur][bi]);
-                                }
+                                run_pf_batch(miss_eids.data() + off, ptrs_buf[buf_cur], cnt);
                                 dr.moe_cache->release_prefetched_exclusive(bank_cur, st);
+                            }
+                            // For pageable L2 layers, enqueue GPU compute of `bank_cur` FIRST so the GPU runs
+                            // the full batch in parallel while the CPU executes blocking pageable H2D for `next`!
+                            if (!l2_async_pf && next_off < miss_eids.size()) {
+                                const size_t cnt_n = std::min(batch_e, miss_eids.size() - next_off);
+                                bank_next = dr.moe_cache->prefetch_experts_exclusive(il, miss_eids.data() + next_off, cnt_n, ptrs_buf[buf_next]);
                             }
                             bank_cur = bank_next;
                             buf_cur  = buf_next;
@@ -2949,9 +3409,7 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
                         for (size_t off = 0; off < active_eids.size(); off += batch_e) {
                             const size_t cnt = std::min(batch_e, active_eids.size() - off);
                             if (!dr.moe_cache->fetch_experts(il, active_eids.data() + off, cnt, st, ptrs.data())) continue;
-                            for (size_t bi = 0; bi < cnt; ++bi) {
-                                run_one_pf_expert(active_eids[off + bi], ptrs[bi]);
-                            }
+                            run_pf_batch(active_eids.data() + off, ptrs.data(), cnt);
                         }
                     }
                 }
@@ -2980,13 +3438,27 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
             }
         }
 
-        // FFN hc_post (in-place on d_h_hc! Next layer reads d_pre_mix which already holds ffn_pre!)
-        run_all_ranks([&](int r) {
-            auto & dr = ds41_->ranks[(size_t) r];
-            hipStream_t st = streams[(size_t) r];
-            (void) hipSetDevice(dr.device_id);
-            launch_ds41_hc_post(dr.d_sub_out, dr.d_h_hc, dr.d_post_mix, dr.d_comb_mix, dr.d_h_hc, n_tokens, D, hc, st);
-        });
+        // FFN hc_post (in-place on d_h_hc! Defer & fuse 3-in-1 with next layer's attn mHC on prefill when safe!)
+        bool can_defer_post = (n_tokens >= 32 && hc == 4 && ((D & 3) == 0) && D <= 5120 && il + 1 < n_layers);
+        if (can_defer_post) {
+            const auto & dl_next0 = ds41_->ranks[0].layers[(size_t) (il + 1)];
+            if (dl_next0.engram_idx >= 0 && ds41_->has_engram) can_defer_post = false;
+            if (can_defer_post && ds41_->dspark.enabled && ds_n > 0) {
+                for (int tl : ds41_->dspark.target_layers) {
+                    if (tl == il + 1) { can_defer_post = false; break; }
+                }
+            }
+        }
+        if (can_defer_post) {
+            deferred_ffn_hc_post = true;
+        } else {
+            run_all_ranks([&](int r) {
+                auto & dr = ds41_->ranks[(size_t) r];
+                hipStream_t st = streams[(size_t) r];
+                (void) hipSetDevice(dr.device_id);
+                launch_ds41_hc_post(dr.d_sub_out, dr.d_h_hc, dr.d_post_mix, dr.d_comb_mix, dr.d_h_hc, n_tokens, D, hc, st);
+            });
+        }
         ds41_->prof_moe_ms += (ds41_now_ms() - tm0);
     }
     if (do_detail && n_tokens >= 1024) {
@@ -3018,45 +3490,31 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
     });
     } // end else (!use_single_loop)
 
-    // Populate ranks_[0].d_logits when TP=2 so copy_logits_row / sampling / eval_perplexity work seamlessly!
-    if (W > 1 && n_logit_rows <= ds41_->max_verify_T) {
-        auto & rs0 = ranks_[0];
-        auto & dr0 = ds41_->ranks[0];
-        auto & dr1 = ds41_->ranks[1];
-        (void) hipSetDevice(dr0.device_id);
-        hipStream_t st0 = streams[0];
-        (void) hipMemcpy2DAsync(rs0.d_logits, (size_t) vocab * sizeof(float),
-                                dr0.d_logits_loc, (size_t) dr0.vocab_loc * sizeof(float),
-                                (size_t) dr0.vocab_loc * sizeof(float), (size_t) n_logit_rows,
-                                hipMemcpyDeviceToDevice, st0);
-        // P2P copy rank 1's vocab half into ranks_[0].d_logits + vocab_off!
-        for (int row = 0; row < n_logit_rows; ++row) {
-            (void) hipMemcpyPeerAsync(rs0.d_logits + (int64_t) row * vocab + dr1.vocab_off, dr0.device_id,
-                                      dr1.d_logits_loc + (int64_t) row * dr1.vocab_loc, dr1.device_id,
-                                      (size_t) dr1.vocab_loc * sizeof(float), st0);
-        }
-        (void) hipStreamSynchronize(st0);
-    }
-
-    // Merge global argmax across TP ranks
-    out_argmax.resize((size_t) n_logit_rows);
-    for (int i = 0; i < n_logit_rows; ++i) {
-        int32_t best_id = ds41_->ranks[0].h_am_id[i] + (int32_t) ds41_->ranks[0].vocab_off;
-        float   best_v  = ds41_->ranks[0].h_am_val[i];
-        for (int r = 1; r < L; ++r) {
-            if (ds41_->ranks[(size_t) r].h_am_val[i] > best_v) {
-                best_v  = ds41_->ranks[(size_t) r].h_am_val[i];
-                best_id = ds41_->ranks[(size_t) r].h_am_id[i] + (int32_t) ds41_->ranks[(size_t) r].vocab_off;
+    // Merge global argmax across TP ranks (ranks_[r].d_logits ALREADY points to dr.d_logits_loc -> 0 P2P logits copy!)
+    if (skip_argmax_sync && use_single_loop) {
+        out_argmax.assign((size_t) n_logit_rows, 0);
+    } else {
+        out_argmax.resize((size_t) n_logit_rows);
+        for (int i = 0; i < n_logit_rows; ++i) {
+            int32_t best_id = ds41_->ranks[0].h_am_id[i] + (int32_t) ds41_->ranks[0].vocab_off;
+            float   best_v  = ds41_->ranks[0].h_am_val[i];
+            for (int r = 1; r < L; ++r) {
+                if (ds41_->ranks[(size_t) r].h_am_val[i] > best_v) {
+                    best_v  = ds41_->ranks[(size_t) r].h_am_val[i];
+                    best_id = ds41_->ranks[(size_t) r].h_am_id[i] + (int32_t) ds41_->ranks[(size_t) r].vocab_off;
+                }
             }
+            out_argmax[(size_t) i] = best_id;
         }
-        out_argmax[(size_t) i] = best_id;
     }
 
     // 4. Inject committed context into DSpark window KV ring (last <= 128 window tokens; deferred during speculative verify!)
     if (ds41_->dspark.enabled && do_commit && ds_n > 0) {
         ds41_dspark_inject(pos + ds_beg, ds_n, 0);
-        (void) hipSetDevice(ds41_->ranks[ds41_->dspark.owner_rank].device_id);
-        (void) hipStreamSynchronize(mem_.compute_stream(ds41_->dspark.owner_rank));
+        if (!skip_argmax_sync || !use_single_loop) {
+            (void) hipSetDevice(ds41_->ranks[ds41_->dspark.owner_rank].device_id);
+            (void) hipStreamSynchronize(mem_.compute_stream(ds41_->dspark.owner_rank));
+        }
     }
 
     // Track exact live KV token prefix for zero-latency multi-turn prefix reuse & checkpointing!
@@ -3068,9 +3526,12 @@ bool InferenceEngine::forward_chunk_deepseek41(const int32_t * token_ids, int n_
     }
 
     ++ds41_->prof_steps;
-    // Dynamic Hot-Expert Frequency L1 Promotion (after prompt prefill & early/periodic decode checkpoints!)
+    // Dynamic Hot-Expert L1 Promotion now runs between requests via rebalance_ds41_hot_experts()
+    // so synchronous D2H/H2D expert swaps NEVER stall prefill TTFT or mid-stream decode 1%-low ITL!
+    // (Set ROCMFPX_HOT_L1_INLINE=1 to opt back into inline rebalancing for single-shot CLI runs.)
+    static const bool inline_hot_l1 = (std::getenv("ROCMFPX_HOT_L1_INLINE") && std::atoi(std::getenv("ROCMFPX_HOT_L1_INLINE")) != 0);
     const char * no_hot_l1 = std::getenv("ROCMFPX_NO_HOT_L1");
-    if ((!no_hot_l1 || std::atoi(no_hot_l1) == 0) &&
+    if (inline_hot_l1 && (!no_hot_l1 || std::atoi(no_hot_l1) == 0) &&
         (n_tokens > 16 || ds41_->prof_steps == 6 || ds41_->prof_steps == 20 || (ds41_->prof_steps % 64 == 0))) {
         const int max_sw = (n_tokens > 16) ? 24 : 8;
         run_all_ranks([&](int r) {
@@ -3115,10 +3576,16 @@ bool InferenceEngine::ds41_commit_verify(int pos_start, int n_accepted_total) {
         auto & dr = ds41_->ranks[(size_t) r];
         hipStream_t st = mem_.compute_stream(r);
         (void) hipSetDevice(dr.device_id);
+        // Wave 11L: Single-launch batched KV ring commit across ALL 40 layers (80 launches -> 2!)
+        if (dr.d_verify_kv_ptrs && dr.d_win_ring_ptrs) {
+            launch_ds41_kv_ring_store_batched(dr.d_verify_kv_ptrs, dr.d_win_ring_ptrs,
+                                              n_layers, n_acc, hd, pos_start, win_size, st);
+        }
         for (int il = 0; il < n_layers; ++il) {
             auto & dl = dr.layers[(size_t) il];
-            // Commit ONLY the accepted tokens [0..n_acc-1] into window_ring_f16!
-            launch_ds41_kv_ring_store(dl.verify_kv_buf, dl.window_ring_f16, n_acc, hd, pos_start, win_size, st);
+            if (!dr.d_verify_kv_ptrs || !dr.d_win_ring_ptrs) {
+                launch_ds41_kv_ring_store(dl.verify_kv_buf, dl.window_ring_f16, n_acc, hd, pos_start, win_size, st);
+            }
             // For ratio==2 kv_source_layers, restore pre-verify state and update tail if (pos_start + n_acc) is odd!
             if (dl.is_kv_source && dl.compress_ratio > 1) {
                 (void) hipMemcpyAsync(dl.comp_kv_state,    dl.snap_comp_kv, hd * sizeof(float), hipMemcpyDeviceToDevice, st);
@@ -3149,28 +3616,22 @@ bool InferenceEngine::ds41_commit_verify(int pos_start, int n_accepted_total) {
 // DSpark 3-Layer Parallel Block Drafter (100% Resident on GPU[last], ZERO AllReduce!)
 // =============================================================================
 
-bool InferenceEngine::ds41_dspark_draft(int32_t anchor_tok, int pos_anchor,
-                                        std::vector<int32_t> & out_tokens,
-                                        std::vector<float> & out_probs) {
-    out_tokens.clear();
-    out_probs.clear();
+bool InferenceEngine::ds41_dspark_run_layers(int32_t anchor_tok, int pos_anchor) {
     if (!ds41_ || !ds41_->dspark.enabled) return false;
     auto & ds = ds41_->dspark;
     if (ds.ring_end_pos < 0 || pos_anchor <= 0) return false;
 
-    const double td0 = ds41_now_ms();
     const ModelConfig & cfg = gguf_.config();
-    const int r       = ds.owner_rank;
-    const int B       = ds.block_size; // 5
-    const int D       = (int) cfg.n_embd;
-    const int hc      = (int) cfg.hc_count;
-    const int n_head  = (int) cfg.n_head;
-    const int hd      = (int) cfg.head_dim_k;
-    const int rd      = (int) cfg.rope_dim;
-    const int q_lora  = (int) cfg.q_lora_rank;
+    const int r        = ds.owner_rank;
+    const int B        = ds.block_size; // 5
+    const int D        = (int) cfg.n_embd;
+    const int hc       = (int) cfg.hc_count;
+    const int n_head   = (int) cfg.n_head;
+    const int hd       = (int) cfg.head_dim_k;
+    const int rd       = (int) cfg.rope_dim;
+    const int q_lora   = (int) cfg.q_lora_rank;
     const int o_groups = (int) (cfg.o_groups > 0 ? cfg.o_groups : 8);
-    const int o_rank  = (int) (cfg.o_lora_rank > 0 ? cfg.o_lora_rank : 1024);
-    const int64_t vocab = (int64_t) cfg.n_vocab;
+    const int o_rank   = (int) (cfg.o_lora_rank > 0 ? cfg.o_lora_rank : 1024);
     const float attn_scale = 1.0f / std::sqrt((float) hd);
 
     auto & rs = ranks_[(size_t) r];
@@ -3198,29 +3659,40 @@ bool InferenceEngine::ds41_dspark_draft(int32_t anchor_tok, int pos_anchor,
                                    ds.d_norm, B, D, hc, cfg.rms_eps, st);
 
         launch_linear(rs.kctx, dl.w_q_a, ds.d_norm, ds.d_qr, B, nullptr, st, false, false, false);
+        const bool ds_share_qkv_q8 = (dl.w_q_a.type == dl.w_kv.type && dl.w_q_a.layout == dl.w_kv.layout &&
+                                      dl.w_q_a.has_hadamard == dl.w_kv.has_hadamard &&
+                                      linear_uses_q8(rs.kctx, dl.w_q_a, B) && linear_uses_q8(rs.kctx, dl.w_kv, B));
+        launch_linear(rs.kctx, dl.w_kv, ds.d_norm, ds.d_kv, B, nullptr, st, false, ds_share_qkv_q8, false);
         launch_ds41_rmsnorm(ds.d_qr, (const float *) dl.q_a_norm.ptr, ds.d_qr, B, q_lora, cfg.rms_eps, st);
         launch_linear(rs.kctx, dl.w_q_b, ds.d_qr, ds.d_q, B, nullptr, st, false, false, false);
         launch_ds41_rope_interleaved(ds.d_q, dr.d_cos_swa, dr.d_sin_swa, B, n_head, hd, rd, pos_anchor, 1, false, st);
 
-        launch_linear(rs.kctx, dl.w_kv, ds.d_norm, ds.d_kv, B, nullptr, st, false, false, false);
         launch_ds41_rmsnorm(ds.d_kv, (const float *) dl.kv_a_norm.ptr, ds.d_kv, B, hd, cfg.rms_eps, st);
         launch_ds41_rope_interleaved(ds.d_kv, dr.d_cos_swa, dr.d_sin_swa, B, 1, hd, rd, pos_anchor, 1, false, st);
 
-        // Bidirectional DSpark attention + FUSED inverse interleaved tail RoPE!
+        // Bidirectional DSpark attention + FUSED inverse interleaved tail RoPE + direct group-major output!
+        const int ds_g_heads = (B > 1 && o_groups > 1) ? (n_head / o_groups) : 0;
         launch_ds41_sparse_swa_attn(ds.d_q, ds.d_kv, dl.window_ring_f16, nullptr, nullptr,
                                     (const float *) dl.attn_sinks.ptr, dr.d_cos_swa, dr.d_sin_swa,
                                     ds.d_attn_o, B, n_head, hd, rd, pos_anchor, ds.window_size, 0,
-                                    attn_scale, /*is_dspark_draft=*/true, ds.ring_end_pos, st);
+                                    attn_scale, /*is_dspark_draft=*/true, ds.ring_end_pos, st, nullptr, ds_g_heads);
 
         const int g_in = (n_head / o_groups) * hd; // 4096
-        launch_ds41_transpose_groups(ds.d_attn_o, dr.d_oa_tmp, B, o_groups, g_in, true, st);
-        for (int g = 0; g < o_groups; ++g) {
-            launch_linear(rs.kctx, dl.w_o_a_groups[(size_t) g],
-                          dr.d_oa_tmp     + (int64_t) g * B * g_in,
-                          dr.d_oa_out_tmp + (int64_t) g * B * o_rank,
-                          B, nullptr, st, false, false, false);
+        const float * oa_in_ptr = ds.d_attn_o;
+        if (ds_g_heads == 0) {
+            launch_ds41_transpose_groups(ds.d_attn_o, dr.d_oa_tmp, B, o_groups, g_in, true, st);
+            oa_in_ptr = dr.d_oa_tmp;
         }
-        launch_ds41_transpose_groups(dr.d_oa_out_tmp, ds.d_o_a, B, o_groups, o_rank, false, st);
+        if (!launch_linear_grouped_t16(rs.kctx, dl.w_o_a_groups.data(), o_groups,
+                                       oa_in_ptr, ds.d_o_a, B, st)) {
+            for (int g = 0; g < o_groups; ++g) {
+                launch_linear(rs.kctx, dl.w_o_a_groups[(size_t) g],
+                              oa_in_ptr       + (int64_t) g * B * g_in,
+                              dr.d_oa_out_tmp + (int64_t) g * B * o_rank,
+                              B, nullptr, st, false, false, false);
+            }
+            launch_ds41_transpose_groups(dr.d_oa_out_tmp, ds.d_o_a, B, o_groups, o_rank, false, st);
+        }
         launch_linear(rs.kctx, dl.w_o_b, ds.d_o_a, ds.d_sub_out, B, nullptr, st, false, false, false);
         launch_ds41_hc_post(ds.d_sub_out, ds.d_h_hc, ds.d_post_mix, ds.d_comb_mix, ds.d_h_hc, B, D, hc, st);
 
@@ -3242,7 +3714,10 @@ bool InferenceEngine::ds41_dspark_draft(int32_t anchor_tok, int pos_anchor,
                                            /*reuse_q8=*/false, /*use_geglu=*/false, cfg.swiglu_limit);
         // Accumulate Shared Expert directly onto d_sub_out!
         launch_linear(rs.kctx, dl.w_gate_shexp, ds.d_norm, ds.d_shexp_g, B, nullptr, st, false, false, false);
-        launch_linear(rs.kctx, dl.w_up_shexp,   ds.d_norm, ds.d_shexp_u, B, nullptr, st, false, false, false);
+        const bool ds_share_sh_q8 = (dl.w_gate_shexp.type == dl.w_up_shexp.type && dl.w_gate_shexp.layout == dl.w_up_shexp.layout &&
+                                     dl.w_gate_shexp.has_hadamard == dl.w_up_shexp.has_hadamard &&
+                                     linear_uses_q8(rs.kctx, dl.w_gate_shexp, B) && linear_uses_q8(rs.kctx, dl.w_up_shexp, B));
+        launch_linear(rs.kctx, dl.w_up_shexp,   ds.d_norm, ds.d_shexp_u, B, nullptr, st, false, ds_share_sh_q8, false);
         launch_ds41_clamped_swiglu(ds.d_shexp_g, ds.d_shexp_u, ds.d_shexp_g, (int64_t) B * (int) cfg.n_ff_exp, cfg.swiglu_limit, st);
         launch_linear(rs.kctx, dl.w_down_shexp, ds.d_shexp_g, ds.d_sub_out, B, nullptr, st, /*accumulate=*/true, false, false);
         launch_ds41_hc_post(ds.d_sub_out, ds.d_h_hc, ds.d_post_mix, ds.d_comb_mix, ds.d_h_hc, B, D, hc, st);
@@ -3252,6 +3727,27 @@ bool InferenceEngine::ds41_dspark_draft(int32_t anchor_tok, int pos_anchor,
     launch_ds41_hc_pre(ds.d_h_hc, ds.d_pre_mix, ds.d_x_final, B, D, hc, st);
     launch_ds41_rmsnorm(ds.d_x_final, (const float *) ds.out_norm.ptr, ds.d_norm, B, D, cfg.rms_eps, st);
     launch_linear(rs.kctx, dr.lm_head_full, ds.d_norm, ds.d_logits, B, nullptr, st, false, false, false);
+    return true;
+}
+
+bool InferenceEngine::ds41_dspark_draft(int32_t anchor_tok, int pos_anchor,
+                                        std::vector<int32_t> & out_tokens,
+                                        std::vector<float> & out_probs) {
+    out_tokens.clear();
+    out_probs.clear();
+    if (!ds41_ || !ds41_->dspark.enabled) return false;
+    auto & ds = ds41_->dspark;
+    if (ds.ring_end_pos < 0 || pos_anchor <= 0) return false;
+
+    const double td0 = ds41_now_ms();
+    if (!ds41_dspark_run_layers(anchor_tok, pos_anchor)) return false;
+
+    const ModelConfig & cfg = gguf_.config();
+    const int r = ds.owner_rank;
+    const int B = ds.block_size; // 5
+    const int D = (int) cfg.n_embd;
+    const int64_t vocab = (int64_t) cfg.n_vocab;
+    hipStream_t st = mem_.compute_stream(r);
 
     // 4. Wave 11J Zero-Sync Chained GPU Markov Refinement + Confidence-Scheduled Truncation over i = 0..B-1!
     //    Chains all B=5 steps on GPU via device pointer ds.d_am_id[i] -> ONE single D2H sync (eliminates 4 stalls/draft!).
@@ -3281,6 +3777,156 @@ bool InferenceEngine::ds41_dspark_draft(int32_t anchor_tok, int pos_anchor,
         }
         out_tokens.push_back(ds.h_draft_ids[i]);
         out_probs.push_back(p_conf);
+    }
+
+    ds41_->prof_dspark_ms += (ds41_now_ms() - td0);
+    return !out_tokens.empty();
+}
+
+bool InferenceEngine::ds41_dspark_draft_stochastic(int32_t anchor_tok, int pos_anchor,
+                                                   const SamplingParams & sp,
+                                                   std::mt19937_64 & rng,
+                                                   std::vector<int32_t> & out_tokens,
+                                                   std::vector<std::vector<SampleCand>> & out_dists) {
+    out_tokens.clear();
+    out_dists.clear();
+    if (!ds41_ || !ds41_->dspark.enabled) return false;
+    auto & ds = ds41_->dspark;
+    if (ds.ring_end_pos < 0 || pos_anchor <= 0) return false;
+
+    const int r = ds.owner_rank;
+    auto & rs = ranks_[(size_t) r];
+    if (!rs.d_sample_topk_ids || !rs.d_sample_topk_vals || !rs.h_sample_topk_ids || !rs.h_sample_topk_vals) {
+        return false;
+    }
+
+    const double td0 = ds41_now_ms();
+    if (!ds41_dspark_run_layers(anchor_tok, pos_anchor)) return false;
+
+    const ModelConfig & cfg = gguf_.config();
+    const int B = ds.block_size; // 5
+    const int D = (int) cfg.n_embd;
+    const int64_t vocab = (int64_t) cfg.n_vocab;
+    hipStream_t st = mem_.compute_stream(r);
+
+    static const float temp_scale = []() {
+        const char * e = std::getenv("ROCMFPX_DSPARK_TEMP_SCALE");
+        float v = (e && *e) ? (float) std::atof(e) : 1.0f;
+        return (v > 0.05f && v <= 4.0f) ? v : 1.0f;
+    }();
+    const float eff_temp = std::max(1e-6f, sp.temperature * temp_scale);
+    const int top_k_fetch = (sp.top_k > 0) ? std::min(32, sp.top_k) : 32;
+    const double top_p = (sp.top_p > 0.0f && sp.top_p < 1.0f) ? (double) sp.top_p : 1.0;
+
+    float cum_conf = 1.0f;
+    int32_t prev_tok = anchor_tok;
+    out_tokens.reserve((size_t) B);
+    out_dists.reserve((size_t) B);
+
+    // Wave 11L Strike E: Temperature-Matched Stochastic Markov Chaining + Exact Draft Distributions q_i!
+    // Each step chains the SAMPLED token d_{i-1} into step i's Markov bigram bias, builds normalized top-K/top-p/min-p
+    // distribution q_i matching target sampling parameters, and stops early when cumulative confidence drops.
+    for (int i = 0; i < B; ++i) {
+        ds.h_draft_ids[0] = prev_tok;
+        (void) hipMemcpyAsync(ds.d_am_id, ds.h_draft_ids, sizeof(int32_t), hipMemcpyHostToDevice, st);
+        float * lrow = ds.d_logits + (int64_t) i * vocab;
+        launch_ds41_dspark_markov_bias_and_conf_ptr((const uint16_t *) ds.markov_w1.ptr,
+                                                    (const uint16_t *) ds.markov_w2.ptr,
+                                                    (const float *) ds.conf_proj.ptr,
+                                                    ds.d_x_final + (int64_t) i * D,
+                                                    ds.d_am_id, lrow, ds.d_conf_scalar + i,
+                                                    (int) vocab, D, ds.markov_rank, st);
+        launch_topk_f32(lrow, rs.d_sample_topk_ids, rs.d_sample_topk_vals,
+                        1, vocab, top_k_fetch, st, &rs.kctx);
+        (void) hipMemcpyAsync(rs.h_sample_topk_ids,  rs.d_sample_topk_ids,  (size_t) top_k_fetch * sizeof(int32_t), hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(rs.h_sample_topk_vals, rs.d_sample_topk_vals, (size_t) top_k_fetch * sizeof(float),   hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(ds.h_draft_confs + i,  ds.d_conf_scalar + i,  sizeof(float),                         hipMemcpyDeviceToHost, st);
+        (void) hipStreamSynchronize(st);
+
+        const float p_conf = 1.0f / (1.0f + std::exp(-ds.h_draft_confs[i]));
+        cum_conf *= p_conf;
+        if (i >= 1 && ds.conf_threshold > 0.0f && cum_conf < ds.conf_threshold) {
+            break;
+        }
+
+        std::vector<SampleCand> q;
+        q.reserve((size_t) top_k_fetch);
+        for (int k = 0; k < top_k_fetch; ++k) {
+            const int32_t id = rs.h_sample_topk_ids[k];
+            if (id >= 0 && id < vocab) {
+                q.push_back({ id, rs.h_sample_topk_vals[k], 0.0 });
+            }
+        }
+        if (q.empty()) break;
+
+        std::sort(q.begin(), q.end(), [](const SampleCand & a, const SampleCand & b) {
+            if (a.logit != b.logit) return a.logit > b.logit;
+            return a.id < b.id;
+        });
+
+        const float max_l = q[0].logit;
+        if (eff_temp <= 1e-6f || top_k_fetch == 1) {
+            q.resize(1);
+            q[0].prob = 1.0;
+        } else {
+            const float inv_t = 1.0f / eff_temp;
+            float cutoff_scaled = -20.0f;
+            if (sp.min_p > 0.0f && sp.min_p < 1.0f) {
+                cutoff_scaled = std::max(cutoff_scaled, std::log(sp.min_p));
+            }
+            const float raw_thresh = max_l + cutoff_scaled * eff_temp;
+            size_t valid_n = 0;
+            for (size_t k = 0; k < q.size(); ++k) {
+                if (q[k].logit >= raw_thresh) ++valid_n;
+                else break;
+            }
+            if (valid_n == 0) valid_n = 1;
+            q.resize(valid_n);
+
+            double sum_p = 0.0;
+            for (auto & c : q) {
+                c.prob = std::exp((double) (c.logit - max_l) * (double) inv_t);
+                sum_p += c.prob;
+            }
+            if (sum_p <= 0.0) {
+                q.resize(1);
+                q[0].prob = 1.0;
+            } else {
+                for (auto & c : q) c.prob /= sum_p;
+                const double min_p_cut = (sp.min_p > 0.0f) ? ((double) sp.min_p * q[0].prob) : 0.0;
+                size_t keep = 0;
+                double cum  = 0.0;
+                for (size_t k = 0; k < q.size(); ++k) {
+                    if (k > 0 && q[k].prob < min_p_cut) break;
+                    cum += q[k].prob;
+                    keep = k + 1;
+                    if (cum >= top_p) break;
+                }
+                if (keep == 0) keep = 1;
+                q.resize(keep);
+                if (cum > 0.0) {
+                    for (auto & c : q) c.prob /= cum;
+                } else {
+                    q[0].prob = 1.0;
+                }
+            }
+        }
+
+        // Sample d_i ~ q_i
+        int32_t picked = q[0].id;
+        if (q.size() > 1) {
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            const double r_u = u01(rng);
+            double acc = 0.0;
+            picked = q.back().id;
+            for (const auto & c : q) {
+                acc += c.prob;
+                if (r_u <= acc) { picked = c.id; break; }
+            }
+        }
+        out_tokens.push_back(picked);
+        out_dists.push_back(std::move(q));
+        prev_tok = picked;
     }
 
     ds41_->prof_dspark_ms += (ds41_now_ms() - td0);

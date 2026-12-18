@@ -3778,6 +3778,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                                  "[HTTP] POST %s (SSE) | prompt=%d (cached=%d) | gen=%d | prefill=%.0f tok/s (%.1f ms) | decode=%.1f tok/s | tools=%d | finish=%s\n",
                                  req.path.c_str(), m.prompt_tokens, m.cached_prefix_tokens, m.generated_tokens,
                                  m.prefill_tok_s, m.prefill_ms, m.decode_tok_s, parser.tool_call_count(), fr.c_str());
+                    if (engine.is_deepseek41()) (void) engine.rebalance_ds41_hot_experts(0, 0);
                 } else {
                     std::fprintf(stderr,
                                  "[HTTP] POST %s (SSE) ABORTED | prompt=%d (cached=%d) | gen=%d | gen_ok=%d sock_ok=%d\n",
@@ -3871,6 +3872,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                              "[HTTP] POST %s | prompt=%d (cached=%d) | gen=%d | prefill=%.0f tok/s (%.1f ms) | decode=%.1f tok/s | tools=%zu | finish=%s\n",
                              req.path.c_str(), m.prompt_tokens, m.cached_prefix_tokens, m.generated_tokens,
                              m.prefill_tok_s, m.prefill_ms, m.decode_tok_s, full_tools.size(), fr.c_str());
+                if (engine.is_deepseek41()) (void) engine.rebalance_ds41_hot_experts(0, 0);
                 return sent_ok && wants_ka;
             }
 
