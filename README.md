@@ -16,6 +16,8 @@
 
 # ROCmFPX-Engine
 
+> **[Interactive Benchmark Hub (GitHub Pages)](https://charlie12345.github.io/ROCmFPX-Engine/)** — filterable side-by-side comparison charts, VRAM-fit matrix, quality receipts, Hugging Face download links, and copy-paste launch commands across all 7 hardware-verified R9700 models (backed by [`docs/models-data.js`](docs/models-data.js)).
+
 **MIT-Licensed** standalone C++20 / HIP LLM inference engine, native pre-swizzled `.safetensors` quantizer, and optional embedded alpha Web Dashboard written from scratch for AMD GPUs and standardized **ROCmFPX** quantization tiers (**`FPX-1.8`**, **`FPX-2`**, **`FPX-3`**, **`FPX-4`**, **`FPX-4-HQ`**, **`FPX-6`**, **`FPX-8`** — backed by native `Q4_0_ROCMI4`, `Q2_0_ROCME8`, `Q6_0_ROCMFPX`, `Q4_T`/`Q3_T`/`Q2_T`/`Q1_5_ROCMFPX` ROCmTrellis, `Q8_0`, `BF16`, `F16`, `F32`).
 
 Zero `llama.cpp`, `vLLM`, `Radiance`, or `TensorFold` runtime dependencies—just HIP, `rocBLAS`, `RCCL` (optional, for multi-GPU), and standard C++20.
@@ -520,6 +522,9 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
 
 ## Tested Models, Quants & Verified Results
 
+> [!TIP]
+> **Prefer an interactive view?** Open the **[ROCmFPX Benchmark Hub](https://charlie12345.github.io/ROCmFPX-Engine/)** to filter by GPU count (`1× R9700`, `2× R9700 TP`, `2× R9700 + RAM`), sort throughput charts, and copy launch commands across all 7 tested models.
+
 > [!IMPORTANT]
 > **Only the seven models below have been tested**, and **only on AMD Radeon AI PRO R9700 (`gfx1201`)** (1× and 2× R9700, 32 GiB GDDR6 / 640 GB/s each, PCIe Gen5 x16 P2P=ON, AMD Ryzen Threadripper 9980X, NVMe SSD). Other models and non-R9700 GPUs are currently untested. Full reproduction logs are in [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md).
 
@@ -885,5 +890,8 @@ start-glm47.sh               # GLM-4.7-Flash 1x R9700 202K-ctx pre-swizzled .saf
 start-qwen38.sh              # Qwen3.8-Flash-Next 2x R9700 pre-swizzled .safetensors + DFlash2 launcher
 start-server.sh              # Qwen4-35B-A3B 2x R9700 1M-ctx server launcher
 start-minicpm5.sh            # MiniCPM5-15B-A2.5B 2x R9700 512K-ctx server launcher
+docs/
+  index.html                 # GitHub Pages interactive Benchmark Hub (zero-dependency HTML/CSS/JS)
+  models-data.js             # Structured catalog of all hardware-tested models & benchmark stats
 BENCHMARK_REPORT.md          # Detailed reproducibility logs and sprint metrics
 ```
