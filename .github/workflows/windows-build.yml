@@ -1,0 +1,74 @@
+name: Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-build:
+    name: Windows (HIP, TheRock ROCm SDK)
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # The ROCm SDK for Windows comes from TheRock's Python packages (~a few GB),
+      # so keep the venv between runs. Bump the version suffix to refresh it.
+      - name: Cache ROCm SDK
+        id: rocm-cache
+        uses: actions/cache@v4
+        with:
+          path: C:\rocm-venv
+          key: rocm-win-sdk-stable-${{ runner.os }}-10.2-v1
+
+      - name: Install ROCm SDK (TheRock)
+        if: steps.rocm-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          python -m venv C:\rocm-venv
+          C:\rocm-venv\Scripts\python.exe -m pip install --upgrade pip
+          C:\rocm-venv\Scripts\python.exe -m pip install `
+            --index-url https://stable.repo.amd.com/rocm/whl-next/ `
+            "rocm[libraries,devel]"
+
+      # pip ships the devel package compressed (kpack); init expands it into place.
+      - name: Initialize ROCm SDK
+        shell: pwsh
+        run: C:\rocm-venv\Scripts\rocm-sdk.exe init
+
+      # Puts cl.exe / link.exe on PATH; the HIP toolchain needs the MSVC linker.
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $sp = & C:\rocm-venv\Scripts\python.exe -c "import _rocm_sdk_core, os; print(os.path.dirname(os.path.dirname(_rocm_sdk_core.__file__)))"
+          # CMake embeds these paths verbatim into generated HIP compiler files,
+          # so forward slashes are mandatory (backslashes break the escaping).
+          $sp = $sp.Replace('\', '/')
+          Write-Host "ROCm site-packages: $sp"
+          Get-ChildItem "$sp/_rocm_sdk_devel" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+          Get-ChildItem "$sp" -Recurse -Filter "hip-lang-config.cmake" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+          cmake -S . -B build-win -G Ninja `
+            -DCMAKE_HIP_COMPILER="$sp/_rocm_sdk_core/lib/llvm/bin/clang++.exe" `
+            -DCMAKE_CXX_COMPILER="$sp/_rocm_sdk_core/lib/llvm/bin/clang++.exe" `
+            -DCMAKE_HIP_COMPILER_ROCM_ROOT="$sp/_rocm_sdk_devel" `
+            -DCMAKE_HIP_ARCHITECTURES=gfx1151 `
+            -DCMAKE_PREFIX_PATH="$sp/_rocm_sdk_core;$sp/_rocm_sdk_devel" `
+            -DCMAKE_HIP_PLATFORM=amd
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build-win
