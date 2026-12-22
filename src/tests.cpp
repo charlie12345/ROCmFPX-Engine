@@ -1,3 +1,5 @@
+#include "win_compat.h"
+
 #include "rocmfpx/comm.hpp"
 #include "rocmfpx/engine.hpp"
 #include "rocmfpx/ggml_codebooks.hpp"
@@ -11,8 +13,6 @@
 #include "rocmfpx/speculative.hpp"
 #include "rocmfpx/think_guard.hpp"
 #include "rocmfpx/usb4.hpp"
-
-#include "win_compat.h"
 
 #include <hip/hip_runtime.h>
 

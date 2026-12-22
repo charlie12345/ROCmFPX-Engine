@@ -263,8 +263,9 @@ static void ds41_build_rope_tables(int max_seq, int rope_dim, int orig_ctx, floa
         freqs[(size_t) i] = 1.0 / std::pow((double) base, (2.0 * i) / (double) rope_dim);
     }
     if (orig_ctx > 0 && factor > 1.0f) {
+        constexpr double kPi = 3.14159265358979323846;
         auto corr_dim = [&](double rot) -> double {
-            return (double) rope_dim * std::log((double) orig_ctx / (rot * 2.0 * M_PI)) / (2.0 * std::log((double) base));
+            return (double) rope_dim * std::log((double) orig_ctx / (rot * 2.0 * kPi)) / (2.0 * std::log((double) base));
         };
         const double low  = std::max(std::floor(corr_dim((double) beta_fast)), 0.0);
         const double high = std::min(std::ceil(corr_dim((double) beta_slow)), (double) (rope_dim - 1));

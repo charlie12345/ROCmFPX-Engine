@@ -89,7 +89,8 @@ target_link_libraries(rocmfpx_core PUBLIC
 if(NOT WIN32)
     target_link_libraries(rocmfpx_core PUBLIC pthread)
 else()
-    # Winsock lives in ws2_32 on Windows.
+    # Winsock lives in ws2_32 on Windows; silence MSVC UCRT deprecation noise in .hip/.cpp files.
+    target_compile_definitions(rocmfpx_core PUBLIC _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(rocmfpx_core PUBLIC ws2_32)
 endif()
 
