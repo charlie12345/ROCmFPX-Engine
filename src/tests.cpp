@@ -30,6 +30,13 @@ using namespace rocmfpx;
 
 namespace {
 
+static inline uint16_t f32_to_fp16_u16(float x) {
+    _Float16 h = (_Float16) x;
+    uint16_t u;
+    std::memcpy(&u, &h, 2);
+    return u;
+}
+
 // CPU reference dequantizer for ROCmTrellis Q1_5/Q2_T/Q3_T/Q4_T (bit-exact oracle).
 void cpu_dequant_trellis(const uint8_t * src, float * dst, uint32_t k_bits, int64_t M, int64_t K) {
     const uint32_t nwords = (k_bits == 1u) ? 13u : (1u + 8u * k_bits);
@@ -5797,8 +5804,7 @@ bool test_deepseek41_and_dspark_primitives_parity(int dev) {
         for (float & v : q) v = dist(rng);
         for (float & v : w) v = 0.5f + std::fabs(dist(rng));
         for (uint16_t & h : k_f16) {
-            __half hh = __float2half(dist(rng));
-            std::memcpy(&h, &hh, 2);
+            h = f32_to_fp16_u16(dist(rng));
         }
 
         // CPU FP64 scores + exact top-512
@@ -5810,8 +5816,7 @@ bool test_deepseek41_and_dspark_primitives_parity(int dev) {
                 for (int h = 0; h < n_h; ++h) {
                     double dot = 0.0;
                     for (int d = 0; d < hd; ++d) {
-                        __half hh; std::memcpy(&hh, &k_f16[c * hd + d], 2);
-                        dot += (double) q[(t * n_h + h) * hd + d] * (double) __half2float(hh);
+                        dot += (double) q[(t * n_h + h) * hd + d] * (double) fp16_to_f32_host(k_f16[c * hd + d]);
                     }
                     if (dot > 0.0) acc += dot * (double) w[t * n_h + h] * w_scale;
                 }
@@ -5914,8 +5919,7 @@ bool test_deepseek41_and_dspark_primitives_parity(int dev) {
         for (float & v : q) v = dist(rng);
         for (float & v : w) v = 0.5f + std::fabs(dist(rng));
         for (uint16_t & h : k_f16) {
-            __half hh = __float2half(dist(rng));
-            std::memcpy(&h, &hh, 2);
+            h = f32_to_fp16_u16(dist(rng));
         }
         std::vector<double> ref_sc(T * clen, 0.0);
         const double w_scale = 1.0 / std::sqrt((double) hd * (double) n_h);
@@ -5926,9 +5930,7 @@ bool test_deepseek41_and_dspark_primitives_parity(int dev) {
                 for (int h = 0; h < n_h; ++h) {
                     double dot = 0.0;
                     for (int d = 0; d < hd; ++d) {
-                        __half kh;
-                        std::memcpy(&kh, &k_f16[c * hd + d], 2);
-                        dot += (double) q[(t * n_h + h) * hd + d] * (double) __half2float(kh);
+                        dot += (double) q[(t * n_h + h) * hd + d] * (double) fp16_to_f32_host(k_f16[c * hd + d]);
                     }
                     if (dot > 0.0) acc += dot * (double) w[t * n_h + h] * w_scale;
                 }
@@ -5969,8 +5971,8 @@ bool test_deepseek41_and_dspark_primitives_parity(int dev) {
                 sin_t[p * 32 + i] = (float) std::sin(th);
             }
         }
-        for (uint16_t & h : ring_f16) { __half hh = __float2half(dist(rng) * 0.5f); std::memcpy(&h, &hh, 2); }
-        for (uint16_t & h : comp_f16) { __half hh = __float2half(dist(rng) * 0.5f); std::memcpy(&h, &hh, 2); }
+        for (uint16_t & h : ring_f16) h = f32_to_fp16_u16(dist(rng) * 0.5f);
+        for (uint16_t & h : comp_f16) h = f32_to_fp16_u16(dist(rng) * 0.5f);
         for (int t = 0; t < T; ++t) {
             topk[t * n_topk + 0] = 1; topk[t * n_topk + 1] = 4; topk[t * n_topk + 2] = 7; topk[t * n_topk + 3] = -1;
         }
@@ -5986,8 +5988,7 @@ bool test_deepseek41_and_dspark_primitives_parity(int dev) {
                     std::vector<double> v(D);
                     if (p < start_pos) {
                         for (int d = 0; d < D; ++d) {
-                            __half hh; std::memcpy(&hh, &ring_f16[(p % win) * D + d], 2);
-                            v[d] = (double) __half2float(hh);
+                            v[d] = (double) fp16_to_f32_host(ring_f16[(p % win) * D + d]);
                         }
                     } else {
                         for (int d = 0; d < D; ++d) v[d] = cur_kv[(p - start_pos) * D + d];
@@ -5999,8 +6000,7 @@ bool test_deepseek41_and_dspark_primitives_parity(int dev) {
                     if (ci < 0) continue;
                     std::vector<double> v(D);
                     for (int d = 0; d < D; ++d) {
-                        __half hh; std::memcpy(&hh, &comp_f16[ci * D + d], 2);
-                        v[d] = (double) __half2float(hh);
+                        v[d] = (double) fp16_to_f32_host(comp_f16[ci * D + d]);
                     }
                     kvs.push_back(std::move(v));
                 }
@@ -6080,7 +6080,7 @@ bool test_deepseek41_and_dspark_primitives_parity(int dev) {
             for (float & v : qs) v = dist(rng) * 0.4f;
             for (float & v : ckvs) v = dist(rng) * 0.4f;
             for (float & v : sinks) v = dist(rng) * 0.5f;
-            for (uint16_t & u : rings) { __half hh = __float2half(dist(rng) * 0.4f); std::memcpy(&u, &hh, 2); }
+            for (uint16_t & u : rings) u = f32_to_fp16_u16(dist(rng) * 0.4f);
             for (int tt = 0; tt < Ts; ++tt) {
                 for (int kk = 0; kk < n_tks; ++kk) tks[tt * n_tks + kk] = (kk % 7 == 6) ? -1 : ((kk * 5 + tt) % comp_len);
             }
@@ -6130,7 +6130,7 @@ bool test_deepseek41_and_dspark_primitives_parity(int dev) {
             for (int k = 0; k < n_topk_w; ++k) topkw[t * n_topk_w + k] = (k % 9 == 8) ? -1 : ((k * 3 + t) % comp_len);
         }
         auto rd_f16 = [](uint16_t u) -> double {
-            __half hh; std::memcpy(&hh, &u, 2); return (double) __half2float(hh);
+            return (double) fp16_to_f32_host(u);
         };
         std::vector<double> ref_ow(Tw * Hw * D, 0.0);
         for (int t = 0; t < Tw; ++t) {
@@ -6963,11 +6963,11 @@ bool test_nemochonk_primitives_and_tekken_parity(int dev) {
         // Copy tail K/V into qkv_in so kv_store matches
         std::vector<uint16_t> h_kf16(h_k_all.size()), h_vf16(h_v_all.size()), h_ikf16(h_ik_all.size());
         for (size_t i = 0; i < h_k_all.size(); ++i) {
-            __half hk = __float2half(h_k_all[i]); std::memcpy(&h_kf16[i], &hk, 2); h_k_all[i] = __half2float(hk);
-            __half hv = __float2half(h_v_all[i]); std::memcpy(&h_vf16[i], &hv, 2); h_v_all[i] = __half2float(hv);
+            h_kf16[i] = f32_to_fp16_u16(h_k_all[i]); h_k_all[i] = fp16_to_f32_host(h_kf16[i]);
+            h_vf16[i] = f32_to_fp16_u16(h_v_all[i]); h_v_all[i] = fp16_to_f32_host(h_vf16[i]);
         }
         for (size_t i = 0; i < h_ik_all.size(); ++i) {
-            __half hik = __float2half(h_ik_all[i]); std::memcpy(&h_ikf16[i], &hik, 2); h_ik_all[i] = __half2float(hik);
+            h_ikf16[i] = f32_to_fp16_u16(h_ik_all[i]); h_ik_all[i] = fp16_to_f32_host(h_ikf16[i]);
         }
         float *d_qkv=nullptr,*d_iq=nullptr,*d_iw=nullptr,*d_sc=nullptr,*d_out=nullptr;
         uint16_t *d_kc=nullptr,*d_vc=nullptr,*d_ikc=nullptr;
