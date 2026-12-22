@@ -46,10 +46,12 @@ set(ROCMFPX_CORE_SOURCES
     src/kernels.hip
     src/kernels_ggml.hip
     src/kernels_ds41.hip
+    src/kernels_nemochonk.hip
     src/speculative.cpp
     src/think_guard.cpp
     src/engine.cpp
     src/engine_ds41.cpp
+    src/engine_nemochonk.cpp
     src/server.cpp
 )
 if(WIN32)
@@ -62,7 +64,7 @@ endif()
 
 add_library(rocmfpx_core STATIC ${ROCMFPX_CORE_SOURCES})
 
-set_source_files_properties(src/kernels.hip src/kernels_ggml.hip src/kernels_ds41.hip PROPERTIES LANGUAGE HIP)
+set_source_files_properties(src/kernels.hip src/kernels_ggml.hip src/kernels_ds41.hip src/kernels_nemochonk.hip PROPERTIES LANGUAGE HIP)
 
 target_include_directories(rocmfpx_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include

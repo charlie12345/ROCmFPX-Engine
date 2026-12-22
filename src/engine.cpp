@@ -2,6 +2,7 @@
 
 #include "rocmfpx/engine.hpp"
 #include "rocmfpx/ggml_codebooks.hpp"
+#include "rocmfpx/kernels_nemochonk.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -37,6 +38,7 @@ InferenceEngine::~InferenceEngine() {
 
 void InferenceEngine::unload() {
     unload_deepseek41();
+    unload_nemochonk();
     ple_warm_stop_.store(true, std::memory_order_relaxed);
     for (auto & t : ple_warm_threads_) {
         if (t.joinable()) t.join();
@@ -530,6 +532,9 @@ bool InferenceEngine::load(const EngineOptions & opts) {
 
     if (cfg.is_deepseek41) {
         return load_deepseek41();
+    }
+    if (cfg.is_nemochonk) {
+        return load_nemochonk();
     }
 
     opts_.parallel_slots = std::max(1, std::min(64, opts_.parallel_slots));
@@ -2278,6 +2283,13 @@ void InferenceEngine::reset_live_state_only() {
         cur_pos_ = 0;
         return;
     }
+    if (nc_) {
+        reset_nemochonk_state();
+        ple_tok_history_.clear();
+        cached_tokens_.clear();
+        cur_pos_ = 0;
+        return;
+    }
     for (auto & rs : ranks_) {
         (void) hipSetDevice(rs.device_id);
         for (uint32_t il = 0; il < cfg.n_layer; ++il) {
@@ -2315,6 +2327,7 @@ void InferenceEngine::reset_kv_cache() {
     reset_live_state_only();
     live_kv_tokens_.clear();
     if (ds41_) clear_ds41_prefix_checkpoints();
+    if (nc_)   clear_nc_prefix_checkpoints();
     for (int sl = 0; sl < RankState::MAX_PREFIX_CKPTS; ++sl) {
         ckpt_tokens_[sl].clear();
         ckpt_has_kv_[sl]          = false;
@@ -2333,7 +2346,7 @@ void InferenceEngine::snapshot_recurrent_state() {
         (void) comm_.ctrl().send_cmd(hdr);
     }
     const ModelConfig & cfg = gguf_.config();
-    if (ds41_) return;
+    if (ds41_ || nc_) return;
     for (auto & rs : ranks_) {
         (void) hipSetDevice(rs.device_id);
         hipStream_t st = mem_.compute_stream(rs.rank);
@@ -2413,6 +2426,9 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     const ModelConfig & cfg = gguf_.config();
     if (cfg.is_deepseek41) {
         return forward_chunk_deepseek41(token_ids, n_tokens, pos, out_argmax, compute_all_logits, skip_argmax_sync);
+    }
+    if (cfg.is_nemochonk) {
+        return forward_chunk_nemochonk(token_ids, n_tokens, pos, out_argmax, compute_all_logits, skip_argmax_sync);
     }
     const int W = comm_.world_size();
     const int L = (int) ranks_.size();
@@ -5062,12 +5078,20 @@ bool InferenceEngine::dflash2_inject_context(int pos_start, int n_new, int skip_
                                   (L.w_k.type != TensorType::F32 && L.w_k.type != TensorType::F16 && L.w_k.type != TensorType::BF16);
             launch_linear(rs.kctx, L.w_k, df.d_ctx_h, df.d_ctx_k, nc, nullptr, st);
             launch_linear(rs.kctx, L.w_v, df.d_ctx_h, df.d_ctx_v, nc, nullptr, st, false, kv_reuse);
-            launch_rope_and_kv_store(nullptr, df.d_ctx_k, df.d_ctx_v,
-                                     df.kv_k[(size_t) l], df.kv_v[(size_t) l],
-                                     nc, pos_start + off,
-                                     0, df.n_head_kv, df.head_dim, df.head_dim,
-                                     df.rope_freq_base, df.kv_cap, st,
-                                     d_pos_arg, nullptr, L.d_k_norm, df.rms_eps, /*kv_ring=*/true);
+            const bool is_no_rope = std::find(df.cfg.no_rope_layers.begin(), df.cfg.no_rope_layers.end(), l) != df.cfg.no_rope_layers.end();
+            if (is_no_rope) {
+                launch_nc_df2_kv_store_norope(df.d_ctx_k, df.d_ctx_v, L.d_k_norm,
+                                              df.kv_k[(size_t) l], df.kv_v[(size_t) l],
+                                              nc, pos_start + off, d_pos_arg,
+                                              df.n_head_kv, df.head_dim, df.kv_cap, df.rms_eps, /*kv_ring=*/true, st);
+            } else {
+                launch_rope_and_kv_store(nullptr, df.d_ctx_k, df.d_ctx_v,
+                                         df.kv_k[(size_t) l], df.kv_v[(size_t) l],
+                                         nc, pos_start + off,
+                                         0, df.n_head_kv, df.head_dim, df.head_dim,
+                                         df.rope_freq_base, df.kv_cap, st,
+                                         d_pos_arg, nullptr, L.d_k_norm, df.rms_eps, /*kv_ring=*/true);
+            }
         }
     };
 
@@ -6891,7 +6915,7 @@ bool InferenceEngine::forward_tokens(const std::vector<int32_t> & tokens,
 }
 
 void InferenceEngine::prefetch_ple_for_token(const std::vector<int32_t> & prev_hist, int32_t tok) {
-    if (ds41_) return;
+    if (ds41_ || nc_) return;
     const ModelConfig & cfg = gguf_.config();
     if (!has_ple_cache_ || cfg.ple_layer < 0 || cfg.ple_n_heads == 0 || cfg.ple_ngram_size < 2) return;
     const int64_t n_gram   = (int64_t) cfg.ple_ngram_size;
@@ -6929,6 +6953,9 @@ bool InferenceEngine::draft_linear(const std::vector<int32_t> & history, int32_t
                                    std::vector<int32_t> & out_tokens, std::vector<float> & out_probs) {
     out_tokens.clear();
     out_probs.clear();
+    if (has_nc_mtp()) {
+        return nc_mtp_draft(last_token, count, out_tokens, out_probs);
+    }
     if (!has_mtp() && has_dflash2() && count > 0) {
         return draft_block_parallel(history, last_token, count + 1, 1, out_tokens, out_probs);
     }
@@ -7054,11 +7081,18 @@ bool InferenceEngine::draft_block_parallel(const std::vector<int32_t> & history,
                 launch_linear(rs.kctx, L.w_q, df.d_conv_out, df.d_q, B, nullptr, st);
                 launch_linear(rs.kctx, L.w_k, df.d_conv_out, df.d_k, B, nullptr, st, false, qkv_reuse);
                 launch_linear(rs.kctx, L.w_v, df.d_conv_out, df.d_v, B, nullptr, st, false, qkv_reuse);
-                launch_dflash2_qk_norm_rope(df.d_q, df.d_k, L.d_q_norm, L.d_k_norm,
-                                            B, cur_pos_, df.n_head, df.n_head_kv,
-                                            df.head_dim, df.rope_freq_base, df.rms_eps, st, d_pos_arg);
+                const bool is_no_rope = std::find(df.cfg.no_rope_layers.begin(), df.cfg.no_rope_layers.end(), l) != df.cfg.no_rope_layers.end();
+                if (is_no_rope) {
+                    if (L.d_q_norm) launch_head_rmsnorm(df.d_q, L.d_q_norm, B, df.n_head, df.head_dim, df.rms_eps, st);
+                    if (L.d_k_norm) launch_head_rmsnorm(df.d_k, L.d_k_norm, B, df.n_head_kv, df.head_dim, df.rms_eps, st);
+                } else {
+                    launch_dflash2_qk_norm_rope(df.d_q, df.d_k, L.d_q_norm, L.d_k_norm,
+                                                B, cur_pos_, df.n_head, df.n_head_kv,
+                                                df.head_dim, df.rope_freq_base, df.rms_eps, st, d_pos_arg);
+                }
+                const int win_l = is_no_rope ? 0 : win_arg;
                 launch_dflash2_attn(df.d_q, df.kv_k[(size_t) l], df.kv_v[(size_t) l], df.d_k, df.d_v,
-                                    df.d_attn_out, B, df.ctx_len, win_arg,
+                                    df.d_attn_out, B, df.ctx_len, win_l,
                                     df.n_head, df.n_head_kv, df.head_dim, df.kv_cap, attn_scale, st, &rs.kctx, d_meta_arg,
                                     df.cfg.is_causal);
 
@@ -7370,8 +7404,10 @@ bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, R
         std::vector<int32_t> target_arg;
         const double tv0 = now_ms();
         if (ds41_) ds41_set_verify_mode(true);
+        if (nc_)   nc_set_verify_mode(true);
         if (!forward_tokens(verify_batch, cur_pos_, target_arg, /*compute_all_logits=*/true)) {
             if (ds41_) ds41_set_verify_mode(false);
+            if (nc_)   nc_set_verify_mode(false);
             return false;
         }
         spec.stats_mut().verify_time_ms += (now_ms() - tv0);
@@ -7387,6 +7423,12 @@ bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, R
         // Inject DFlash2 context from the verified trunk features BEFORE any fallback replay can overwrite d_feats.
         if (ds41_) {
             if (!ds41_commit_verify(cur_pos_, vr.n_accepted + 1)) return false;
+        }
+        if (nc_) {
+            if (has_nc_mtp() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+                nc_mtp_sync_accepted(verify_batch.data(), vr.n_accepted, cur_pos_, prop.source != SpecMode::NGRAM);
+            }
+            if (!nc_commit_verify(cur_pos_, vr.n_accepted + 1)) return false;
         }
         const bool want_dflash2_sync = has_dflash2() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM;
         bool dflash2_synced = false;
@@ -7425,7 +7467,7 @@ bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, R
         }
 
         // Keep MTP KV cache & pending hidden state 100% synced with accepted trunk prefix!
-        if (has_mtp() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+        if (!nc_ && has_mtp() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
             RankState & rs0 = ranks_[0];
             const size_t hc_dim = (size_t) gguf_.config().hc_count * gguf_.config().n_embd;
             hipStream_t st0 = mem_.compute_stream(0);
@@ -7623,6 +7665,13 @@ void InferenceEngine::save_prefix_checkpoint(int slot, const std::vector<int32_t
         save_ds41_prefix_checkpoint(slot, prefix_tokens, save_kv);
         return;
     }
+    if (nc_) {
+        save_nc_prefix_checkpoint(slot, prefix_tokens, save_kv);
+        ckpt_tokens_[slot]    = prefix_tokens;
+        ckpt_has_kv_[slot]    = save_kv && (prefix_tokens.size() <= 65536);
+        ckpt_last_used_[slot] = ++ckpt_lru_clock_;
+        return;
+    }
     if (comm_.is_usb4_distributed()) {
         if (slot > RankState::END_OF_PROMPT_SLOT) return;
         if (comm_.global_rank(0) == 0 && comm_.ctrl().is_connected()) {
@@ -7774,6 +7823,7 @@ bool InferenceEngine::restore_prefix_checkpoint(int slot) {
     }
     const ModelConfig & cfg = gguf_.config();
     if (ds41_) return restore_ds41_prefix_checkpoint(slot, need_kv_restore);
+    if (nc_)   return restore_nc_prefix_checkpoint(slot, need_kv_restore);
     for (auto & rs : ranks_) {
         (void) hipSetDevice(rs.device_id);
         hipStream_t st = mem_.compute_stream(rs.rank);
@@ -8160,7 +8210,7 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
     // Exact speculative decoding for BOTH greedy (GPU argmax fast path) AND sampled T>0 (lossless rejection sampling)!
     const bool use_spec  = (opts_.spec.mode != SpecMode::NONE) &&
                            (is_greedy || opts_.spec.mode != SpecMode::DSPARK || has_ds41_dspark());
-    const bool mtp_ok    = !has_mtp() || !use_spec || (ranks_[0].mtp_kv_pos == cur_pos_);
+    const bool mtp_ok    = !has_mtp() || !use_spec || nc_ != nullptr || (ranks_[0].mtp_kv_pos == cur_pos_);
     const bool df2_ok    = !has_dflash2() || !use_spec || (ranks_[0].dflash2.ctx_len == cur_pos_);
 
     // 1. Exact Multi-Turn Prefix Cache Reuse:
@@ -8283,7 +8333,7 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
 
     const int periodic_stride = std::max(4096, opts_.max_batch_tokens);
     const bool do_periodic = sp.cache_prompt && !comm_.is_usb4_distributed() &&
-                             (gguf_.config().ssm_inner_size > 0 || ds41_ != nullptr) &&
+                             (gguf_.config().ssm_inner_size > 0 || ds41_ != nullptr || nc_ != nullptr) &&
                              (total_prompt_len - start_pos) > periodic_stride;
     int seg_pos = start_pos;
     if (do_periodic) {
@@ -8593,8 +8643,10 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
         const bool defer_am_verify = (!is_greedy && can_gpu_topk(K + 1));
         const double tv0 = now_ms();
         if (ds41_) ds41_set_verify_mode(true);
+        if (nc_)   nc_set_verify_mode(true);
         if (!forward_tokens(verify_batch, cur_pos_, target_arg, /*compute_all_logits=*/true, 0, defer_am_verify)) {
             if (ds41_) ds41_set_verify_mode(false);
+            if (nc_)   nc_set_verify_mode(false);
             return false;
         }
         if (!defer_am_verify) {
@@ -8769,6 +8821,12 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
         if (ds41_) {
             if (!ds41_commit_verify(cur_pos_, vr.n_accepted + 1)) return false;
         }
+        if (nc_) {
+            if (has_nc_mtp() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+                nc_mtp_sync_accepted(verify_batch.data(), vr.n_accepted, cur_pos_, prop.source != SpecMode::NGRAM);
+            }
+            if (!nc_commit_verify(cur_pos_, vr.n_accepted + 1)) return false;
+        }
         const bool want_dflash2_sync = has_dflash2() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM;
         bool dflash2_synced = false;
         if (vr.n_accepted < K) {
@@ -8803,7 +8861,7 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
             }
         }
 
-        if (has_mtp() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+        if (!nc_ && has_mtp() && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
             RankState & rs0 = ranks_[0];
             const size_t hc_dim = (size_t) gguf_.config().hc_count * gguf_.config().n_embd;
             hipStream_t st0 = mem_.compute_stream(0);
@@ -8936,7 +8994,8 @@ bool InferenceEngine::benchmark_throughput(int prompt_len, int gen_len, RunMetri
     out.generated_ids.push_back(cur_tok);
 
     const double td0 = now_ms();
-    if (ds41_ && has_ds41_dspark() && opts_.spec.mode != SpecMode::NONE) {
+    if ((ds41_ && has_ds41_dspark() && opts_.spec.mode != SpecMode::NONE) ||
+        (nc_ && (has_nc_mtp() || has_dflash2()) && opts_.spec.mode != SpecMode::NONE)) {
         SpeculativeEngine spec(opts_.spec);
         spec.set_neural_hook(this);
         std::vector<int32_t> hist = prompt_ids;
@@ -8959,10 +9018,24 @@ bool InferenceEngine::benchmark_throughput(int prompt_len, int gen_len, RunMetri
             vbatch.push_back(cur_tok);
             for (int i = 0; i < K; ++i) vbatch.push_back(prop.tokens[(size_t) i]);
             std::vector<int32_t> targ;
-            ds41_set_verify_mode(true);
-            if (!forward_tokens(vbatch, cur_pos_, targ, true)) { ds41_set_verify_mode(false); return false; }
+            if (ds41_) ds41_set_verify_mode(true);
+            if (nc_)   nc_set_verify_mode(true);
+            if (!forward_tokens(vbatch, cur_pos_, targ, true)) {
+                if (ds41_) ds41_set_verify_mode(false);
+                if (nc_)   nc_set_verify_mode(false);
+                return false;
+            }
             SpecVerifyResult vr = spec.verify(prop, targ);
-            if (!ds41_commit_verify(cur_pos_, vr.n_accepted + 1)) return false;
+            if (ds41_ && !ds41_commit_verify(cur_pos_, vr.n_accepted + 1)) return false;
+            if (nc_) {
+                if (has_nc_mtp()) {
+                    nc_mtp_sync_accepted(vbatch.data(), vr.n_accepted, cur_pos_, prop.source != SpecMode::NGRAM);
+                }
+                if (!nc_commit_verify(cur_pos_, vr.n_accepted + 1)) return false;
+                if (has_dflash2()) {
+                    if (!dflash2_inject_context(cur_pos_, vr.n_accepted + 1)) return false;
+                }
+            }
             hist.push_back(cur_tok);
             for (size_t i = 0; i + 1 < vr.accepted_tokens.size(); ++i) hist.push_back(vr.accepted_tokens[i]);
             cur_pos_ += (vr.n_accepted + 1);

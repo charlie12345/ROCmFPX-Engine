@@ -3,13 +3,14 @@
 >
 > - **Status:** `ROCmFPX-Engine` and its embedded Web Dashboard are **alpha software** under active development. Expect rough edges and breaking changes.
 > - **Tested Hardware Only:** This engine has **only been tested on AMD Radeon AI PRO R9700 (`gfx1201`)** (single-GPU and dual-GPU) at the moment. Code paths for RDNA2, RDNA3, and Strix / Strix Halo / Gorgon (`RDNA3.5`) are included experimentally and have **not yet been verified on physical hardware**.
-> - **Tested Models Only:** **Only the six models listed in the [Tested Models](#tested-models-quants--verified-results) section below have been end-to-end hardware-tested:**
+> - **Tested Models Only:** **Only the seven models listed in the [Tested Models](#tested-models-quants--verified-results) section below have been end-to-end hardware-tested:**
 >   1. **`Qwen4-35B-A3B`**
 >   2. **`MiniCPM5-15B-A2.5B`**
 >   3. **`Qwen3.8-Flash-Next`**
 >   4. **`GLM-4.7-Flash`** *(30B-A3B MLA + 64E/4A MoE + built-in MTP, full 202,752 native ctx on 1× R9700)*
 >   5. **`Gemma-4-26B-A4B-it`** *(26B-A4B Dual-Path Dense+128E/8A GeGLU MoE, SWA ring + Global `D=512` `K=V` PropRoPE, full 262,144 native ctx on 1× R9700 in both `FPX-4` and `FPX-6`)*
 >   6. **`DeepSeek-V4.1-Flash-1214`** *(552B-A16B 40L Sparse-SWA + Lightning Indexer + 384E/6A MoE + 125.9 GiB SSD Engram + DSpark drafter, full 262,144 ctx on 2× R9700 + 128 GiB RAM in `FPX-1.8`)*
+>   7. **`NemoChonk-Nano-95B-A7B-Preview`** *(Mistral 5 95.2B-A6.7B 40L Hybrid Gated Delta Product `H=3` + DSA Sparse MQA top-`2048` + 28L Latent Shortcut `512E/10A` lossless OCP `MXFP4` MoE + built-in 3-step MTP + Tekken v15 `262K` vocab + external DFlash2 `B=8`, 100% VRAM-resident on 2× R9700 TP)*
 >   Additional architecture paths (Qwen2/2.5, Llama-3, Mistral, Gemma 2/3, DeepSeek-V2/V3/R1 & Kimi K2 MLA, and Tencent HY4 / HY4-flash text backbones) are implemented and verified against CPU FP64 parity in `[TEST 15]`, but have **not yet been physically benchmarked end-to-end on real checkpoints**.
 > - **Alpha Web Dashboard:** The built-in browser dashboard starts automatically in `--server` mode (restricted to localhost / LAN / Tailscale) and can be **turned off completely** by passing `--no-webui`.
 
@@ -107,7 +108,7 @@ cmake --build build -j"$(nproc)"
 Every build produces three binaries in `build/`:
 - `build/rocmfpx-engine` — main CLI, benchmark, perplexity evaluator, OpenAI `/v1` API server, and alpha Web Dashboard
 - `build/rocmfpx-quantize` — standalone multithreaded `.safetensors` / `.gguf` quantizer & pre-swizzler
-- `build/test-rocmfpx-engine` — 23-test GPU self-test suite
+- `build/test-rocmfpx-engine` — 24-test GPU self-test suite
 
 ### Step 3: Verify Your Build
 
@@ -215,6 +216,7 @@ When `--no-webui` is active, `GET /`, `GET /index.html`, and all `/api/*` dashbo
   - **Gemma 2 / Gemma 3 / Gemma 4 (`gemma4_text`, including VLM `text_config` & `language_model.` unwrapping)**: `embed_scale = sqrt(d_model)`, `RMSNorm(1 + w)` & plain `RMSNorm` + unweighted `v_norm`, GeGLU (`gelu_pytorch_tanh`), 4-norm & 6-norm layers, **Gemma 4 Dual-Path Parallel Dense MLP + 128E/Top-8 GeGLU MoE** with `router.scale / sqrt(d_model)`, `per_expert_scale`, `layer_scalar`, and **100% zero-sync GPU `Q4_0_ROCMI4` & `Q6_0_ROCMFPX` GeGLU MoE kernels** (HIP-Graph decode + RDNA4 INT8-WMMA prefill), ring-buffered per-layer Sliding-Window Attention (`D=256`, `Hkv=8`, `window=1024`) + Global Attention (`D=512`, `Hkv=2`, `K=V`, Proportional RoPE) accelerated by vectorized cooperative-LDS `k_general_splitkv_fast_f16` (541 GB/s KV bandwidth), `query_pre_attn_scalar`, `attn_logit_softcap`, and `final_logit_softcap`.
   - **DeepSeek-V2 / V3 / R1, Kimi K2 & GLM-4.7-Flash (`glm4_moe_lite`)**: Multi-Head Latent Attention (**MLA**) with 57× smaller compressed `[c_kv | k_pe]` FP16 KV cache, zero-dequant HIP-Graph-capturable Matrix-Absorption (`k_mla_absorb_q_t16` / `k_mla_unabsorb_o_t16`), FlashMLA-style 10-head cooperative Split-KV decode (`k_mla_splitkv_part_mqa`), WMMA Tensor-Core Tiled FlashMLA prefill (`rocBLAS` BF16 StridedBatchedGEMM), built-in `blk.{n_layer}` MLA MTP neural speculative decoding, Interleaved YaRN/Standard RoPE, and Group-Limited / `noaux_tc` Sigmoid MoE Routing (`n_group`, `topk_group`, `e_score_correction_bias`, `routed_scaling_factor`, `first_k_dense_replace`).
   - **Tencent HY4 (`hy_v4` / `hy_v4_vl`) & HY4-flash (`hy_v4_flash`) Text Backbones**: Independent Hyper-Connections (**iHC**: `hc_attn_layer`/`hc_mlp_layer`/`hc_head`, `hc_mult=4`, `hc_magnitude=2.0`), **Gated MLA** (`linear_gate.weight` sigmoid gate) + **Learnable Attention Sink** (`learnable_sink_param`) + `post_proj_norm`, **Clamped SwiGLU** (`swiglu_limit=10.0`), automatic load-time splitting of fused 3D `mlp.experts.gate_up_proj` (1-GPU & TP), and `Hy4-flash` per-layer SWA + **Latent-Routed MoE** (`routed_expert_down_proj`/`up_proj`). *(Note: `Hy4-flash` 127 GB Engram N-gram tables, DSA sparse indexers — where dense MLA is an exact superset — and multimodal Vision encoders are not yet implemented.)*
+  - **Mistral 5 / `NemoChonk-Nano-95B-A7B-Preview` (`nemochonk`, `2× R9700 TP=2` Hardware-Verified)**: 40-block hybrid **Gated Delta Product (`H=3`)** + **Wide Residual Gates** + **DSA Sparse MQA** (8-warp zero-barrier Split-K Flash-MQA + 4-pass MSB Radix Top-`2048` indexer) + **4L Dense ClampedReLU²** + **28L Latent Shortcut `512E/10A` OCP `MXFP4` MoE** (lossless 0-ULP nibble repack into `AMD_TILE16_SWIZ` decoded via 6-cycle RDNA4 `v_perm_b32` pure-register ALU with zero LUT stalls), native **Tekken v15** (`262,144` vocab) tokenizer & `[MODEL_SETTINGS]`/`[THINK]`/`[TOOL_CALLS]`/`[ARGS]` chat template, built-in **3-step MTP**, and optional external **DFlash2 (`B=8`)** lossless block-diffusion speculative decoding — `0 B` spills across all 32 NemoChonk HIP kernels (`1,071 / 1,071` total `gfx1201` kernels).
 - **Universal Continuous Batching, Paged KV & Concurrent Speculative Serving (`--parallel <N>`, Waves 4–9)**: Unified paged KV cache (`KV_PAGE_SIZE=16`, `F16` & `Q8_0`), lazy per-slot **exact FP32 GDN & PLE recurrent states** (`0 MiB` idle, allocated on demand), lock-free background scheduler with **0-ULP bit-exact packed multi-prompt prefill** + parallel multi-segment GDN prefill (`k_ssm_conv1d_silu_packed_d4` + `k_gdn_step_packed_hd128`), full-batch **`B=1..64` Paged HIP Graph capture** (`ROCMFPX_PAGED_GRAPH_MAX=64`), **0-ULP batch-invariant kernels across every architecture family** — including standard GQA/MHA, hybrid GDN+PLE (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`), **Paged MLA** (`GLM-4.7-Flash`, `DeepSeek`, `HY4`), **Paged Gemma-4** (`SWA` + Global `D=512` `K=V` + `v_norm` + softcap + GeGLU CompactMoE), and **`Q2_0_ROCME8` / Hybrid CompactMoE** (zero-LDS direct-K4 exact-FP32 MoE router `k_gemm_f32_tn_k4`, 128-row CompactMoE Down `k_moe_compact_down_128_q8_rocmi4`, and IEEE-strict non-reassociable VGPR reduction barriers) — plus **Concurrent `2× R9700 TP` Speculative Continuous Batching** (dual-GPU split `DFlash2` block-diffusion drafting, lossless Sun et al. **Block Verification** (`[TEST 19]`), overlapped async `commit_stream` + HIP-graphed state commit, fused vectorized P2P MoE reduction + HC combine + Q8 quantization, and unified `T <= 128` Q8 / `T >= 129` FP8 short-prefill dispatch). Verified bit-exact parity (`ROCMFPX_EXACT_PARITY=1`, `C=1..63` solo & `C=1,4,8` `2× TP` DFlash2 hybrid) with **0 B private register spills across all 739 compiled `gfx1201` kernels**.
 - **Zero-Spill RDNA4 FP8-E4M3 WMMA FlashAttention-2 Prefill (Wave 6B)**: L3-hot per-64-key-tile FP8-E4M3 WMMA FA2 (`k_fa2_wmma_fp8_d256`, 16 KB unioned LDS, `0 B` spills) delivering **`+18.5%` faster long-context prefill** (`PP32768 = 9,450 tok/s` Q8_0 KV / `9,434 tok/s` F16 KV, `PP8192 = 11,563 tok/s`) with lower perplexity (`5.1330` vs `5.1498` FP16 FA2).
 - **Built-In OpenAI-Compatible HTTP/SSE Server, Universal Jinja2 Templates & Clean-Room `ThinkLoopGuard`**: `/health`, `/v1/models`, `/v1/chat/completions` (streaming & non-streaming), `/v1/responses`, **`/v1/completions` (`echo=true`, FP64-accumulated sharded GPU `logprobs`, `max_tokens=0` for `lm-evaluation-harness`)**, `/v1/tokenize`, UTF-8-safe JSON escaping for split BPE byte-tokens, standalone zero-dependency MIT **Jinja2 chat-template engine** (`include/rocmfpx/jinja.hpp` + `src/jinja.cpp`) that renders each model's own embedded `tokenizer.chat_template` / `chat_template.jinja` / `tokenizer_config.json` (or `--chat-template <file>` override, with automatic ChatML / Llama 3 / Mistral / Gemma / DeepSeek fallbacks), auto-detected thinking tags (`<think>`, `<thought>`, `<|thought|>`, `<|channel>thought`) with missing-`</think>` tool-call recovery, **clean-room MIT `ThinkLoopGuard`** (`include/rocmfpx/think_guard.hpp` + `src/think_guard.cpp`: span-aware `<think>` DRY suffix-match penalties conceptually inspired by Philipp Emanuel Weidmann's DRY sampling algorithm, speculative Recall loop brake, and answer-tail closing-tag protection — zero overhead when off and automatically bypassed under `ROCMFPX_EXACT_PARITY=1`), universal tool-call parser (Qwen XML, Hermes/OpenAI JSON, MiniCPM XML, GLM `<arg_key>`, Llama `<|python_tag|>`, Mistral `[TOOL_CALLS]`, DeepSeek `<｜tool▁call▁begin｜>`), incremental SSE tool-argument streaming, and **18-slot Host-RAM prefix checkpointing** (KV-backed `sys+tools` slot 0 surviving unrelated side queries + end-of-prompt slot 1 + periodic 4K-token recurrent checkpoint ring for instant compaction and rewind hits at 0 VRAM cost).
@@ -519,7 +521,7 @@ curl -s http://127.0.0.1:8095/v1/chat/completions \
 ## Tested Models, Quants & Verified Results
 
 > [!IMPORTANT]
-> **Only the six models below have been tested**, and **only on AMD Radeon AI PRO R9700 (`gfx1201`)** (1× and 2× R9700, 32 GiB GDDR6 / 640 GB/s each, PCIe Gen5 x16 P2P=ON, AMD Ryzen Threadripper 9980X, NVMe SSD). Other models and non-R9700 GPUs are currently untested. Full reproduction logs are in [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md).
+> **Only the seven models below have been tested**, and **only on AMD Radeon AI PRO R9700 (`gfx1201`)** (1× and 2× R9700, 32 GiB GDDR6 / 640 GB/s each, PCIe Gen5 x16 P2P=ON, AMD Ryzen Threadripper 9980X, NVMe SSD). Other models and non-R9700 GPUs are currently untested. Full reproduction logs are in [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md).
 
 ### A. `Qwen4-35B-A3B` (40L Hybrid GDN + Full-Attn + 256E/8A MoE + PLE + Built-In `blk.40` MTP, 1M Native Context)
 
@@ -758,6 +760,74 @@ Official EvalPlus (`evalplus==0.3.1`, 164 tasks, `max_tokens=2048`, `temp=0.0`, 
 
 ---
 
+### G. `NemoChonk-Nano-95B-A7B-Preview` (Mistral 5 — 95.2B-A6.7B 40L Hybrid GDP `H=3` + DSA Sparse MQA + 28L Latent Shortcut `512E/10A` OCP `MXFP4` MoE + Built-In 3-Step MTP + DFlash2, 1M Native Context)
+
+- **Pre-Swizzled ROCmFPX `.safetensors` Download (Hugging Face):** [`clownz/NemoChonk-Nano-95B-A7B-ROCmFPX`](https://huggingface.co/clownz/NemoChonk-Nano-95B-A7B-ROCmFPX) (2 native `< 28 GB` `rocmfpx_v1` shards in `FPX/`, **`51.40 GiB` total**, zero reassembly needed; base weights licensed under Mistral 5 Ecosystem Open-Weight License — `Attribution notice: 2026 - Mistral`)
+- **Optional External DFlash2 Drafter (`1.84 GB`):** [`TensorFold/NemoChonk-Nano-95B-A7B-DFlash2`](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2) (`B=8` optimal on `2× R9700`, `100%` lossless target verification)
+
+**Quantization & Architecture Notes (`2× R9700`, `64 GiB` Total VRAM, `TP=2`, 100% VRAM-Resident):**
+- **Routed Experts (`512` experts × `28 + 1` MoE layers):** **100% lossless bit-exact repack** of Mistral's native OCP `MXFP4` (`E2M1` + `E8M0`, `0`-ULP exact nibble repack into `AMD_TILE16_SWIZ`, `45.3 GB`), decoded in-register via 6-cycle RDNA4 `v_perm_b32` with zero constant-memory LUT stalls.
+- **Trunk & Shared Projections (`GDP`, `DSA`, `Dense ClampedReLU²`, `Shared Experts`, `token_embd`, `lm_head`):** High-precision **`Q8_0`** (`AMD_TILE16_SWIZ`, `8.2 GB`), with norms, Wide Residual gates, routers, Conv1D, and GDP decay/beta kept in exact **`F32`**.
+- **Embedded Tekken v15 Tokenizer (`262,144` vocab):** Embedded inside Shard 1 with full `[MODEL_SETTINGS]` (`reasoning_effort: "none" | "low" | "high" | "max"`), `[THINK]`/`[/THINK]`, and `[AVAILABLE_TOOLS]`/`[TOOL_CALLS]`/`[ARGS]` support.
+- **Hardware Requirement:** `2× 32 GiB` VRAM (`2× R9700`, `TP=2`) or a single `64 GiB+` GPU/UMA host (`51.40 GiB` weights exceed a single `32 GiB` R9700's VRAM).
+
+#### 1. Core Throughput (`2× R9700 TP=2`, 100% VRAM, `0` Host RAM / `0` SSD Offload)
+
+| Mode / Configuration | Throughput | Details |
+|---|---:|---|
+| **Plain Decode (`pp=64`, `--spec none`)** | **`98.5 tok/s`** | `10.15 ms/tok` · matches Apple M5 Ultra Metal 4.1 (`98.5 tok/s` mean) |
+| **Plain Decode at 4K Context (sparse top-`2048`)** | **`83.0 tok/s`** | 8-warp zero-barrier Split-K Flash-MQA + 4-pass MSB Radix Top-K |
+| **Cold Prompt Prefill (`pp=64` / `pp=4096`)** | **`1,175` / `1,638 tok/s`** | `TTFT = 54.5 ms` (`64` tok) · `2.50 s` (`4096` tok) |
+| **Built-In 3-Step MTP (`--spec mtp` / `hybrid`)** | **`154.1` / `162.0 tok/s`** | `mean_len = 2.63–2.88 tok/rd` (no external drafter needed) |
+| **External DFlash2 (`B=8`, Python+Thinking CLI)** | **`180.9 tok/s`** | `mean_len = 3.56 tok/rd` (`draft = 3.30 ms`, `verify = 15.95 ms`) |
+| **Multi-Turn Prefix Cache (`386` cached tokens)** | **`10.3×` faster TTFT** | `23.5 ms` warm vs `241.7 ms` cold |
+
+#### 2. Live OpenAI HTTP Server 5-Domain Speed (`2× R9700 TP=2`, `DFlash2 B=8`, `128K` ctx)
+
+Measured over `/v1/chat/completions` (`max_tokens=256`, `cache_prompt=false`, 100% lossless target verification):
+
+| Workload | Greedy (`T=0`) | Mistral 5 Live (`T=1.0, min_p=0.005`) | Notes |
+|---|---:|---:|---|
+| **Parallel Tool Calling (`2` tools)** | **`267.1 tok/s`** | **`261.2 tok/s`** | Structured `[TOOL_CALLS]name[ARGS]{...}` JSON |
+| **SQL Window Functions (`no-think`)** | **`166.6 tok/s`** | **`154.0 tok/s`** | `TTFT = 31.0 ms` |
+| **Math Reasoning (`reasoning_effort=low`)** | **`164.9 tok/s`** | **`161.3 tok/s`** | Clean `[THINK]`/`[/THINK]` → `reasoning_content` |
+| **Python LRU Cache (`reasoning_effort=low`)** | **`140.3 tok/s`** | **`119.2 tok/s`** | Full thread-safe `OrderedDict` implementation |
+| **Prose (`no-think`)** | **`83.8 tok/s`** | **`82.8 tok/s`** | `TTFT = 27.7 ms` |
+| **5-Domain Mean** | **`164.6 tok/s`** | **`155.7 tok/s`** | Beats Apple M5 Ultra Tree-DFlash2 `150.2 tok/s` mean |
+
+#### 3. VRAM Footprint, Load Time & Verification Receipts (`2× R9700 TP=2`)
+
+| Configuration | GPU[0] VRAM | GPU[1] VRAM | Cold/Warm Load | Offload |
+|---|---:|---:|---:|---|
+| **`--ctx 8192` + Built-In MTP** | `28.48 GiB` | `28.56 GiB` | `~10.3 s` | `0` RAM / `0` SSD |
+| **`--ctx 65536` + DFlash2 (`B=8`)** | `29.57 GiB` | `28.46 GiB` | `~11.0 s` | `0` RAM / `0` SSD |
+| **`--ctx 131072` + DFlash2 (`B=8`)** | `30.18 GiB` | `29.10 GiB` | `~11.0 s` | `0` RAM / `0` SSD |
+
+*(Attaching external DFlash2 via `-md` automatically skips loading the unused built-in MTP weights, saving `1.3 GiB` VRAM.)*
+
+- **Layer-by-Layer FP64 Oracle Parity** (raw BF16 + OCP `MXFP4` reference): `H_B00 cos=0.999969` (`relL2=0.00793`), `H_B03` (first DSA Sparse MQA) `cos=0.999972`, `H_B04` (first `512E/10A` MXFP4 MoE) `cos=0.999969`, `H_B39` `cos=0.999792` (`relL2=0.02045`), `final_norm cos=0.999704`, `last_logits` (`262,144` vocab) `cos=0.999379` (top-8 exact rank order; `#1 '[THINK]' 26.718` vs oracle `26.699`).
+- **Lossless Speculative Parity (`ROCMFPX_EXACT_PARITY=1`):** `none == mtp == dflash2 == hybrid` — **100% bit-identical SHA-256** (`3e98d1350991c0d1`).
+- **Engineering Gates:** `0` compiler warnings · **`24 / 24`** GPU self-tests passing (including `[TEST 24] NemoChonk`) · **`0 B` private register spills across all `1,071` compiled `gfx1201` kernels** (`32 / 32` NemoChonk kernels at `0 B`).
+
+```bash
+# Built-in 3-step MTP (no extra downloads, 2x R9700, 64K ctx)
+./build/rocmfpx-engine \
+  -m /path/to/NemoChonk-Nano-95B-A7B-ROCmFPX/FPX \
+  --devices 0,1 --parallel tp --spec hybrid \
+  --ctx 65536 --think-loop-guard --answer-tail 4096 \
+  --server --host 127.0.0.1 --port 8095 --alias nemochonk-nano-95b-a7b-rocmfpx
+
+# Fastest: External DFlash2 B=8 (TensorFold/NemoChonk-Nano-95B-A7B-DFlash2)
+./build/rocmfpx-engine \
+  -m /path/to/NemoChonk-Nano-95B-A7B-ROCmFPX/FPX \
+  -md /path/to/NemoChonk-Nano-95B-A7B-DFlash2 \
+  --devices 0,1 --parallel tp --spec dflash2 --block-size 8 \
+  --ctx 65536 --think-loop-guard --answer-tail 4096 \
+  --server --host 127.0.0.1 --port 8095 --alias nemochonk-nano-95b-a7b-rocmfpx
+```
+
+---
+
 ## License
 
 Released under the [MIT License](LICENSE) (`Copyright (c) 2025-2026 Carlo Pasquale (Charlie12345)`).
@@ -778,6 +848,7 @@ include/rocmfpx/
   comm.hpp                   # RCCL + PCIe-P2P + Dual-USB4 multi-node communicator
   usb4.hpp                   # Dual-USB4 /dev/tbstream* & multi-stream TCP coherent-ring transport + control plane
   kernels.hpp                # Multi-arch HIP kernel workspace & launcher declarations
+  kernels_nemochonk.hpp      # Mistral 5 / NemoChonk-Nano-95B-A7B HIP kernel declarations (GDP, DSA Flash-MQA, MXFP4 MoE, DFlash2)
   speculative.hpp            # 7-mode speculative decoding coordinator
   think_guard.hpp            # Clean-room ThinkLoopGuard (span-aware <think> DRY + Recall brake + answer-tail protection)
   engine.hpp                 # Core inference engine & rank state
@@ -798,7 +869,9 @@ src/
   cli.cpp                    # CLI entrypoint
   kernels_ds41.hip           # DeepSeek-V4.1-Flash RDNA4 FP16-WMMA Single-Pass SWA, WMMA Indexer, Trellis MoE, mHC & DSpark kernels
   engine_ds41.cpp            # DeepSeek-V4.1-Flash 3-tier Exclusive EP=2 engine, CMA-safe L2, DRM monitor guard & DSpark
-  tests.cpp                  # 23-test verification suite (incl. clean-room ThinkLoopGuard span-aware DRY & answer-tail, DS41 FP8 Trellis, Single-Pass WMMA SWA & WMMA Indexer parity, Wave 3-10 0-ULP batch-invariance B=1..128 & Paged KV/GDN/PLE/Spec, lossless Block Verification, Gemma 4 PropRoPE/Ring-SWA/GeGLU-MoE/FP6-MoE, Universal Arch/MLA/HY4 iHC, SWAR FP6, K4 WMMA, HC-320, dedup MoE+Shexp, DFlash2 Graph, Split-KV FA2, NVMe, USB4, Jinja2)
+  kernels_nemochonk.hip      # Mistral 5 / NemoChonk-Nano-95B-A7B HIP kernels (GDP H=3, Split-K Flash-MQA, MSB Radix Top-K, v_perm_b32 MXFP4 MoE)
+  engine_nemochonk.cpp       # Mistral 5 / NemoChonk-Nano-95B-A7B TP=2 engine, built-in 3-step MTP, external DFlash2 & prefix cache
+  tests.cpp                  # 24-test verification suite (incl. [TEST 24] NemoChonk WideRes/ReLU2/GDP/RadixTopK/FlashMQA/MXFP4-MoE/TekkenV15, clean-room ThinkLoopGuard, DS41 FP8 Trellis/SWA/Indexer, Wave 3-10 0-ULP batch-invariance & Paged KV/GDN/PLE/Spec, lossless Block Verification, Gemma 4, Universal Arch/MLA/HY4 iHC, SWAR FP6, K4 WMMA, HC-320, dedup MoE+Shexp, DFlash2 Graph, Split-KV FA2, NVMe, USB4, Jinja2)
 scripts/
   run_ds41_2x_r9700.sh       # DeepSeek-V4.1-Flash-1214 2x R9700 262K-ctx FPX-1.8 + DSpark launcher
   usb4-setup.sh              # Configure Linux 7.2+ thunderbolt_stream (/dev/tbstream*) or Linux 6.x USB4 IP links

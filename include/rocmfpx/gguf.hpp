@@ -134,6 +134,22 @@ struct ModelConfig {
     bool        dspark_sample_from_anchor = false;
     bool        dspark_has_conf_head     = false;
 
+    // Mistral 5 / NemoChonk-Nano hybrid GDP + DSA Sparse MQA + Wide-Residual + Latent Shortcut MoE metadata
+    bool        is_nemochonk             = false;
+    uint32_t    nc_num_residuals         = 3;
+    float       nc_max_forget            = 0.1f;
+    float       nc_clamp_scale           = 16.0f;
+    uint32_t    nc_gdp_qk_heads          = 24;
+    uint32_t    nc_gdp_v_heads           = 24;
+    uint32_t    nc_gdp_qk_hd             = 128;
+    uint32_t    nc_gdp_v_hd              = 64;
+    uint32_t    nc_gdp_conv_k            = 4;
+    uint32_t    nc_gdp_num_hh            = 3;
+    float       nc_idx_norm_eps          = 1e-6f;
+    bool        nc_has_mtp               = false;
+    std::vector<uint8_t> nc_block_mixer; // per block: 0 = GDP, 1 = DSA Sparse MQA
+    std::vector<uint8_t> nc_block_ffn;   // per block: 0 = none, 1 = Dense ClampedReLU2, 2 = Latent Shortcut MoE
+
     // Hybrid recurrent / Gated DeltaNet (GDN) parameters (0 for pure-attention models)
     uint32_t    ssm_conv_kernel = 0;
     uint32_t    ssm_state_size  = 0;
@@ -190,7 +206,9 @@ struct ModelConfig {
         int32_t              selector_rank    = 256;
         int32_t              selector_top_k   = 16;
         int32_t              sliding_window   = 2048;
+        std::string          tap_mode;        // e.g. "block_readout" on NemoChonk DFlash2
         std::vector<int32_t> target_layer_ids;
+        std::vector<int32_t> no_rope_layers;  // e.g. [4] on NemoChonk DFlash2
     };
     DFlash2Config dflash2;
 };
@@ -205,11 +223,14 @@ public:
     int32_t bos_id = -1;
     int32_t eos_id = -1;
     bool    is_byte_level = true;
+    bool    is_tekken     = false;
+    int32_t tekken_num_special = 1000;
 
     void init_from_vocab(std::vector<std::string> tokens,
                          std::vector<std::string> merges,
                          int32_t bos, int32_t eos, bool byte_level,
-                         std::vector<uint8_t> special_flags = {});
+                         std::vector<uint8_t> special_flags = {},
+                         bool tekken = false, int32_t tekken_n_special = 1000);
 
     std::vector<int32_t> encode(const std::string & text, bool add_special = false, bool parse_special = true) const;
     int32_t              find_token_id(const std::string & tok) const;
@@ -276,9 +297,13 @@ private:
 std::string map_hf_tensor_name(const std::string & hf_name);
 // Helper: parse Hugging Face config.json string into ModelConfig (unwraps text_config for VLM checkpoints).
 bool        parse_hf_config_json_str(const std::string & json_str, ModelConfig & cfg);
+// Helper: parse Mistral tekken.json into SimpleTokenizer & ModelConfig (bos/eos/pad/vocab).
+bool        load_tekken_json_file(const std::string & path, ModelConfig & cfg, SimpleTokenizer & tok);
 // Helper: serialize/deserialize ModelConfig to/from compact JSON for rocmfpx_v1 safetensors metadata.
-std::string serialize_model_config_json(const ModelConfig & cfg, bool tok_byte_level);
-bool        deserialize_model_config_json(const std::string & json_str, ModelConfig & cfg, bool & tok_byte_level);
+std::string serialize_model_config_json(const ModelConfig & cfg, bool tok_byte_level,
+                                        bool tok_is_tekken = false, int32_t tok_tekken_n_spec = 1000);
+bool        deserialize_model_config_json(const std::string & json_str, ModelConfig & cfg, bool & tok_byte_level,
+                                          bool * tok_is_tekken = nullptr, int32_t * tok_tekken_n_spec = nullptr);
 // Helper: pack/unpack string arrays (vocab tokens/merges) into raw U8 binary blob.
 std::vector<uint8_t>     pack_string_list_blob(const std::vector<std::string> & list);
 std::vector<std::string> unpack_string_list_blob(const uint8_t * data, size_t nbytes);

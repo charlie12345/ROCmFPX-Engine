@@ -2431,6 +2431,44 @@ __global__ void k_gemv_q8_swiz_t1_q8(const uint8_t * __restrict__ W,
     }
 }
 
+// Zero-LDS, zero-__syncthreads() 4-tile-per-block Q8_0 AMD_TILE16_SWIZ T=1 GEMV (M >= 2048 -> full GDDR6 bandwidth!)
+__global__ void k_gemv_q8_swiz_t1_q8_nosync(const uint8_t * __restrict__ W,
+                                            const int32_t * __restrict__ x_qs,
+                                            const float * __restrict__ x_d,
+                                            float * __restrict__ y,
+                                            int64_t M, int64_t K, float scale_w, bool accumulate) {
+    const int64_t n_blocks_k = K / 32;
+    const int64_t tile  = (int64_t) blockIdx.x * 4 + threadIdx.y;
+    if (tile * 16 >= M) return;
+    const int lane      = threadIdx.x;
+    const int r         = lane & 15;
+    const int half      = lane >> 4;
+    const int64_t row   = tile * 16 + r;
+
+    float acc = 0.0f;
+    if (row < M) {
+        const uint8_t * w_tile = W + (size_t) tile * (size_t) n_blocks_k * (16 * 34);
+#pragma unroll 4
+        for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+            const uint8_t * tb   = w_tile + (size_t) bk * (16 * 34);
+            const uint32_t * q32 = (const uint32_t *) tb;
+            const float d        = dev_fp16_bits_to_f32(((const uint16_t *) (tb + 512))[r]) * x_d[bk];
+            const int32_t * xq   = x_qs + bk * 8;
+            int isum = 0;
+#pragma unroll
+            for (int wi = 0; wi < 4; ++wi) {
+                isum = dev_sdot4((int32_t) q32[wi * 32 + lane], xq[wi * 2 + half], isum);
+            }
+            acc += d * (float) isum;
+        }
+    }
+    const float total = (acc + __shfl_xor(acc, 16, WAVE_SIZE)) * scale_w;
+    if (half == 0 && row < M) {
+        if (accumulate) y[row] += total;
+        else y[row] = total;
+    }
+}
+
 // ZERO-SPILL TN=4 Multi-Token Spec-Verify GEMMs (compile-time scalar accumulators a0..a3 = 100% VGPR, 0 local spill!)
 template <uint32_t k_bits>
 __global__ void k_gemm_trellis_tn_q8(const uint32_t * __restrict__ W,
@@ -23788,7 +23826,9 @@ void launch_linear(KernelContext & kctx,
             case TensorType::Q8_0:
                 quant_x_q8();
                 if (swiz) {
-                    if (M <= 512 && K >= 4096) {
+                    if (M >= 2048) {
+                        hipLaunchKernelGGL(k_gemv_q8_swiz_t1_q8_nosync, dim3((tiles_m + 3) / 4), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, sc, accumulate);
+                    } else if (M <= 512 && K >= 4096) {
                         hipLaunchKernelGGL((k_gemv_q8_swiz_t1_q8<8>), dim3(tiles_m), dim3(32, 8), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, sc, accumulate);
                     } else {
                         hipLaunchKernelGGL((k_gemv_q8_swiz_t1_q8<4>), dim3(tiles_m), dim3(32, 4), 0, stream, (const uint8_t *) W.ptr, kctx.q8_x_qs, kctx.q8_x_d, Y_f32, M, K, sc, accumulate);

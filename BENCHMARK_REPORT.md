@@ -453,3 +453,39 @@ With automatic **Asymmetric TP MoE Sharding** (`--tp-split auto`, 64-aligned per
 
 
 
+
+---
+
+### 10. `NemoChonk-Nano-95B-A7B-Preview` Bringup & Benchmarks (`2× R9700 TP=2`, 100% VRAM)
+
+Native **`rocmfpx_v1`** pre-swizzled (`AMD_TILE16_SWIZ`) implementation of **[mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)** (`95.2B` total / `6.7B` active hybrid MoE: `40` blocks — `32×` Gated Delta Product `H=3` + `8×` DSA Sparse MQA top-`2048` + `4×` Dense ClampedReLU² + `28×` Latent Shortcut `512E/10A` lossless OCP `MXFP4` MoE + built-in 3-step MTP + Tekken v15 `262,144` vocab), published as a 2-shard (`< 28 GB`/shard, `51.40 GiB` total) package at [`clownz/NemoChonk-Nano-95B-A7B-ROCmFPX`](https://huggingface.co/clownz/NemoChonk-Nano-95B-A7B-ROCmFPX).
+
+- **Engineering Audit Gates:**
+  - **Clean Build:** `0` compiler warnings across `rocmfpx-engine`, `rocmfpx-quantize`, `test-rocmfpx-engine`.
+  - **Register Spill Audit (`gfx1201`):** `1,071 / 1,071` compiled kernels at **`0 B` private scratch** (`32 / 32` NemoChonk kernels in `src/kernels_nemochonk.hip` at `0 B`).
+  - **Self-Test Suite (`test-rocmfpx-engine`):** **`24 / 24 ALL PASS`** (including `[TEST 24]` WideRes, ClampedReLU², GDP `H=3` + rollback, 4-pass MSB Radix Top-K exact set, 8-warp Split-K Flash-MQA, `v_perm_b32` MXFP4 MoE std & Phase-5 parity, and Tekken v15 tokenizer round-trip).
+  - **Layer-by-Layer FP64 Oracle Parity** (raw BF16 + OCP `MXFP4` weights on `[INST]What is the capital of France?[/INST]`):
+    - `H_B00`: `cos = 0.999969`, `relL2 = 0.00793`
+    - `H_B03` (first DSA Sparse MQA): `cos = 0.999972`, `relL2 = 0.00747`
+    - `H_B04` (first `512E/10A` MXFP4 MoE): `cos = 0.999969`, `relL2 = 0.00794`
+    - `H_B39`: `cos = 0.999792`, `relL2 = 0.02045`
+    - `final_norm`: `cos = 0.999704` · `last_logits` (`262,144` vocab): `cos = 0.999379` (top-8 tokens in exact rank order; `#1 '[THINK]' 26.718` vs oracle `26.699`)
+  - **Lossless Speculative Parity (`ROCMFPX_EXACT_PARITY=1`):** `spec=none == spec=mtp == spec=dflash2 == spec=hybrid` — **100% bit-identical SHA-256** (`3e98d1350991c0d1`).
+
+#### Core Throughput & Live OpenAI Server Benchmarks (`2× R9700 TP=2`, 100% VRAM)
+
+| Benchmark / Mode (`2× R9700 TP=2`, `0` RAM / `0` SSD Offload) | Greedy (`T=0`) | Mistral 5 Live (`T=1.0, min_p=0.005`) | Notes |
+|---|---:|---:|---|
+| Plain Decode (`pp=64`, `--spec none`) | **`98.5 tok/s`** | — | `10.15 ms/tok` |
+| Plain Decode @ 4K Context (sparse top-`2048`) | **`83.0 tok/s`** | — | 8-warp zero-barrier Split-K Flash-MQA + MSB Radix Top-K |
+| Cold Prefill (`pp=64` / `pp=4096`) | **`1,175` / `1,638 tok/s`** | — | `54.5 ms` / `2.50 s` TTFT |
+| Built-In 3-Step MTP (`--spec mtp` / `hybrid`) | **`154.1` / `162.0 tok/s`** | — | `mean_len = 2.63–2.88 tok/rd` |
+| External DFlash2 (`B=8`, Python+Thinking CLI) | **`180.9 tok/s`** | — | `mean_len = 3.56 tok/rd` (`draft 3.30 ms`, `verify 15.95 ms`) |
+| Live Server (`128K` ctx, `DFlash2 B=8`): Parallel Tool Calling | **`267.1 tok/s`** | **`261.2 tok/s`** | Structured `[TOOL_CALLS]name[ARGS]{...}` JSON |
+| Live Server (`128K` ctx, `DFlash2 B=8`): SQL Window Functions | **`166.6 tok/s`** | **`154.0 tok/s`** | `TTFT = 31.0 ms` |
+| Live Server (`128K` ctx, `DFlash2 B=8`): Math Reasoning (`low`) | **`164.9 tok/s`** | **`161.3 tok/s`** | `[THINK]`/`[/THINK]` → `reasoning_content` |
+| Live Server (`128K` ctx, `DFlash2 B=8`): Python LRU (`low`) | **`140.3 tok/s`** | **`119.2 tok/s`** | Full thread-safe `OrderedDict` |
+| Live Server (`128K` ctx, `DFlash2 B=8`): Prose (`no-think`) | **`83.8 tok/s`** | **`82.8 tok/s`** | `TTFT = 27.7 ms` |
+| **Live Server 5-Domain Mean (`DFlash2 B=8`, `128K` ctx)** | **`164.6 tok/s`** | **`155.7 tok/s`** | Multi-turn prefix cache (`386` tok): `10.3×` faster TTFT (`23.5 ms` vs `241.7 ms`) |
+
+- **VRAM Residency (`2× R9700`):** `--ctx 8192` + MTP = `28.48 / 28.56 GiB` (`~10.3 s` load); `--ctx 65536` + DFlash2 = `29.57 / 28.46 GiB` (`~11.0 s`); `--ctx 131072` + DFlash2 = `30.18 / 29.10 GiB` (`~11.0 s`).

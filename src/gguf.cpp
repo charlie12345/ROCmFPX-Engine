@@ -161,22 +161,37 @@ bool skip_val(Reader & r, uint32_t t) {
 void SimpleTokenizer::init_from_vocab(std::vector<std::string> tokens,
                                       std::vector<std::string> merges,
                                       int32_t bos, int32_t eos, bool byte_level,
-                                      std::vector<uint8_t> special_flags) {
-    id_to_token      = std::move(tokens);
-    raw_merges       = merges;
-    token_is_special = std::move(special_flags);
-    bos_id           = bos;
-    eos_id           = eos;
-    is_byte_level    = byte_level;
+                                      std::vector<uint8_t> special_flags,
+                                      bool tekken, int32_t tekken_n_special) {
+    id_to_token        = std::move(tokens);
+    raw_merges         = merges;
+    token_is_special   = std::move(special_flags);
+    bos_id             = bos;
+    eos_id             = eos;
+    is_byte_level      = byte_level;
+    is_tekken          = tekken;
+    tekken_num_special = tekken_n_special;
     token_to_id.clear();
     token_to_id.reserve(id_to_token.size() * 2);
     for (size_t i = 0; i < id_to_token.size(); ++i) {
         token_to_id.emplace(id_to_token[i], (int32_t) i);
     }
     merge_ranks.clear();
-    merge_ranks.reserve(merges.size() * 2);
-    for (size_t i = 0; i < merges.size(); ++i) {
-        merge_ranks.emplace(merges[i], (int32_t) i);
+    if (is_tekken) {
+        // For Mistral Tekken (Tiktoken-style rank BPE), merge_ranks maps raw byte pieces -> exact rank (id - tekken_num_special).
+        // Zero collision with special token IDs [0..tekken_num_special-1]!
+        const size_t start = (size_t) std::max<int32_t>(0, tekken_num_special);
+        if (id_to_token.size() > start) {
+            merge_ranks.reserve((id_to_token.size() - start) * 2);
+            for (size_t i = start; i < id_to_token.size(); ++i) {
+                merge_ranks.emplace(id_to_token[i], (int32_t) (i - start));
+            }
+        }
+    } else {
+        merge_ranks.reserve(merges.size() * 2);
+        for (size_t i = 0; i < merges.size(); ++i) {
+            merge_ranks.emplace(merges[i], (int32_t) i);
+        }
     }
 }
 
@@ -207,7 +222,12 @@ std::vector<int32_t> SimpleTokenizer::encode(const std::string & text, bool add_
         "<|eot_id|>", "<|eom_id|>", "<start_of_turn>", "<end_of_turn>", "<|return|>",
         "<bos>", "<eos>", "<pad>", "<unk>", "<|turn>", "<turn|>", "<|channel>", "<channel|>",
         "<|think|>", "<|tool>", "<tool|>", "<|tool_call>", "<tool_call|>",
-        "<|tool_response>", "<tool_response|>", "<|\"|>"
+        "<|tool_response>", "<tool_response|>", "<|\"|>",
+        "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]",
+        "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]",
+        "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[TOOL_CONTENT]",
+        "[ARGS]", "[CALL_ID]", "[THINK]", "[/THINK]",
+        "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"
     };
     static const char * kTypedSpecials[] = {
         "<s>", "</s>", "<tools>", "</tools>", "<function", "</function>", "<param", "</param>"
@@ -235,7 +255,7 @@ std::vector<int32_t> SimpleTokenizer::encode(const std::string & text, bool add_
             const std::string & s = id_to_token[id];
             if (s.size() < 2) continue;
             if (s.find("reserved") != std::string::npos || s.find("unused") != std::string::npos ||
-                s.find("extra_id") != std::string::npos) continue;
+                s.find("extra_id") != std::string::npos || s.rfind("<SPECIAL_", 0) == 0) continue;
             if (added_sp.insert((int32_t) id).second) {
                 specials.emplace_back(s, (int32_t) id);
             }
@@ -244,6 +264,165 @@ std::vector<int32_t> SimpleTokenizer::encode(const std::string & text, bool add_
 
     auto encode_plain = [&](const std::string & seg) {
         if (seg.empty()) return;
+        if (is_tekken) {
+            // Exact Mistral Tekken v15 pre-tokenizer + rank-BPE:
+            // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+            // |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+            // |\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}
+            // | ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+            struct CpSpan { uint32_t cp; size_t beg; size_t end; };
+            std::vector<CpSpan> cps;
+            cps.reserve(seg.size());
+            for (size_t i = 0; i < seg.size(); ) {
+                const uint8_t b0 = (uint8_t) seg[i];
+                uint32_t cp = b0;
+                size_t len = 1;
+                if ((b0 & 0xE0u) == 0xC0u && i + 1 < seg.size()) {
+                    cp = ((uint32_t) (b0 & 0x1Fu) << 6) | ((uint8_t) seg[i + 1] & 0x3Fu);
+                    len = 2;
+                } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < seg.size()) {
+                    cp = ((uint32_t) (b0 & 0x0Fu) << 12) | (((uint8_t) seg[i + 1] & 0x3Fu) << 6) | ((uint8_t) seg[i + 2] & 0x3Fu);
+                    len = 3;
+                } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < seg.size()) {
+                    cp = ((uint32_t) (b0 & 0x07u) << 18) | (((uint8_t) seg[i + 1] & 0x3Fu) << 12) |
+                         (((uint8_t) seg[i + 2] & 0x3Fu) << 6) | ((uint8_t) seg[i + 3] & 0x3Fu);
+                    len = 4;
+                }
+                cps.push_back({ cp, i, i + len });
+                i += len;
+            }
+            auto is_nl  = [](uint32_t c) -> bool { return c == '\n' || c == '\r'; };
+            auto is_ws  = [](uint32_t c) -> bool {
+                return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' ||
+                       c == 0xA0u || c == 0x1680u || (c >= 0x2000u && c <= 0x200Au) ||
+                       c == 0x2028u || c == 0x2029u || c == 0x202Fu || c == 0x205Fu || c == 0x3000u;
+            };
+            auto is_dig = [](uint32_t c) -> bool { return c >= '0' && c <= '9'; };
+            auto is_upper = [](uint32_t c) -> bool {
+                if (c >= 'A' && c <= 'Z') return true;
+                if ((c >= 0xC0u && c <= 0xDEu && c != 0xD7u) || (c >= 0x391u && c <= 0x3ABu) || (c >= 0x410u && c <= 0x42Fu)) return true;
+                return false;
+            };
+            auto is_lower = [](uint32_t c) -> bool {
+                if (c >= 'a' && c <= 'z') return true;
+                if ((c >= 0xDFu && c <= 0xFFu && c != 0xF7u) || (c >= 0x3B1u && c <= 0x3CBu) || (c >= 0x430u && c <= 0x44Fu)) return true;
+                return false;
+            };
+            auto is_other_let = [](uint32_t c) -> bool {
+                if (c < 128u) return false;
+                return (c >= 0x100u && c <= 0x24Fu) || (c >= 0x300u && c <= 0x36Fu) ||
+                       (c >= 0x370u && c <= 0x1FFFu) || (c >= 0x3040u && c <= 0x30FFu) ||
+                       (c >= 0x3400u && c <= 0x9FFFu) || (c >= 0xAC00u && c <= 0xD7AFu) ||
+                       (c >= 0xF900u && c <= 0xFAFFu) || (c >= 0x20000u && c <= 0x2FFFFu);
+            };
+            auto is_let = [&](uint32_t c) -> bool { return is_upper(c) || is_lower(c) || is_other_let(c); };
+            auto is_up_or_other = [&](uint32_t c) -> bool { return is_upper(c) || is_other_let(c); };
+            auto is_lo_or_other = [&](uint32_t c) -> bool { return is_lower(c) || is_other_let(c); };
+
+            auto bpe_bytes = [&](const char * ptr, size_t len) {
+                if (len == 0) return;
+                std::string whole(ptr, len);
+                auto wit = merge_ranks.find(whole);
+                if (wit != merge_ranks.end()) {
+                    out.push_back(tekken_num_special + wit->second);
+                    return;
+                }
+                if (len == 1) {
+                    out.push_back(tekken_num_special + (int32_t) (uint8_t) ptr[0]);
+                    return;
+                }
+                // Tiktoken-style iterative rank-BPE (byte span merge, O(L * merges), exact lowest-rank first!)
+                std::vector<size_t> parts;
+                parts.reserve(len + 1);
+                for (size_t k = 0; k <= len; ++k) parts.push_back(k);
+                while (parts.size() > 2) {
+                    int32_t best_rank = std::numeric_limits<int32_t>::max();
+                    size_t  best_idx  = parts.size();
+                    for (size_t k = 0; k + 2 < parts.size(); ++k) {
+                        std::string sub(ptr + parts[k], parts[k + 2] - parts[k]);
+                        auto it = merge_ranks.find(sub);
+                        if (it != merge_ranks.end() && it->second < best_rank) {
+                            best_rank = it->second;
+                            best_idx  = k;
+                        }
+                    }
+                    if (best_idx == parts.size()) break;
+                    parts.erase(parts.begin() + (ptrdiff_t) (best_idx + 1));
+                }
+                for (size_t k = 0; k + 1 < parts.size(); ++k) {
+                    std::string sub(ptr + parts[k], parts[k + 1] - parts[k]);
+                    auto it = merge_ranks.find(sub);
+                    if (it != merge_ranks.end()) {
+                        out.push_back(tekken_num_special + it->second);
+                    } else {
+                        for (size_t b = parts[k]; b < parts[k + 1]; ++b) {
+                            out.push_back(tekken_num_special + (int32_t) (uint8_t) ptr[b]);
+                        }
+                    }
+                }
+            };
+
+            const size_t N = cps.size();
+            size_t i = 0;
+            while (i < N) {
+                size_t j = i;
+                // 1 & 2. Case-aware word: [^\r\n\p{L}\p{N}]? (Upper* Lower+ | Upper+ Lower*)
+                {
+                    size_t start = i;
+                    bool has_pfx = (!is_nl(cps[i].cp) && !is_let(cps[i].cp) && !is_dig(cps[i].cp));
+                    if (has_pfx && i + 1 < N && is_let(cps[i + 1].cp)) start = i + 1;
+                    if (start < N && is_let(cps[start].cp)) {
+                        // Branch 1: Upper/other* followed by Lower/other+
+                        size_t k = start;
+                        while (k < N && is_up_or_other(cps[k].cp) && !is_lower(cps[k].cp)) ++k;
+                        size_t m = k;
+                        while (m < N && is_lo_or_other(cps[m].cp)) ++m;
+                        if (m > k) {
+                            j = m;
+                        } else if (k > start) {
+                            // Branch 2: Upper/other+ followed by Lower/other*
+                            j = k;
+                            while (j < N && is_lo_or_other(cps[j].cp)) ++j;
+                        }
+                    }
+                }
+                // 3. Right-aligned 3-digit grouping: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}
+                if (j == i && is_dig(cps[i].cp)) {
+                    size_t d_end = i + 1;
+                    while (d_end < N && is_dig(cps[d_end].cp)) ++d_end;
+                    const size_t rem = (d_end - i) % 3;
+                    j = i + ((rem == 0) ? 3 : rem);
+                }
+                // 4.  ?[^\s\p{L}\p{N}]+[\r\n/]*
+                if (j == i) {
+                    size_t k = i;
+                    if (cps[k].cp == ' ' && k + 1 < N && !is_ws(cps[k + 1].cp) && !is_let(cps[k + 1].cp) && !is_dig(cps[k + 1].cp)) {
+                        ++k;
+                    }
+                    if (!is_ws(cps[k].cp) && !is_let(cps[k].cp) && !is_dig(cps[k].cp)) {
+                        j = k + 1;
+                        while (j < N && !is_ws(cps[j].cp) && !is_let(cps[j].cp) && !is_dig(cps[j].cp)) ++j;
+                        while (j < N && (is_nl(cps[j].cp) || cps[j].cp == '/')) ++j;
+                    }
+                }
+                // 5. \s*[\r\n]+ | \s+(?!\S) | \s+
+                if (j == i && is_ws(cps[i].cp)) {
+                    size_t k = i;
+                    size_t last_nl = N;
+                    while (k < N && is_ws(cps[k].cp)) {
+                        if (is_nl(cps[k].cp)) last_nl = k;
+                        ++k;
+                    }
+                    if (last_nl != N)      j = last_nl + 1;
+                    else if (k < N && (k - i) > 1) j = k - 1;
+                    else                   j = k;
+                }
+                if (j == i) j = i + 1;
+                bpe_bytes(seg.data() + cps[i].beg, cps[j - 1].end - cps[i].beg);
+                i = j;
+            }
+            return;
+        }
         std::vector<std::string> chunks;
         if (is_byte_level) {
             // Exact cl100k_base / Llama-3 / Qwen / GLM-4.7 UTF-8 BPE pre-tokenizer:
@@ -539,6 +718,9 @@ std::vector<int32_t> SimpleTokenizer::encode(const std::string & text, bool add_
 std::string SimpleTokenizer::decode_token(int32_t id) const {
     if (id < 0 || (size_t) id >= id_to_token.size()) return "";
     const std::string & tok = id_to_token[id];
+    if (is_tekken) {
+        return tok;
+    }
     if (!is_byte_level) {
         // SentencePiece ByteFallback (<0xXX>) -> raw byte
         if (tok.size() == 6 && tok[0] == '<' && tok[1] == '0' && tok[2] == 'x' && tok[5] == '>') {
@@ -813,7 +995,98 @@ std::vector<std::string> unpack_string_list_blob(const uint8_t * data, size_t nb
     return out;
 }
 
-std::string serialize_model_config_json(const ModelConfig & c, bool tok_byte_level) {
+static std::string base64_decode_bytes(const std::string & in) {
+    static const int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    std::string out;
+    out.reserve((in.size() * 3) / 4);
+    uint32_t buf = 0;
+    int bits = 0;
+    for (unsigned char c : in) {
+        const int8_t v = kDec[c];
+        if (v < 0) {
+            if (v == -2) break;
+            continue;
+        }
+        buf = (buf << 6) | (uint32_t) v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back((char) ((buf >> bits) & 0xFFu));
+        }
+    }
+    return out;
+}
+
+bool load_tekken_json_file(const std::string & path, ModelConfig & cfg, SimpleTokenizer & tok) {
+    std::string raw;
+    {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return false;
+        f.seekg(0, std::ios::end);
+        const std::streamoff sz = f.tellg();
+        if (sz <= 0) return false;
+        raw.resize((size_t) sz);
+        f.seekg(0, std::ios::beg);
+        f.read(raw.data(), sz);
+    }
+    Json root;
+    JsonParser jp(raw);
+    if (!jp.parse(root) || !root.is_obj()) return false;
+    const Json * jcfg = root.get("config");
+    const int32_t n_spec = (jcfg && jcfg->is_obj()) ? (int32_t) jcfg->int_or("default_num_special_tokens", 1000) : 1000;
+    const int32_t n_voc  = (jcfg && jcfg->is_obj()) ? (int32_t) jcfg->int_or("default_vocab_size", 262144) : 262144;
+    if (n_voc <= n_spec) return false;
+
+    std::vector<std::string> tokens((size_t) n_voc);
+    std::vector<uint8_t>     special_flags((size_t) n_voc, 0);
+    if (const Json * sp = root.get("special_tokens"); sp && sp->is_arr()) {
+        for (const auto & item : sp->arr) {
+            if (!item.is_obj()) continue;
+            const int32_t rank = (int32_t) item.int_or("rank", -1);
+            if (rank < 0 || rank >= n_spec) continue;
+            tokens[(size_t) rank] = item.str_or("token_str", "");
+            special_flags[(size_t) rank] = 1;
+        }
+    }
+    if (const Json * vb = root.get("vocab"); vb && vb->is_arr()) {
+        for (const auto & item : vb->arr) {
+            if (!item.is_obj()) continue;
+            const int32_t rank = (int32_t) item.int_or("rank", -1);
+            if (rank < 0 || n_spec + rank >= n_voc) continue;
+            const std::string tb = item.str_or("token_bytes", "");
+            tokens[(size_t) (n_spec + rank)] = base64_decode_bytes(tb);
+        }
+    }
+    cfg.n_vocab      = (uint32_t) n_voc;
+    cfg.bos_token_id = 1;
+    cfg.eos_token_id = 2;
+    cfg.pad_token_id = 11;
+    cfg.add_bos      = true;
+    tok.init_from_vocab(std::move(tokens), {}, cfg.bos_token_id, cfg.eos_token_id,
+                        /*byte_level=*/false, std::move(special_flags),
+                        /*tekken=*/true, n_spec);
+    return true;
+}
+
+std::string serialize_model_config_json(const ModelConfig & c, bool tok_byte_level,
+                                        bool tok_is_tekken, int32_t tok_tekken_n_spec) {
     Json j = Json::make_obj();
     j.set("architecture", Json::make_str(c.architecture));
     j.set("name", Json::make_str(c.name));
@@ -915,6 +1188,33 @@ std::string serialize_model_config_json(const ModelConfig & c, bool tok_byte_lev
         set_i32("ple_layers", c.ple_layers);
         set_i32("dspark_target_layers", c.dspark_target_layers);
     }
+    if (c.is_nemochonk) {
+        j.set("is_nemochonk", Json::make_bool(true));
+        j.set("nc_num_residuals", Json::make_int(c.nc_num_residuals));
+        j.set("nc_max_forget", Json::make_num((double) c.nc_max_forget));
+        j.set("nc_clamp_scale", Json::make_num((double) c.nc_clamp_scale));
+        j.set("nc_gdp_qk_heads", Json::make_int(c.nc_gdp_qk_heads));
+        j.set("nc_gdp_v_heads", Json::make_int(c.nc_gdp_v_heads));
+        j.set("nc_gdp_qk_hd", Json::make_int(c.nc_gdp_qk_hd));
+        j.set("nc_gdp_v_hd", Json::make_int(c.nc_gdp_v_hd));
+        j.set("nc_gdp_conv_k", Json::make_int(c.nc_gdp_conv_k));
+        j.set("nc_gdp_num_hh", Json::make_int(c.nc_gdp_num_hh));
+        j.set("nc_idx_norm_eps", Json::make_num((double) c.nc_idx_norm_eps));
+        j.set("nc_has_mtp", Json::make_bool(c.nc_has_mtp));
+        j.set("index_n_heads", Json::make_int(c.index_n_heads));
+        j.set("index_head_dim", Json::make_int(c.index_head_dim));
+        j.set("index_topk", Json::make_int(c.index_topk));
+        {
+            Json a = Json::make_arr();
+            for (uint8_t v : c.nc_block_mixer) a.arr.push_back(Json::make_int(v));
+            j.set("nc_block_mixer", std::move(a));
+        }
+        {
+            Json a = Json::make_arr();
+            for (uint8_t v : c.nc_block_ffn) a.arr.push_back(Json::make_int(v));
+            j.set("nc_block_ffn", std::move(a));
+        }
+    }
     j.set("ssm_conv_kernel", Json::make_int(c.ssm_conv_kernel));
     j.set("ssm_state_size", Json::make_int(c.ssm_state_size));
     j.set("ssm_group_count", Json::make_int(c.ssm_group_count));
@@ -967,13 +1267,18 @@ std::string serialize_model_config_json(const ModelConfig & c, bool tok_byte_lev
     j.set("has_sep_attn_gate", Json::make_bool(c.has_sep_attn_gate));
     j.set("tied_embeddings", Json::make_bool(c.tied_embeddings));
     j.set("tok_byte_level", Json::make_bool(tok_byte_level));
+    if (tok_is_tekken) {
+        j.set("tok_is_tekken", Json::make_bool(true));
+        j.set("tok_tekken_n_spec", Json::make_int(tok_tekken_n_spec));
+    }
     if (!c.chat_template.empty()) {
         j.set("chat_template", Json::make_str(c.chat_template));
     }
     return json_dump(j);
 }
 
-bool deserialize_model_config_json(const std::string & json_str, ModelConfig & c, bool & tok_byte_level) {
+bool deserialize_model_config_json(const std::string & json_str, ModelConfig & c, bool & tok_byte_level,
+                                   bool * tok_is_tekken, int32_t * tok_tekken_n_spec) {
     Json j;
     JsonParser jp(json_str);
     if (!jp.parse(j) || !j.is_obj()) return false;
@@ -1078,6 +1383,29 @@ bool deserialize_model_config_json(const std::string & json_str, ModelConfig & c
         get_i32("ple_layers", c.ple_layers);
         get_i32("dspark_target_layers", c.dspark_target_layers);
     }
+    c.is_nemochonk        = j.bool_or("is_nemochonk", c.architecture == "nemochonk");
+    if (c.is_nemochonk) {
+        c.nc_num_residuals = (uint32_t) j.int_or("nc_num_residuals", 3);
+        c.nc_max_forget    = (float) j.num_or("nc_max_forget", 0.1);
+        c.nc_clamp_scale   = (float) j.num_or("nc_clamp_scale", 16.0);
+        c.nc_gdp_qk_heads  = (uint32_t) j.int_or("nc_gdp_qk_heads", 24);
+        c.nc_gdp_v_heads   = (uint32_t) j.int_or("nc_gdp_v_heads", 24);
+        c.nc_gdp_qk_hd     = (uint32_t) j.int_or("nc_gdp_qk_hd", 128);
+        c.nc_gdp_v_hd      = (uint32_t) j.int_or("nc_gdp_v_hd", 64);
+        c.nc_gdp_conv_k    = (uint32_t) j.int_or("nc_gdp_conv_k", 4);
+        c.nc_gdp_num_hh    = (uint32_t) j.int_or("nc_gdp_num_hh", 3);
+        c.nc_idx_norm_eps  = (float) j.num_or("nc_idx_norm_eps", 1e-6);
+        c.nc_has_mtp       = j.bool_or("nc_has_mtp", false);
+        c.index_n_heads    = (uint32_t) j.int_or("index_n_heads", 4);
+        c.index_head_dim   = (uint32_t) j.int_or("index_head_dim", 128);
+        c.index_topk       = (uint32_t) j.int_or("index_topk", 2048);
+        if (const Json * a = j.get("nc_block_mixer"); a && a->is_arr()) {
+            for (const auto & el : a->arr) if (el.is_num()) c.nc_block_mixer.push_back((uint8_t) el.ival);
+        }
+        if (const Json * a = j.get("nc_block_ffn"); a && a->is_arr()) {
+            for (const auto & el : a->arr) if (el.is_num()) c.nc_block_ffn.push_back((uint8_t) el.ival);
+        }
+    }
     c.ssm_conv_kernel     = (uint32_t) j.int_or("ssm_conv_kernel", 0);
     c.ssm_state_size      = (uint32_t) j.int_or("ssm_state_size", 0);
     c.ssm_group_count     = (uint32_t) j.int_or("ssm_group_count", 0);
@@ -1130,6 +1458,8 @@ bool deserialize_model_config_json(const std::string & json_str, ModelConfig & c
     c.tied_embeddings     = j.bool_or("tied_embeddings", false);
     c.chat_template       = j.str_or("chat_template", "");
     tok_byte_level        = j.bool_or("tok_byte_level", true);
+    if (tok_is_tekken)     *tok_is_tekken     = j.bool_or("tok_is_tekken", false);
+    if (tok_tekken_n_spec) *tok_tekken_n_spec = (int32_t) j.int_or("tok_tekken_n_spec", 1000);
     return true;
 }
 
@@ -1441,10 +1771,17 @@ bool parse_hf_config_json_str(const std::string & raw, ModelConfig & cfg) {
         cfg.dflash2.selector_rank    = (int32_t) df->int_or("selector_rank", 256);
         cfg.dflash2.selector_top_k   = (int32_t) df->int_or("selector_top_k", 16);
         cfg.dflash2.sliding_window   = (int32_t) j.int_or("sliding_window", 2048);
+        cfg.dflash2.tap_mode         = df->str_or("tap_mode", "");
         cfg.dflash2.target_layer_ids.clear();
         if (const Json * tl = df->get("target_layer_ids"); tl && tl->is_arr()) {
             for (const auto & el : tl->arr) {
                 if (el.is_num()) cfg.dflash2.target_layer_ids.push_back((int32_t) el.ival);
+            }
+        }
+        cfg.dflash2.no_rope_layers.clear();
+        if (const Json * nr = j.get("no_rope_layers"); nr && nr->is_arr()) {
+            for (const auto & el : nr->arr) {
+                if (el.is_num()) cfg.dflash2.no_rope_layers.push_back((int32_t) el.ival);
             }
         }
     }
@@ -1649,6 +1986,8 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
 
     bool is_rocmfpx_v1 = false;
     bool tok_byte_level = true;
+    bool tok_is_tekken = false;
+    int32_t tok_tekken_n_spec = 1000;
     Json tensor_meta_obj;
     bool has_tensor_meta = false;
 
@@ -1711,7 +2050,7 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
                 is_rocmfpx_v1 = true;
                 container_format_ = "rocmfpx_safetensors";
                 const std::string cfg_s = meta->str_or("rocmfpx.config_json");
-                if (!cfg_s.empty() && !deserialize_model_config_json(cfg_s, cfg_, tok_byte_level)) {
+                if (!cfg_s.empty() && !deserialize_model_config_json(cfg_s, cfg_, tok_byte_level, &tok_is_tekken, &tok_tekken_n_spec)) {
                     std::fprintf(stderr, "rocmfpx: failed to parse rocmfpx.config_json\n");
                     close();
                     return false;
@@ -1939,7 +2278,8 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
 
     if (!vocab_tokens.empty()) {
         tok_.init_from_vocab(std::move(vocab_tokens), std::move(vocab_merges),
-                             cfg_.bos_token_id, cfg_.eos_token_id, tok_byte_level, std::move(vocab_special));
+                             cfg_.bos_token_id, cfg_.eos_token_id, tok_byte_level, std::move(vocab_special),
+                             tok_is_tekken, tok_tekken_n_spec);
     } else {
         (void) load_hf_tokenizer_json(base_dir, cfg_, tok_);
     }

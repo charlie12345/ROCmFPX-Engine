@@ -2525,6 +2525,7 @@ ChatTemplateProfile build_chat_template_profile(const ModelConfig & cfg,
     struct ThinkPair { const char * s; const char * e; };
     static const ThinkPair kPairs[] = {
         { "<|channel>thought\n", "<channel|>"   },
+        { "[THINK]",             "[/THINK]"     },
         { "<think>",             "</think>"     },
         { "<thought>",           "</thought>"   },
         { "<|thought|>",         "<|/thought|>" },

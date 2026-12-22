@@ -683,6 +683,8 @@ public:
     }
     bool has_ds41_dspark() const;
     bool is_deepseek41() const { return ds41_ != nullptr; }
+    bool is_nemochonk() const { return nc_ != nullptr; }
+    bool has_nc_mtp() const;
     // Idle/post-response L1 hot-expert promotion (runs outside client TTFT & streaming ITL windows).
     size_t rebalance_ds41_hot_experts(int max_swaps_per_layer = 8, uint64_t min_steps_interval = 64);
     bool dflash2_inject_context(int pos_start, int n_new, int skip_head = 0);
@@ -849,6 +851,27 @@ private:
     void save_ds41_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens, bool save_kv);
     bool restore_ds41_prefix_checkpoint(int slot, bool need_kv_restore);
     void clear_ds41_prefix_checkpoints();
+
+    // Dedicated Mistral 5 / NemoChonk-Nano Runtime (src/engine_nemochonk.cpp)
+    struct NemoChonkRuntime;
+    NemoChonkRuntime * nc_ = nullptr;
+    bool load_nemochonk();
+    void unload_nemochonk();
+    void reset_nemochonk_state();
+    bool forward_chunk_nemochonk(const int32_t * token_ids, int n_tokens, int pos,
+                                 std::vector<int32_t> & out_argmax,
+                                 bool compute_all_logits, bool skip_argmax_sync);
+    void nc_set_verify_mode(bool on);
+    bool nc_commit_verify(int pos_start, int n_accepted_total);
+    bool nc_mtp_forward(const int32_t * token_ids, int h_src_mode_or_off, int cnt, int pos,
+                        bool compute_logits, int32_t * out_argmax_1 = nullptr, bool chain_step = false);
+    bool nc_mtp_draft(int32_t last_token, int count,
+                      std::vector<int32_t> & out_tokens,
+                      std::vector<float> & out_probs);
+    void nc_mtp_sync_accepted(const int32_t * verify_tokens, int n_accepted, int pos_start, bool used_mtp);
+    void save_nc_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens, bool save_kv);
+    bool restore_nc_prefix_checkpoint(int slot, bool need_kv_restore);
+    void clear_nc_prefix_checkpoints();
 
     PrefillProgressCallback prefill_progress_cb_;
 

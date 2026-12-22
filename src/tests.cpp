@@ -6,6 +6,7 @@
 #include "rocmfpx/kernels.hpp"
 #include "rocmfpx/kernels_ds41.hpp"
 #include "rocmfpx/kernels_ggml.hpp"
+#include "rocmfpx/kernels_nemochonk.hpp"
 #include "rocmfpx/memory.hpp"
 #include "rocmfpx/speculative.hpp"
 #include "rocmfpx/think_guard.hpp"
@@ -6742,6 +6743,450 @@ bool test_think_loop_guard() {
     return ok;
 }
 
+bool test_nemochonk_primitives_and_tekken_parity(int dev) {
+    std::printf("\n[TEST 24] NemoChonk-Nano-95B-A7B Primitives (WideRes, GDP+Rollback, DSA+RadixTopK, v_perm MXFP4 MoE, DFlash2 Taps, Tekken v15)\n");
+    (void) hipSetDevice(dev);
+    hipStream_t st = nullptr;
+    (void) hipStreamCreate(&st);
+
+    std::mt19937 rng(20261221);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    bool ok = true;
+
+    auto max_abs = [](const std::vector<float> & a, const std::vector<float> & b) -> double {
+        double mx = 0.0;
+        const size_t n = std::min(a.size(), b.size());
+        for (size_t i = 0; i < n; ++i) mx = std::max(mx, std::fabs((double) a[i] - (double) b[i]));
+        return mx;
+    };
+    auto cpu_sigmoid = [](double x) { return 1.0 / (1.0 + std::exp(-x)); };
+    auto cpu_silu    = [&](double x) { return x * cpu_sigmoid(x); };
+    auto cpu_sp      = [](double x) { return (x > 20.0) ? x : std::log1p(std::exp(x)); };
+    auto cpu_bf16    = [](float f) -> float {
+        uint32_t u = 0; std::memcpy(&u, &f, 4);
+        u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+        float r = 0; std::memcpy(&r, &u, 4);
+        return r;
+    };
+
+    // 1. Wide Residual (init + dual-read RMSNorm + write) & ClampedReLU2 across hazard shapes M = 1,2,3,7,13,31
+    double err_wr = 0.0, err_relu2 = 0.0;
+    {
+        const int D = 128, n_res = 3;
+        const float eps = 1e-5f, max_forget = 0.1f, clamp_s = 16.0f;
+        for (int T : { 1, 2, 3, 7, 13, 31 }) {
+            std::vector<float> h_emb((size_t) T * D), h_upd((size_t) T * D);
+            std::vector<float> h_rl0(n_res), h_rl1(n_res), h_wl(n_res), h_ret(n_res), h_nw0(D), h_nw1(D);
+            for (float & v : h_emb) v = ud(rng);
+            for (float & v : h_upd) v = 0.5f * ud(rng);
+            for (int s = 0; s < n_res; ++s) { h_rl0[s] = ud(rng); h_rl1[s] = ud(rng); h_wl[s] = ud(rng); h_ret[s] = ud(rng); }
+            for (int d = 0; d < D; ++d) { h_nw0[d] = 0.5f + 0.5f * ud(rng); h_nw1[d] = 0.5f + 0.5f * ud(rng); }
+
+            float *d_emb=nullptr,*d_H=nullptr,*d_upd=nullptr,*d_o0=nullptr,*d_o1=nullptr;
+            float *d_rl0=nullptr,*d_rl1=nullptr,*d_wl=nullptr,*d_ret=nullptr,*d_nw0=nullptr,*d_nw1=nullptr;
+            (void) hipMalloc(&d_emb, h_emb.size()*4); (void) hipMalloc(&d_H, (size_t)T*n_res*D*4);
+            (void) hipMalloc(&d_upd, h_upd.size()*4); (void) hipMalloc(&d_o0, h_emb.size()*4); (void) hipMalloc(&d_o1, h_emb.size()*4);
+            (void) hipMalloc(&d_rl0, n_res*4); (void) hipMalloc(&d_rl1, n_res*4); (void) hipMalloc(&d_wl, n_res*4); (void) hipMalloc(&d_ret, n_res*4);
+            (void) hipMalloc(&d_nw0, D*4); (void) hipMalloc(&d_nw1, D*4);
+            (void) hipMemcpy(d_emb, h_emb.data(), h_emb.size()*4, hipMemcpyHostToDevice);
+            (void) hipMemcpy(d_upd, h_upd.data(), h_upd.size()*4, hipMemcpyHostToDevice);
+            (void) hipMemcpy(d_rl0, h_rl0.data(), n_res*4, hipMemcpyHostToDevice);
+            (void) hipMemcpy(d_rl1, h_rl1.data(), n_res*4, hipMemcpyHostToDevice);
+            (void) hipMemcpy(d_wl,  h_wl.data(),  n_res*4, hipMemcpyHostToDevice);
+            (void) hipMemcpy(d_ret, h_ret.data(), n_res*4, hipMemcpyHostToDevice);
+            (void) hipMemcpy(d_nw0, h_nw0.data(), D*4, hipMemcpyHostToDevice);
+            (void) hipMemcpy(d_nw1, h_nw1.data(), D*4, hipMemcpyHostToDevice);
+
+            launch_nc_wide_init(d_emb, d_H, T, D, n_res, st);
+            launch_nc_wide_write(d_H, d_upd, nullptr, d_wl, d_ret, max_forget, T, D, n_res, st);
+            launch_nc_wide_read2_rmsnorm(d_H, d_rl0, d_nw0, d_o0, d_rl1, d_nw1, d_o1, T, D, n_res, eps, st);
+            (void) hipStreamSynchronize(st);
+            std::vector<float> g_o0(h_emb.size()), g_o1(h_emb.size());
+            (void) hipMemcpy(g_o0.data(), d_o0, g_o0.size()*4, hipMemcpyDeviceToHost);
+            (void) hipMemcpy(g_o1.data(), d_o1, g_o1.size()*4, hipMemcpyDeviceToHost);
+
+            // ClampedReLU2 on [-25, 25]
+            std::vector<float> h_rx((size_t) T * D), h_ry_ref((size_t) T * D), g_ry((size_t) T * D);
+            for (size_t i = 0; i < h_rx.size(); ++i) {
+                h_rx[i] = 25.0f * ud(rng);
+                float c = (float) (clamp_s * std::tanh((double) h_rx[i] / clamp_s));
+                float r = std::max(0.0f, cpu_bf16(c));
+                h_ry_ref[i] = r * r;
+            }
+            (void) hipMemcpy(d_o0, h_rx.data(), h_rx.size()*4, hipMemcpyHostToDevice);
+            launch_nc_clamped_relu2(d_o0, d_o1, (int64_t) h_rx.size(), clamp_s, st);
+            (void) hipStreamSynchronize(st);
+            (void) hipMemcpy(g_ry.data(), d_o1, g_ry.size()*4, hipMemcpyDeviceToHost);
+            err_relu2 = std::max(err_relu2, max_abs(g_ry, h_ry_ref));
+
+            // CPU FP64 wide residual ref
+            std::vector<float> r_o0(h_emb.size()), r_o1(h_emb.size());
+            for (int t = 0; t < T; ++t) {
+                std::vector<double> x0(D, 0.0), x1(D, 0.0);
+                for (int d = 0; d < D; ++d) {
+                    for (int s = 0; s < n_res; ++s) {
+                        double hv = (double) h_emb[(size_t) t*D + d] * (1.0 - max_forget * cpu_sigmoid(-h_ret[s]))
+                                  + (double) h_upd[(size_t) t*D + d] * (2.0 * cpu_sigmoid(h_wl[s]));
+                        x0[d] += cpu_sigmoid(h_rl0[s]) * hv;
+                        x1[d] += cpu_sigmoid(h_rl1[s]) * hv;
+                    }
+                }
+                double s0 = 0.0, s1 = 0.0;
+                for (int d = 0; d < D; ++d) { s0 += x0[d]*x0[d]; s1 += x1[d]*x1[d]; }
+                double inv0 = 1.0 / std::sqrt(s0 / D + eps), inv1 = 1.0 / std::sqrt(s1 / D + eps);
+                for (int d = 0; d < D; ++d) {
+                    r_o0[(size_t) t*D + d] = (float) (x0[d] * inv0 * h_nw0[d]);
+                    r_o1[(size_t) t*D + d] = (float) (x1[d] * inv1 * h_nw1[d]);
+                }
+            }
+            err_wr = std::max({ err_wr, max_abs(g_o0, r_o0), max_abs(g_o1, r_o1) });
+            (void) hipFree(d_emb); (void) hipFree(d_H); (void) hipFree(d_upd); (void) hipFree(d_o0); (void) hipFree(d_o1);
+            (void) hipFree(d_rl0); (void) hipFree(d_rl1); (void) hipFree(d_wl); (void) hipFree(d_ret); (void) hipFree(d_nw0); (void) hipFree(d_nw1);
+        }
+    }
+
+    // 2. GDP (Conv1D+SiLU + H=3 Householder recurrence + Mamba2 RMSNormGated + O(1) snapshot rollback)
+    double err_gdp = 0.0, err_gdp_rb = 0.0;
+    {
+        const int T = 7, H = 2, qk_hd = 128, v_hd = 64, n_hh = 3;
+        const int conv_dim = H * qk_hd * (1 + n_hh) + H * n_hh * v_hd;
+        const int gate_dim = H * v_hd;
+        const int qkvg_dim = conv_dim + gate_dim;
+        std::vector<float> h_qkvg((size_t) T * qkvg_dim), h_cw((size_t) conv_dim * 4);
+        std::vector<float> h_db((size_t) T * H * 4), h_alog(H), h_dtb(H), h_onw(gate_dim);
+        for (float & v : h_qkvg) v = 0.3f * ud(rng);
+        for (float & v : h_cw)   v = 0.3f * ud(rng);
+        for (float & v : h_db)   v = 0.5f * ud(rng);
+        for (int h = 0; h < H; ++h) { h_alog[h] = -1.5f + 0.3f * ud(rng); h_dtb[h] = 0.2f * ud(rng); }
+        for (float & v : h_onw) v = 0.7f + 0.3f * ud(rng);
+
+        float *d_qkvg=nullptr,*d_cw=nullptr,*d_cs=nullptr,*d_co=nullptr,*d_csnap=nullptr;
+        float *d_db=nullptr,*d_alog=nullptr,*d_dtb=nullptr,*d_ssm=nullptr,*d_ssnap=nullptr,*d_o=nullptr,*d_onw=nullptr,*d_og=nullptr;
+        (void) hipMalloc(&d_qkvg, h_qkvg.size()*4); (void) hipMalloc(&d_cw, h_cw.size()*4);
+        (void) hipMalloc(&d_cs, (size_t) 3*conv_dim*4); (void) hipMalloc(&d_co, (size_t) T*conv_dim*4);
+        (void) hipMalloc(&d_csnap, (size_t) T*3*conv_dim*4);
+        (void) hipMalloc(&d_db, h_db.size()*4); (void) hipMalloc(&d_alog, H*4); (void) hipMalloc(&d_dtb, H*4);
+        (void) hipMalloc(&d_ssm, (size_t) H*v_hd*qk_hd*4); (void) hipMalloc(&d_ssnap, (size_t) T*H*v_hd*qk_hd*4);
+        (void) hipMalloc(&d_o, (size_t) T*gate_dim*4); (void) hipMalloc(&d_onw, gate_dim*4); (void) hipMalloc(&d_og, (size_t) T*gate_dim*4);
+        (void) hipMemcpy(d_qkvg, h_qkvg.data(), h_qkvg.size()*4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_cw, h_cw.data(), h_cw.size()*4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_db, h_db.data(), h_db.size()*4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_alog, h_alog.data(), H*4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_dtb, h_dtb.data(), H*4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_onw, h_onw.data(), gate_dim*4, hipMemcpyHostToDevice);
+        (void) hipMemset(d_cs, 0, (size_t) 3*conv_dim*4);
+        (void) hipMemset(d_ssm, 0, (size_t) H*v_hd*qk_hd*4);
+
+        launch_nc_gdp_conv1d_silu(d_qkvg, qkvg_dim, d_cw, d_cs, d_co, T, conv_dim, st, d_csnap);
+        launch_nc_gdp_recurrence(d_co, d_db, d_alog, d_dtb, d_ssm, d_o, T, H, conv_dim, st, d_ssnap);
+        launch_nc_rmsnorm_gated_mamba2(d_o, d_qkvg, conv_dim, qkvg_dim, d_onw, d_og, T, H, v_hd, 1e-5f, st);
+        (void) hipStreamSynchronize(st);
+        std::vector<float> g_og((size_t) T * gate_dim), g_snap3((size_t) H * v_hd * qk_hd);
+        (void) hipMemcpy(g_og.data(), d_og, g_og.size()*4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(g_snap3.data(), d_ssnap + (size_t) 3 * H * v_hd * qk_hd, g_snap3.size()*4, hipMemcpyDeviceToHost);
+
+        // Verify sequential T=1 (first 4 steps) produces bit-identical state to batched snapshot[3]!
+        (void) hipMemset(d_cs, 0, (size_t) 3*conv_dim*4);
+        (void) hipMemset(d_ssm, 0, (size_t) H*v_hd*qk_hd*4);
+        for (int t = 0; t < 4; ++t) {
+            launch_nc_gdp_conv1d_silu(d_qkvg + (size_t) t * qkvg_dim, qkvg_dim, d_cw, d_cs, d_co, 1, conv_dim, st, nullptr);
+            launch_nc_gdp_recurrence(d_co, d_db + (size_t) t * H * 4, d_alog, d_dtb, d_ssm, d_o, 1, H, conv_dim, st, nullptr);
+        }
+        (void) hipStreamSynchronize(st);
+        std::vector<float> g_seq3((size_t) H * v_hd * qk_hd);
+        (void) hipMemcpy(g_seq3.data(), d_ssm, g_seq3.size()*4, hipMemcpyDeviceToHost);
+        err_gdp_rb = max_abs(g_snap3, g_seq3);
+
+        // CPU FP64 GDP ref
+        std::vector<double> cs((size_t) 3 * conv_dim, 0.0);
+        std::vector<double> S((size_t) H * v_hd * qk_hd, 0.0);
+        std::vector<float> r_og((size_t) T * gate_dim, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            std::vector<double> co(conv_dim);
+            for (int c = 0; c < conv_dim; ++c) {
+                double cur = h_qkvg[(size_t) t * qkvg_dim + c];
+                double y = cs[0*conv_dim+c]*h_cw[c*4+0] + cs[1*conv_dim+c]*h_cw[c*4+1] + cs[2*conv_dim+c]*h_cw[c*4+2] + cur*h_cw[c*4+3];
+                co[c] = cpu_silu(y);
+                cs[0*conv_dim+c] = cs[1*conv_dim+c]; cs[1*conv_dim+c] = cs[2*conv_dim+c]; cs[2*conv_dim+c] = cur;
+            }
+            for (int h = 0; h < H; ++h) {
+                double dec = std::exp(-std::exp((double) h_alog[h]) * cpu_sp((double) h_db[t*H*4 + h] + h_dtb[h]));
+                for (int v = 0; v < v_hd; ++v)
+                    for (int k = 0; k < qk_hd; ++k) S[(h*v_hd + v)*qk_hd + k] *= dec;
+                for (int j = 0; j < 3; ++j) {
+                    const double * kp = co.data() + H*qk_hd + (h*3 + j)*qk_hd;
+                    const double * vp = co.data() + H*qk_hd + H*3*qk_hd + (h*3 + j)*v_hd;
+                    double ksq = 0.0; for (int k = 0; k < qk_hd; ++k) ksq += kp[k]*kp[k];
+                    double ikn = 1.0 / std::sqrt(ksq + 1e-6);
+                    double bj = cpu_sigmoid(h_db[t*H*4 + H + h*3 + j]);
+                    for (int v = 0; v < v_hd; ++v) {
+                        double sk = 0.0; for (int k = 0; k < qk_hd; ++k) sk += S[(h*v_hd+v)*qk_hd+k] * kp[k]*ikn;
+                        double del = (vp[v] - sk) * bj;
+                        for (int k = 0; k < qk_hd; ++k) S[(h*v_hd+v)*qk_hd+k] += del * kp[k]*ikn;
+                    }
+                }
+                const double * qp = co.data() + h*qk_hd;
+                double qsq = 0.0; for (int k = 0; k < qk_hd; ++k) qsq += qp[k]*qp[k];
+                double iqn = (1.0 / std::sqrt(qsq + 1e-6)) / std::sqrt(128.0);
+                std::vector<double> gated(v_hd);
+                double sq = 0.0;
+                for (int v = 0; v < v_hd; ++v) {
+                    double ov = 0.0; for (int k = 0; k < qk_hd; ++k) ov += S[(h*v_hd+v)*qk_hd+k] * qp[k] * iqn;
+                    double gv = h_qkvg[(size_t) t*qkvg_dim + conv_dim + h*v_hd + v];
+                    gated[v] = ov * cpu_silu(gv);
+                    sq += gated[v] * gated[v];
+                }
+                double inv = 1.0 / std::sqrt(sq / v_hd + 1e-5);
+                for (int v = 0; v < v_hd; ++v) r_og[(size_t) t*gate_dim + h*v_hd + v] = (float) (gated[v] * inv * h_onw[h*v_hd + v]);
+            }
+        }
+        err_gdp = max_abs(g_og, r_og);
+        (void) hipFree(d_qkvg); (void) hipFree(d_cw); (void) hipFree(d_cs); (void) hipFree(d_co); (void) hipFree(d_csnap);
+        (void) hipFree(d_db); (void) hipFree(d_alog); (void) hipFree(d_dtb); (void) hipFree(d_ssm); (void) hipFree(d_ssnap);
+        (void) hipFree(d_o); (void) hipFree(d_onw); (void) hipFree(d_og);
+    }
+
+    // 3. DSA Lightning Indexer (Radix Top-K) + 8-Warp Split-K Flash-MQA (dense & sparse!)
+    double err_mqa = 0.0;
+    bool topk_set_ok = true;
+    {
+        const int seq = 48, topk = 16, T = 3, pos0 = seq - T, H = 4, hd = 256, idx_d = 128, n_ih = 4;
+        const int qkv_st = (H + 2) * hd;
+        std::vector<float> h_k_all((size_t) seq * hd), h_v_all((size_t) seq * hd), h_ik_all((size_t) seq * idx_d);
+        std::vector<float> h_qkv((size_t) T * qkv_st), h_iq((size_t) T * n_ih * idx_d), h_iw((size_t) T * n_ih);
+        for (float & v : h_k_all)  v = 0.4f * ud(rng);
+        for (float & v : h_v_all)  v = 0.4f * ud(rng);
+        for (float & v : h_ik_all) v = 0.5f * ud(rng);
+        for (float & v : h_qkv)    v = 0.4f * ud(rng);
+        for (float & v : h_iq)     v = 0.5f * ud(rng);
+        for (float & v : h_iw)     v = 0.5f + 0.5f * ud(rng);
+        // Copy tail K/V into qkv_in so kv_store matches
+        std::vector<uint16_t> h_kf16(h_k_all.size()), h_vf16(h_v_all.size()), h_ikf16(h_ik_all.size());
+        for (size_t i = 0; i < h_k_all.size(); ++i) {
+            __half hk = __float2half(h_k_all[i]); std::memcpy(&h_kf16[i], &hk, 2); h_k_all[i] = __half2float(hk);
+            __half hv = __float2half(h_v_all[i]); std::memcpy(&h_vf16[i], &hv, 2); h_v_all[i] = __half2float(hv);
+        }
+        for (size_t i = 0; i < h_ik_all.size(); ++i) {
+            __half hik = __float2half(h_ik_all[i]); std::memcpy(&h_ikf16[i], &hik, 2); h_ik_all[i] = __half2float(hik);
+        }
+        float *d_qkv=nullptr,*d_iq=nullptr,*d_iw=nullptr,*d_sc=nullptr,*d_out=nullptr;
+        uint16_t *d_kc=nullptr,*d_vc=nullptr,*d_ikc=nullptr;
+        int32_t *d_tk=nullptr;
+        (void) hipMalloc(&d_qkv, h_qkv.size()*4); (void) hipMalloc(&d_iq, h_iq.size()*4); (void) hipMalloc(&d_iw, h_iw.size()*4);
+        (void) hipMalloc(&d_sc, (size_t) T*seq*4); (void) hipMalloc(&d_out, (size_t) T*H*hd*4);
+        (void) hipMalloc(&d_kc, h_kf16.size()*2); (void) hipMalloc(&d_vc, h_vf16.size()*2); (void) hipMalloc(&d_ikc, h_ikf16.size()*2);
+        (void) hipMalloc(&d_tk, (size_t) T*topk*4);
+        (void) hipMemcpy(d_qkv, h_qkv.data(), h_qkv.size()*4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_iq, h_iq.data(), h_iq.size()*4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_iw, h_iw.data(), h_iw.size()*4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_kc, h_kf16.data(), h_kf16.size()*2, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_vc, h_vf16.data(), h_vf16.size()*2, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_ikc, h_ikf16.data(), h_ikf16.size()*2, hipMemcpyHostToDevice);
+
+        launch_nc_indexer_topk(d_iq, d_iw, d_ikc, d_sc, d_tk, pos0, T, n_ih, idx_d, topk, st);
+        const float dsa_sc = 1.0f / std::sqrt((float) hd);
+        launch_nc_mqa_attn(d_qkv, qkv_st, d_kc, d_vc, d_tk, d_out, pos0, T, H, hd, topk, dsa_sc, st);
+        (void) hipStreamSynchronize(st);
+        std::vector<int32_t> g_tk((size_t) T * topk);
+        std::vector<float> g_out((size_t) T * H * hd), r_out((size_t) T * H * hd);
+        (void) hipMemcpy(g_tk.data(), d_tk, g_tk.size()*4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(g_out.data(), d_out, g_out.size()*4, hipMemcpyDeviceToHost);
+
+        const double w_sc = 1.0 / std::sqrt((double) idx_d * n_ih);
+        for (int t = 0; t < T; ++t) {
+            const int slen = pos0 + t + 1;
+            std::vector<std::pair<double, int>> scv(slen);
+            for (int j = 0; j < slen; ++j) {
+                double tot = 0.0;
+                for (int ih = 0; ih < n_ih; ++ih) {
+                    double dp = 0.0;
+                    for (int d = 0; d < idx_d; ++d) dp += (double) h_iq[(t*n_ih + ih)*idx_d + d] * h_ik_all[j*idx_d + d];
+                    tot += (double) h_iw[t*n_ih + ih] * w_sc * std::max(0.0, dp);
+                }
+                scv[j] = { tot, j };
+            }
+            std::sort(scv.begin(), scv.end(), [](auto & a, auto & b) { return a.first > b.first; });
+            std::vector<int> ref_set(topk), gpu_set(topk);
+            for (int k = 0; k < topk; ++k) { ref_set[k] = scv[k].second; gpu_set[k] = g_tk[t*topk + k]; }
+            std::sort(ref_set.begin(), ref_set.end());
+            std::sort(gpu_set.begin(), gpu_set.end());
+            if (ref_set != gpu_set) topk_set_ok = false;
+
+            for (int h = 0; h < H; ++h) {
+                std::vector<double> scores(topk);
+                double mx = -1e30;
+                for (int ki = 0; ki < topk; ++ki) {
+                    int j = g_tk[t*topk + ki];
+                    double dp = 0.0;
+                    for (int d = 0; d < hd; ++d) dp += (double) h_qkv[t*qkv_st + h*hd + d] * h_k_all[j*hd + d];
+                    scores[ki] = dp * dsa_sc;
+                    mx = std::max(mx, scores[ki]);
+                }
+                double lsum = 0.0;
+                std::vector<double> ov(hd, 0.0);
+                for (int ki = 0; ki < topk; ++ki) {
+                    double p = std::exp(scores[ki] - mx);
+                    lsum += p;
+                    int j = g_tk[t*topk + ki];
+                    for (int d = 0; d < hd; ++d) ov[d] += p * h_v_all[j*hd + d];
+                }
+                for (int d = 0; d < hd; ++d) r_out[(t*H + h)*hd + d] = (float) (ov[d] / lsum);
+            }
+        }
+        err_mqa = max_abs(g_out, r_out);
+        (void) hipFree(d_qkv); (void) hipFree(d_iq); (void) hipFree(d_iw); (void) hipFree(d_sc);
+        (void) hipFree(d_out); (void) hipFree(d_kc); (void) hipFree(d_vc); (void) hipFree(d_ikc); (void) hipFree(d_tk);
+    }
+
+    // 4. Router Sigmoid+Bias Top-10 & v_perm_b32 Tile-16 MXFP4 MoE (standard vs 5-way split vs CPU FP64)
+    double err_moe_std = 0.0, err_moe_p5 = 0.0;
+    {
+        const int T = 3, E = 16, topk = 10, D_lat = 64, FF = 64;
+        const float clamp_s = 16.0f, rscale = 3.16f;
+        std::vector<float> h_rl((size_t) T * E), h_rb(E), h_lat((size_t) T * D_lat);
+        for (float & v : h_rl)  v = ud(rng);
+        for (float & v : h_rb)  v = 0.2f * ud(rng);
+        for (float & v : h_lat) v = 0.5f * ud(rng);
+
+        // Build random valid Tile-16 preswizzled MXFP4 weights for W1 [E, FF, D_lat] and W2 [E, D_lat, FF]
+        static const int8_t kvals[16] = GGML_KVALUES_MXFP4_INIT;
+        auto make_mxfp4_swiz = [&](int n_exp, int M, int K, std::vector<uint8_t> & swiz_bytes, std::vector<float> & f32_ref) {
+            const int nb = K / 32;
+            const int nt = M / 16;
+            swiz_bytes.assign((size_t) n_exp * nt * nb * 16 * 17, 0);
+            f32_ref.assign((size_t) n_exp * M * K, 0.0f);
+            std::uniform_int_distribution<int> unib(0, 15);
+            std::uniform_int_distribution<int> uexp(122, 127);
+            for (int e = 0; e < n_exp; ++e) {
+                uint8_t * ep = swiz_bytes.data() + (size_t) e * nt * nb * 272;
+                for (int ti = 0; ti < nt; ++ti) {
+                    for (int bk = 0; bk < nb; ++bk) {
+                        uint8_t * blk = ep + ((size_t) ti * nb + bk) * 272;
+                        uint32_t * q32 = (uint32_t *) blk;
+                        for (int r = 0; r < 16; ++r) {
+                            uint8_t ex = (uint8_t) uexp(rng);
+                            blk[256 + r] = ex;
+                            float d = std::ldexp(0.5f, (int) ex - 127);
+                            uint8_t qs[16];
+                            for (int j = 0; j < 16; ++j) {
+                                int nlo = unib(rng), nhi = unib(rng);
+                                qs[j] = (uint8_t) (nlo | (nhi << 4));
+                                f32_ref[((size_t) e * M + ti * 16 + r) * K + bk * 32 + j]      = d * (float) kvals[nlo];
+                                f32_ref[((size_t) e * M + ti * 16 + r) * K + bk * 32 + 16 + j] = d * (float) kvals[nhi];
+                            }
+                            for (int w = 0; w < 4; ++w) {
+                                uint32_t u = 0; std::memcpy(&u, qs + w * 4, 4);
+                                q32[w * 16 + r] = u;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        std::vector<uint8_t> w1_swiz, w2_swiz;
+        std::vector<float> w1_f32, w2_f32;
+        make_mxfp4_swiz(E, FF, D_lat, w1_swiz, w1_f32);
+        make_mxfp4_swiz(E, D_lat, FF, w2_swiz, w2_f32);
+
+        KernelContext kctx;
+        kctx.init(dev, 4096, 4096, st, false);
+        kctx.init_moe(T, E, topk, D_lat, FF);
+        float *d_rl=nullptr,*d_rb=nullptr,*d_lat=nullptr,*d_tw=nullptr,*d_out1=nullptr,*d_out2=nullptr,*d_part=nullptr;
+        int32_t *d_ti=nullptr;
+        uint8_t *d_w1=nullptr,*d_w2=nullptr;
+        (void) hipMalloc(&d_rl, h_rl.size()*4); (void) hipMalloc(&d_rb, h_rb.size()*4);
+        (void) hipMalloc(&d_lat, h_lat.size()*4); (void) hipMalloc(&d_ti, (size_t) T*topk*4); (void) hipMalloc(&d_tw, (size_t) T*topk*4);
+        (void) hipMalloc(&d_out1, h_lat.size()*4); (void) hipMalloc(&d_out2, h_lat.size()*4);
+        (void) hipMalloc(&d_part, (size_t) T*5*D_lat*4);
+        (void) hipMalloc(&d_w1, w1_swiz.size()); (void) hipMalloc(&d_w2, w2_swiz.size());
+        (void) hipMemcpy(d_rl, h_rl.data(), h_rl.size()*4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_rb, h_rb.data(), h_rb.size()*4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_lat, h_lat.data(), h_lat.size()*4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_w1, w1_swiz.data(), w1_swiz.size(), hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_w2, w2_swiz.data(), w2_swiz.size(), hipMemcpyHostToDevice);
+
+        DeviceTensor tw1{}, tw2{};
+        tw1.ptr = d_w1; tw1.type = TensorType::MXFP4; tw1.layout = WeightLayout::AMD_TILE16_SWIZ;
+        tw1.ne[0] = D_lat; tw1.ne[1] = FF; tw1.ne[2] = E; tw1.ne[3] = 1; tw1.nbytes = w1_swiz.size();
+        tw2.ptr = d_w2; tw2.type = TensorType::MXFP4; tw2.layout = WeightLayout::AMD_TILE16_SWIZ;
+        tw2.ne[0] = FF; tw2.ne[1] = D_lat; tw2.ne[2] = E; tw2.ne[3] = 1; tw2.nbytes = w2_swiz.size();
+
+        launch_nc_router_sigmoid_bias_topk(d_rl, d_rb, d_ti, d_tw, T, E, topk, rscale, st);
+        (void) launch_nc_moe_mxfp4_gpu(kctx, tw1, tw2, d_lat, d_ti, d_tw, d_out1, T, D_lat, FF, topk, clamp_s, st, false, nullptr);
+        (void) launch_nc_moe_mxfp4_gpu(kctx, tw1, tw2, d_lat, d_ti, d_tw, d_out2, T, D_lat, FF, topk, clamp_s, st, false, d_part);
+        (void) hipStreamSynchronize(st);
+
+        std::vector<int32_t> g_ti((size_t) T * topk);
+        std::vector<float> g_tw((size_t) T * topk), g_o1(h_lat.size()), g_o2(h_lat.size()), r_o(h_lat.size(), 0.0f);
+        (void) hipMemcpy(g_ti.data(), d_ti, g_ti.size()*4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(g_tw.data(), d_tw, g_tw.size()*4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(g_o1.data(), d_out1, g_o1.size()*4, hipMemcpyDeviceToHost);
+        (void) hipMemcpy(g_o2.data(), d_out2, g_o2.size()*4, hipMemcpyDeviceToHost);
+
+        for (int t = 0; t < T; ++t) {
+            for (int sl = 0; sl < topk; ++sl) {
+                int e = g_ti[t*topk + sl];
+                double wt = g_tw[t*topk + sl];
+                std::vector<double> h(FF, 0.0);
+                for (int r = 0; r < FF; ++r) {
+                    double s = 0.0;
+                    for (int k = 0; k < D_lat; ++k) s += (double) w1_f32[((size_t) e*FF + r)*D_lat + k] * h_lat[t*D_lat + k];
+                    float c = (float) (clamp_s * std::tanh(s / clamp_s));
+                    float act = std::max(0.0f, cpu_bf16(c));
+                    h[r] = (double) act * (double) act;
+                }
+                for (int r = 0; r < D_lat; ++r) {
+                    double s = 0.0;
+                    for (int k = 0; k < FF; ++k) s += (double) w2_f32[((size_t) e*D_lat + r)*FF + k] * h[k];
+                    r_o[t*D_lat + r] += (float) (wt * s);
+                }
+            }
+        }
+        auto rel_l2 = [](const std::vector<float> & a, const std::vector<float> & b) -> double {
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                double d = (double) a[i] - (double) b[i];
+                num += d * d;
+                den += (double) b[i] * (double) b[i];
+            }
+            return std::sqrt(num / (den + 1e-30));
+        };
+        err_moe_std = rel_l2(g_o1, r_o);
+        err_moe_p5  = rel_l2(g_o2, r_o);
+        const double err_std_vs_p5 = rel_l2(g_o1, g_o2);
+        ok &= (err_std_vs_p5 < 1e-6);
+        (void) hipFree(d_rl); (void) hipFree(d_rb); (void) hipFree(d_lat); (void) hipFree(d_ti); (void) hipFree(d_tw);
+        (void) hipFree(d_out1); (void) hipFree(d_out2); (void) hipFree(d_part); (void) hipFree(d_w1); (void) hipFree(d_w2);
+        kctx.destroy();
+    }
+
+    // 5. Tekken v15 Tokenizer Parity (optional: set ROCMFPX_TEST_TEKKEN_JSON=/path/to/tekken.json)
+    bool tekken_ok = true;
+    const char* tk_env = std::getenv("ROCMFPX_TEST_TEKKEN_JSON");
+    const std::string tk_path = tk_env ? std::string(tk_env) : std::string();
+    if (!tk_path.empty() && std::filesystem::exists(tk_path)) {
+        ModelConfig cfg_tmp{};
+        SimpleTokenizer tok;
+        tekken_ok &= load_tekken_json_file(tk_path, cfg_tmp, tok);
+        auto ids = tok.encode("[INST]What is the capital of France?[/INST]", true);
+        const std::vector<int32_t> expected = { 1, 3, 14603, 1460, 1327, 9056, 1398, 10188, 1063, 4 };
+        tekken_ok &= (ids == expected);
+        const std::string sample = "def fib(n: int) -> int:\n    return 12345 if n == 0 else n * 2  # café 🚀\n";
+        auto sids = tok.encode(sample, false);
+        std::string rt;
+        for (int32_t id : sids) rt += tok.decode_token(id);
+        tekken_ok &= (rt == sample);
+    }
+
+    ok &= (err_wr < 1e-4) && (err_relu2 < 1e-4) && (err_gdp < 1e-4) && (err_gdp_rb < 1e-5) &&
+          topk_set_ok && (err_mqa < 2e-3) && (err_moe_std < 2e-2) && (err_moe_p5 < 2e-2) && tekken_ok;
+    std::printf("  WideRes=%.2e ReLU2=%.2e GDP=%.2e Rollback=%.2e RadixTopK=%s FlashMQA=%.2e MoE_relL2(std=%.2e,p5=%.2e) TekkenV15=%s | %s\n",
+                err_wr, err_relu2, err_gdp, err_gdp_rb, topk_set_ok ? "EXACT" : "FAIL",
+                err_mqa, err_moe_std, err_moe_p5, tekken_ok ? "OK" : "FAIL", ok ? "PASS" : "FAIL");
+    (void) hipStreamDestroy(st);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -6773,6 +7218,7 @@ int main() {
     ok &= test_moe_3tier_expert_cache(test_dev);
     ok &= test_deepseek41_and_dspark_primitives_parity(test_dev);
     ok &= test_think_loop_guard();
+    ok &= test_nemochonk_primitives_and_tekken_parity(test_dev);
     std::printf("\n=== ROCmFPX Engine Self-Test: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }

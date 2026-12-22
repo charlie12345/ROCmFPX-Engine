@@ -287,8 +287,9 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
     PromptBuildResult res;
     extract_param_types_from_tools(req.get("tools"), res.param_types);
 
-    const bool is_qwen38   = (cfg.architecture == "qwen4exp");
-    const bool is_minicpm5 = (cfg.architecture == "minicpm5_moe");
+    const bool is_qwen38    = (cfg.architecture == "qwen4exp");
+    const bool is_minicpm5  = (cfg.architecture == "minicpm5_moe");
+    const bool is_nemochonk = cfg.is_nemochonk || (cfg.architecture == "nemochonk");
     const bool is_legacy_qwen4 = (cfg.architecture == "qwen4" || cfg.architecture == "qwen35");
 
     const bool add_gen_prompt = req.bool_or("add_generation_prompt", true);
@@ -300,10 +301,144 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
         }
     }
 
+    // Official Mistral 5 / NemoChonk v15 (InstructTokenizerV15) chat + reasoning + tool-calling format!
+    if (is_nemochonk && prof.family != "custom-jinja") {
+        auto push_text = [&](const std::string & s, bool allow_special = false) {
+            if (s.empty()) return;
+            auto ids = tok.encode(s, false, allow_special);
+            res.tokens.insert(res.tokens.end(), ids.begin(), ids.end());
+        };
+        auto push_tok = [&](int32_t id, const char * fb) {
+            if (id >= 0) res.tokens.push_back(id);
+            else push_text(fb, true);
+        };
+        const int32_t id_bos   = tok.find_token_id("<s>");
+        const int32_t id_eos   = tok.find_token_id("</s>");
+        const int32_t id_inst  = tok.find_token_id("[INST]");
+        const int32_t id_einst = tok.find_token_id("[/INST]");
+        const int32_t id_sys   = tok.find_token_id("[SYSTEM_PROMPT]");
+        const int32_t id_esys  = tok.find_token_id("[/SYSTEM_PROMPT]");
+        const int32_t id_at    = tok.find_token_id("[AVAILABLE_TOOLS]");
+        const int32_t id_eat   = tok.find_token_id("[/AVAILABLE_TOOLS]");
+        const int32_t id_tr    = tok.find_token_id("[TOOL_RESULTS]");
+        const int32_t id_etr   = tok.find_token_id("[/TOOL_RESULTS]");
+        const int32_t id_tc    = tok.find_token_id("[TOOL_CALLS]");
+        const int32_t id_args  = tok.find_token_id("[ARGS]");
+        const int32_t id_th    = tok.find_token_id("[THINK]");
+        const int32_t id_eth   = tok.find_token_id("[/THINK]");
+        const int32_t id_ms    = tok.find_token_id("[MODEL_SETTINGS]");
+        const int32_t id_ems   = tok.find_token_id("[/MODEL_SETTINGS]");
+
+        // Resolve reasoning_effort ("low", "high", "max") & enable_thinking
+        const Json * ctk  = req.get("chat_template_kwargs");
+        const Json * j_et = (ctk && ctk->is_obj() && ctk->get("enable_thinking")) ? ctk->get("enable_thinking") : req.get("enable_thinking");
+        const Json * j_re = (ctk && ctk->is_obj() && ctk->get("reasoning_effort")) ? ctk->get("reasoning_effort") : req.get("reasoning_effort");
+        if (!j_re) {
+            if (const Json * jro = req.get("reasoning"); jro && jro->is_obj()) j_re = jro->get("effort");
+        }
+        bool enable_think = true;
+        std::string effort = "high";
+        if (j_re && j_re->is_str() && !j_re->sval.empty()) {
+            const std::string & e = j_re->sval;
+            if (e == "none" || e == "off") enable_think = false;
+            else if (e == "low" || e == "minimal") effort = "low";
+            else if (e == "max" || e == "xhigh")   effort = "max";
+            else effort = "high";
+        }
+        if (j_et && j_et->is_bool()) enable_think = j_et->bval;
+        res.thinking_active  = false; // Model emits [THINK] itself after [/INST]
+        res.thinking_allowed = enable_think;
+
+        push_tok(id_bos, "<s>");
+        if (enable_think) {
+            push_tok(id_ms, "[MODEL_SETTINGS]");
+            push_text("{\"reasoning_effort\": \"" + effort + "\"}", false);
+            push_tok(id_ems, "[/MODEL_SETTINGS]");
+        }
+
+        std::vector<const Json *> msgs;
+        if (const Json * j_msgs = req.get("messages"); j_msgs && j_msgs->is_arr()) {
+            for (const auto & m : j_msgs->arr) if (m.is_obj()) msgs.push_back(&m);
+        }
+
+        size_t num_sys = 0;
+        std::string merged_sys;
+        while (num_sys < msgs.size()) {
+            const std::string r = msgs[num_sys]->str_or("role");
+            if (r != "system" && r != "developer") break;
+            const std::string sc = trim_ws(render_content_field(msgs[num_sys]->get("content")));
+            if (!sc.empty()) {
+                if (!merged_sys.empty()) merged_sys += "\n\n";
+                merged_sys += sc;
+            }
+            ++num_sys;
+        }
+        if (!merged_sys.empty()) {
+            push_tok(id_sys, "[SYSTEM_PROMPT]");
+            push_text(merged_sys, false);
+            push_tok(id_esys, "[/SYSTEM_PROMPT]");
+        }
+        if (const Json * jtools = req.get("tools"); jtools && jtools->is_arr() && !jtools->arr.empty()) {
+            push_tok(id_at, "[AVAILABLE_TOOLS]");
+            push_text(json_dump(*jtools), false);
+            push_tok(id_eat, "[/AVAILABLE_TOOLS]");
+        }
+        res.prefix_ckpt_len = (int) res.tokens.size();
+
+        for (size_t i = num_sys; i < msgs.size(); ++i) {
+            const Json & m = *msgs[i];
+            const std::string role = m.str_or("role");
+            const std::string content = render_content_field(m.get("content"));
+            if (role == "user" || role == "system" || role == "developer") {
+                push_tok(id_inst, "[INST]");
+                push_text(content, false);
+                push_tok(id_einst, "[/INST]");
+            } else if (role == "assistant") {
+                std::string reasoning;
+                if (const Json * rc = m.get("reasoning_content")) reasoning = render_content_field(rc);
+                else if (const Json * r = m.get("reasoning"))     reasoning = render_content_field(r);
+                if (!reasoning.empty()) {
+                    push_tok(id_th, "[THINK]");
+                    push_text(reasoning, false);
+                    push_tok(id_eth, "[/THINK]");
+                }
+                if (!content.empty()) push_text(content, false);
+                if (const Json * tcs = m.get("tool_calls"); tcs && tcs->is_arr()) {
+                    for (const auto & tc : tcs->arr) {
+                        if (!tc.is_obj()) continue;
+                        const Json * fn = tc.get("function");
+                        const std::string name = (fn && fn->is_obj()) ? fn->str_or("name") : tc.str_or("name");
+                        const Json * ja = (fn && fn->is_obj()) ? fn->get("arguments") : tc.get("arguments");
+                        std::string astr = "{}";
+                        if (ja) astr = ja->is_str() ? ja->sval : json_dump(*ja);
+                        push_tok(id_tc, "[TOOL_CALLS]");
+                        push_text(name, false);
+                        push_tok(id_args, "[ARGS]");
+                        push_text(astr, false);
+                    }
+                }
+                if (continue_final && i + 1 == msgs.size()) {
+                    return res;
+                }
+                push_tok(id_eos, "</s>");
+            } else if (role == "tool") {
+                push_tok(id_tr, "[TOOL_RESULTS]");
+                push_text(content, false);
+                push_tok(id_etr, "[/TOOL_RESULTS]");
+            }
+        }
+        if (!enable_think) {
+            // Prefill empty think block so NemoChonk answers directly without thinking!
+            push_tok(id_th, "[THINK]");
+            push_tok(id_eth, "[/THINK]");
+        }
+        return res;
+    }
+
     // Use the model's real Jinja2 chat_template whenever embedded/custom, OR for any general LLM architecture!
     // (Legacy pre-packed rocmfpx_v1 files without an embedded template still use their exact built-in fast paths.)
     const bool use_jinja = (prof.family == "custom-jinja" || prof.family == "embedded-jinja") ||
-                           (!is_qwen38 && !is_minicpm5 && !is_legacy_qwen4);
+                           (!is_qwen38 && !is_minicpm5 && !is_legacy_qwen4 && !is_nemochonk);
     if (use_jinja && !prof.effective_tmpl.empty()) {
         const Json * j_msgs = req.get("messages");
         Json empty_msgs = Json::make_arr();
@@ -1382,6 +1517,39 @@ bool parse_tool_call_blocks(const std::string & raw,
                 ++idx;
             }
             pos = next_pos;
+        }
+        if (!out_list.empty()) return true;
+    }
+
+    // Handle Mistral v13/v15 [TOOL_CALLS]name[ARGS]{...} (supports multiple parallel calls!)
+    if (trimmed.find("[ARGS]") != std::string::npos) {
+        int idx = start_index;
+        size_t pos = 0;
+        while (pos < trimmed.size()) {
+            const size_t ap = trimmed.find("[ARGS]", pos);
+            if (ap == std::string::npos) break;
+            std::string name = trim_ws(trimmed.substr(pos, ap - pos));
+            const std::string pfx = "[TOOL_CALLS]";
+            if (name.rfind(pfx, 0) == 0) name = trim_ws(name.substr(pfx.size()));
+            const size_t val_start = ap + 6;
+            size_t next_tc = trimmed.find("[TOOL_CALLS]", val_start);
+            std::string raw_args = trim_ws(trimmed.substr(val_start, (next_tc == std::string::npos) ? std::string::npos : (next_tc - val_start)));
+            if (!name.empty()) {
+                ParsedToolCall tc;
+                tc.index = idx;
+                tc.id    = next_tool_call_id(idx);
+                tc.name  = name;
+                Json parsed;
+                if (!raw_args.empty() && parse_json_or_py_literal(raw_args, parsed)) {
+                    tc.arguments_json = json_dump(parsed);
+                } else {
+                    tc.arguments_json = raw_args.empty() ? "{}" : raw_args;
+                }
+                out_list.push_back(std::move(tc));
+                ++idx;
+            }
+            if (next_tc == std::string::npos) break;
+            pos = next_tc + pfx.size();
         }
         if (!out_list.empty()) return true;
     }

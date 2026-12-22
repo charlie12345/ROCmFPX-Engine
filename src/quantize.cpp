@@ -1,3 +1,4 @@
+#include "win_compat.h"
 #include "rocmfpx/ggml_codebooks.hpp"
 #include "rocmfpx/gguf.hpp"
 #include "rocmfpx/json.hpp"
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -898,6 +900,607 @@ int main(int argc, char ** argv) {
     if (!verify_gpu && !copy_mode && req_type == TensorType::UNKNOWN) {
         std::fprintf(stderr, "rocmfpx-quantize: unknown target type '%s'\n", type_str.c_str());
         return 1;
+    }
+
+    // Native Mistral 5 / NemoChonk-Nano-95B-A7B direct safetensors -> rocmfpx_v1 packer!
+    // Keeps ALL 28+1 layers x 512 routed MoE experts 100% BIT-EXACT LOSSLESS native MXFP4 (AMD_TILE16_SWIZ),
+    // quantizes 2D trunk weights to Q8_0 (AMD_TILE16_SWIZ), keeps norms/gates/conv/wide-residual in F32,
+    // and embeds Tekken v15 vocabulary directly in one self-contained .safetensors file.
+    {
+        std::error_code ec;
+        const std::string params_p = in_path + "/params.json";
+        const std::string idx_p    = in_path + "/consolidated.safetensors.index.json";
+        if (std::filesystem::is_directory(std::filesystem::path(in_path), ec) &&
+            std::filesystem::exists(std::filesystem::path(params_p), ec) &&
+            std::filesystem::exists(std::filesystem::path(idx_p), ec)) {
+            auto read_all_str = [](const std::string & p, std::string & out) -> bool {
+                std::ifstream f(p, std::ios::binary);
+                if (!f) return false;
+                f.seekg(0, std::ios::end);
+                const std::streamoff sz = f.tellg();
+                if (sz <= 0) return false;
+                out.resize((size_t) sz);
+                f.seekg(0, std::ios::beg);
+                return (bool) f.read(out.data(), sz);
+            };
+            std::string params_raw, idx_raw;
+            if (!read_all_str(params_p, params_raw) || !read_all_str(idx_p, idx_raw)) {
+                std::fprintf(stderr, "rocmfpx-quantize: failed reading Mistral params.json / index.json\n");
+                return 1;
+            }
+            Json jpar, jidx;
+            if (!JsonParser(params_raw).parse(jpar) || !jpar.is_obj() ||
+                !JsonParser(idx_raw).parse(jidx) || !jidx.is_obj()) {
+                std::fprintf(stderr, "rocmfpx-quantize: invalid JSON in Mistral params.json / index.json\n");
+                return 1;
+            }
+            const std::string pat = jpar.str_or("hybrid_layer_pattern", "");
+            if (pat.empty()) {
+                std::fprintf(stderr, "rocmfpx-quantize: params.json missing hybrid_layer_pattern\n");
+                return 1;
+            }
+
+            // Build ModelConfig from params.json
+            ModelConfig nc;
+            nc.architecture = "nemochonk";
+            nc.name         = "NemoChonk-Nano-95B-A7B";
+            nc.is_nemochonk = true;
+            nc.n_embd       = (uint32_t) jpar.int_or("dim", 3072);
+            nc.n_ff         = (uint32_t) jpar.int_or("hidden_dim", 12288);
+            nc.n_head       = (uint32_t) jpar.int_or("n_heads", 16);
+            nc.n_head_kv    = (uint32_t) jpar.int_or("n_kv_heads", 1);
+            nc.head_dim_k   = (uint32_t) jpar.int_or("head_dim", 256);
+            nc.head_dim_v   = nc.head_dim_k;
+            nc.n_vocab      = (uint32_t) jpar.int_or("vocab_size", 262144);
+            nc.n_ctx_train  = (uint32_t) jpar.int_or("max_position_embeddings", 1048576);
+            nc.rms_eps      = (float) jpar.num_or("norm_eps", 1e-5);
+            nc.tied_embeddings = jpar.bool_or("tied_embeddings", false);
+            nc.nc_clamp_scale  = (float) jpar.num_or("squared_relu_tanh_clamp_scale", 16.0);
+            if (const Json * dsa = jpar.get("dsa"); dsa && dsa->is_obj()) {
+                nc.index_topk      = (uint32_t) dsa->int_or("topk", 2048);
+                nc.index_n_heads   = (uint32_t) dsa->int_or("n_heads", 4);
+                nc.index_head_dim  = (uint32_t) dsa->int_or("head_dim", 128);
+                nc.nc_idx_norm_eps = (float) dsa->num_or("norm_eps", 1e-6);
+            }
+            if (const Json * moe = jpar.get("moe"); moe && moe->is_obj()) {
+                nc.n_expert                  = (uint32_t) moe->int_or("num_experts", 512);
+                nc.n_expert_used             = (uint32_t) moe->int_or("num_experts_per_tok", 10);
+                nc.n_ff_exp                  = (uint32_t) moe->int_or("expert_hidden_dim", 4096);
+                nc.n_ff_shexp                = nc.n_ff_exp * (uint32_t) moe->int_or("num_shared_experts", 1);
+                nc.routed_expert_hidden_size = (uint32_t) moe->int_or("expert_latent_dim", 768);
+                nc.moe_routed_scale          = (float) moe->num_or("routed_scale", 3.16);
+                nc.moe_use_sigmoid           = true;
+                nc.moe_norm_topk_prob        = true;
+            }
+            if (const Json * gdp = jpar.get("gdp"); gdp && gdp->is_obj()) {
+                nc.nc_gdp_qk_heads = (uint32_t) gdp->int_or("n_qk_heads", 24);
+                nc.nc_gdp_v_heads  = (uint32_t) gdp->int_or("n_v_heads", 24);
+                nc.nc_gdp_qk_hd    = (uint32_t) gdp->int_or("qk_head_dim", 128);
+                nc.nc_gdp_v_hd     = (uint32_t) gdp->int_or("v_head_dim", 64);
+                nc.nc_gdp_conv_k   = (uint32_t) gdp->int_or("conv_kernel_size", 4);
+                nc.nc_gdp_num_hh   = (uint32_t) gdp->int_or("num_householder", 3);
+            }
+            if (const Json * res = jpar.get("residual"); res && res->is_obj()) {
+                if (const Json * wr = res->get("wide_residual"); wr && wr->is_obj()) {
+                    nc.nc_num_residuals = (uint32_t) wr->int_or("num_residuals", 3);
+                    if (const Json * ret = wr->get("retention"); ret && ret->is_obj()) {
+                        nc.nc_max_forget = (float) ret->num_or("max_forget", 0.1);
+                    }
+                }
+            }
+            nc.nc_has_mtp = (jpar.get("mtp") != nullptr && jpar.get("mtp")->is_obj());
+
+            struct NcBlockSpec { int block; int mixer_sub; int ffn_sub; uint8_t mixer; uint8_t ffn; };
+            std::vector<NcBlockSpec> blocks;
+            for (size_t i = 0; i < pat.size(); ++i) {
+                char ch = pat[i];
+                if (ch == 'M' || ch == '*') {
+                    blocks.push_back({ (int) blocks.size(), (int) i, -1, (uint8_t) (ch == '*' ? 1 : 0), 0 });
+                } else if (ch == '-' || ch == 'E') {
+                    blocks.back().ffn     = (uint8_t) (ch == 'E' ? 2 : 1);
+                    blocks.back().ffn_sub = (int) i;
+                }
+            }
+            nc.n_layer     = (uint32_t) blocks.size();
+            nc.n_layer_all = nc.n_layer;
+            nc.n_layer_nextn = nc.nc_has_mtp ? 1u : 0u;
+            nc.nc_block_mixer.resize(blocks.size());
+            nc.nc_block_ffn.resize(blocks.size());
+            for (size_t i = 0; i < blocks.size(); ++i) {
+                nc.nc_block_mixer[i] = blocks[i].mixer;
+                nc.nc_block_ffn[i]   = blocks[i].ffn;
+            }
+
+            // Load Tekken v15 tokenizer
+            SimpleTokenizer tok;
+            if (!load_tekken_json_file(in_path + "/tekken.json", nc, tok)) {
+                std::fprintf(stderr, "rocmfpx-quantize: failed to parse %s/tekken.json\n", in_path.c_str());
+                return 1;
+            }
+
+            // Mmap all official shards and build raw tensor lookup table
+            struct RawShard { int fd = -1; void * base = nullptr; size_t sz = 0; uint64_t data_off = 0; };
+            struct RawTensor { int shard = 0; uint64_t abs_off = 0; size_t nbytes = 0; std::string dt; std::vector<int64_t> sh; };
+            std::vector<RawShard> rshards;
+            std::unordered_map<std::string, int> fn_to_idx;
+            std::unordered_map<std::string, RawTensor> rmap;
+
+            const Json * wm = jidx.get("weight_map");
+            if (!wm || !wm->is_obj()) { std::fprintf(stderr, "rocmfpx-quantize: missing weight_map\n"); return 1; }
+            std::vector<std::string> shard_fns;
+            for (const auto & v : wm->vals) {
+                if (v.is_str() && fn_to_idx.find(v.sval) == fn_to_idx.end()) {
+                    fn_to_idx[v.sval] = (int) shard_fns.size();
+                    shard_fns.push_back(v.sval);
+                }
+            }
+            auto cleanup_shards = [&]() {
+                for (auto & s : rshards) {
+                    if (s.base) fpx::unmap(s.base, s.sz);
+                    if (s.fd >= 0) fpx::close_file(s.fd);
+                }
+            };
+            for (size_t si = 0; si < shard_fns.size(); ++si) {
+                const std::string sp = in_path + "/" + shard_fns[si];
+                RawShard rs;
+                rs.fd = fpx::open_read(sp.c_str());
+                if (rs.fd < 0) { std::fprintf(stderr, "rocmfpx-quantize: failed open %s\n", sp.c_str()); cleanup_shards(); return 1; }
+                const int64_t fsz = fpx::file_size(rs.fd);
+                rs.sz = (size_t) fsz;
+                rs.base = fpx::map_read(rs.fd, rs.sz);
+                if (!rs.base) { fpx::close_file(rs.fd); cleanup_shards(); return 1; }
+                uint64_t hl = 0;
+                std::memcpy(&hl, rs.base, 8);
+                rs.data_off = 8 + hl;
+                std::string hs((const char *) rs.base + 8, (size_t) hl);
+                Json hdr;
+                if (!JsonParser(hs).parse(hdr) || !hdr.is_obj()) { cleanup_shards(); return 1; }
+                for (size_t k = 0; k < hdr.keys.size(); ++k) {
+                    if (hdr.keys[k] == "__metadata__") continue;
+                    const Json & ent = hdr.vals[k];
+                    const Json * offs = ent.get("data_offsets");
+                    const Json * shp  = ent.get("shape");
+                    if (!offs || !offs->is_arr() || offs->arr.size() != 2 || !shp || !shp->is_arr()) continue;
+                    RawTensor rt;
+                    rt.shard   = (int) si;
+                    rt.abs_off = rs.data_off + (uint64_t) offs->arr[0].ival;
+                    rt.nbytes  = (size_t) (offs->arr[1].ival - offs->arr[0].ival);
+                    rt.dt      = ent.str_or("dtype", "");
+                    for (const auto & d : shp->arr) rt.sh.push_back(d.ival);
+                    rmap.emplace(hdr.keys[k], std::move(rt));
+                }
+                rshards.push_back(rs);
+            }
+
+            // Output plan for NemoChonk rocmfpx_v1
+            enum class NcSrcKind : uint8_t { INLINE_BYTES = 0, F32_CONVERT = 1, Q8_LINEAR = 2, MXFP4_EXPS = 3 };
+            struct NcOutItem {
+                std::string name;
+                NcSrcKind   kind = NcSrcKind::F32_CONVERT;
+                std::string src_key;     // single source tensor key (F32_CONVERT / Q8_LINEAR)
+                std::string exp_prefix;  // prefix for 512 experts e.g. "layers.5.experts."
+                std::string exp_which;   // "w1" or "w2"
+                TensorType  out_type = TensorType::F32;
+                uint32_t    n_dims = 1;
+                int64_t     ne[4]  = { 1, 1, 1, 1 };
+                bool        preswizzle = false;
+                const char * st_dtype = "F32";
+                std::vector<uint8_t> inline_bytes;
+                uint64_t    rel_begin = 0;
+                uint64_t    rel_end   = 0;
+            };
+            std::vector<NcOutItem> plan;
+            plan.reserve(1024);
+
+            auto add_f32 = [&](const std::string & dst_name, const std::string & src_name) -> bool {
+                auto it = rmap.find(src_name);
+                if (it == rmap.end()) {
+                    std::fprintf(stderr, "rocmfpx-quantize: missing required tensor %s\n", src_name.c_str());
+                    return false;
+                }
+                const auto & rt = it->second;
+                NcOutItem item;
+                item.name     = dst_name;
+                item.kind     = NcSrcKind::F32_CONVERT;
+                item.src_key  = src_name;
+                item.out_type = TensorType::F32;
+                item.st_dtype = "F32";
+                item.n_dims   = (uint32_t) std::min<size_t>(rt.sh.size(), 4);
+                size_t elems  = 1;
+                for (uint32_t d = 0; d < item.n_dims; ++d) {
+                    item.ne[d] = rt.sh[item.n_dims - 1 - d]; // reverse PyTorch -> GGML ne[0]=K
+                    elems *= (size_t) item.ne[d];
+                }
+                item.rel_end = elems * 4ull;
+                plan.push_back(std::move(item));
+                return true;
+            };
+            auto add_q8 = [&](const std::string & dst_name, const std::string & src_name, bool swiz) -> bool {
+                auto it = rmap.find(src_name);
+                if (it == rmap.end()) {
+                    std::fprintf(stderr, "rocmfpx-quantize: missing required tensor %s\n", src_name.c_str());
+                    return false;
+                }
+                const auto & rt = it->second;
+                if (rt.sh.size() != 2 || (rt.sh[1] % 32 != 0)) {
+                    return add_f32(dst_name, src_name);
+                }
+                NcOutItem item;
+                item.name       = dst_name;
+                item.kind       = NcSrcKind::Q8_LINEAR;
+                item.src_key    = src_name;
+                item.out_type   = TensorType::Q8_0;
+                item.n_dims     = 2;
+                item.ne[0]      = rt.sh[1]; // K
+                item.ne[1]      = rt.sh[0]; // M
+                item.preswizzle = swiz && do_preswizzle && (item.ne[1] >= 16);
+                item.st_dtype   = "U8";
+                const int64_t rows = item.preswizzle ? ((item.ne[1] + 15) & ~15ll) : item.ne[1];
+                item.rel_end    = (uint64_t) rows * (uint64_t) row_nbytes(TensorType::Q8_0, item.ne[0]);
+                plan.push_back(std::move(item));
+                return true;
+            };
+            auto add_mxfp4_exps = [&](const std::string & dst_name, const std::string & exp_pfx,
+                                      const std::string & which, int64_t K, int64_t M, int64_t E) -> bool {
+                const std::string probe_w = exp_pfx + "0." + which + ".weight";
+                const std::string probe_s = exp_pfx + "0." + which + ".weight_scale";
+                if (rmap.find(probe_w) == rmap.end() || rmap.find(probe_s) == rmap.end()) {
+                    std::fprintf(stderr, "rocmfpx-quantize: missing MXFP4 expert tensor %s\n", probe_w.c_str());
+                    return false;
+                }
+                NcOutItem item;
+                item.name       = dst_name;
+                item.kind       = NcSrcKind::MXFP4_EXPS;
+                item.exp_prefix = exp_pfx;
+                item.exp_which  = which;
+                item.out_type   = TensorType::MXFP4;
+                item.n_dims     = 3;
+                item.ne[0]      = K;
+                item.ne[1]      = M;
+                item.ne[2]      = E;
+                item.preswizzle = do_preswizzle && ((M % 16) == 0);
+                item.st_dtype   = "U8";
+                item.rel_end    = (uint64_t) E * (uint64_t) M * (uint64_t) row_nbytes(TensorType::MXFP4, K);
+                plan.push_back(std::move(item));
+                return true;
+            };
+
+            bool ok_plan = true;
+            // Global tensors
+            ok_plan &= add_q8("token_embd.weight", "tok_embeddings.weight", /*swiz=*/false);
+            ok_plan &= add_f32("output_norm.weight", "norm.weight");
+            ok_plan &= add_f32("wide_readout.read_logit", "wide_residual_readout.read_logit");
+            ok_plan &= add_q8("output.weight", "output.weight", /*swiz=*/true);
+
+            // 40 decoder blocks
+            for (const auto & b : blocks) {
+                const std::string bp = "blk." + std::to_string(b.block) + ".";
+                const std::string mp = "layers." + std::to_string(b.mixer_sub) + ".";
+                ok_plan &= add_f32(bp + "attn_norm.weight", mp + "attention_norm.weight");
+                ok_plan &= add_f32(bp + "attn_wr.read_logit", mp + "attention_connection.reader.read_logit");
+                ok_plan &= add_f32(bp + "attn_wr.write_logit", mp + "attention_connection.writer.write_logit");
+                ok_plan &= add_f32(bp + "attn_wr.retention_logit", mp + "attention_connection.writer.discount.retention_logit");
+
+                if (b.mixer == 0) {
+                    // GDP
+                    ok_plan &= add_q8(bp + "gdp_wq.weight", mp + "attention.wq.weight", true);
+                    ok_plan &= add_q8(bp + "gdp_wk.weight", mp + "attention.wk.weight", true);
+                    ok_plan &= add_q8(bp + "gdp_wv.weight", mp + "attention.wv.weight", true);
+                    ok_plan &= add_q8(bp + "gdp_wo_gate.weight", mp + "attention.wo_gate.weight", true);
+                    ok_plan &= add_q8(bp + "gdp_wo.weight", mp + "attention.wo.weight", true);
+                    ok_plan &= add_f32(bp + "gdp_w_decay.weight", mp + "attention.w_decay.weight");
+                    ok_plan &= add_f32(bp + "gdp_w_beta.weight", mp + "attention.w_beta.weight");
+                    ok_plan &= add_f32(bp + "gdp_q_conv1d.weight", mp + "attention.q_conv1d.weight");
+                    ok_plan &= add_f32(bp + "gdp_k_conv1d.weight", mp + "attention.k_conv1d.weight");
+                    ok_plan &= add_f32(bp + "gdp_v_conv1d.weight", mp + "attention.v_conv1d.weight");
+                    ok_plan &= add_f32(bp + "gdp_o_norm.weight", mp + "attention.o_norm.weight");
+                    ok_plan &= add_f32(bp + "gdp_a_log", mp + "attention.decay.A_log");
+                    ok_plan &= add_f32(bp + "gdp_dt_bias", mp + "attention.decay.dt_bias");
+                } else {
+                    // DSA Sparse MQA
+                    ok_plan &= add_q8(bp + "dsa_wq.weight", mp + "attention.wq.weight", true);
+                    ok_plan &= add_q8(bp + "dsa_wk.weight", mp + "attention.wk.weight", true);
+                    ok_plan &= add_q8(bp + "dsa_wv.weight", mp + "attention.wv.weight", true);
+                    ok_plan &= add_q8(bp + "dsa_wo.weight", mp + "attention.wo.weight", true);
+                    ok_plan &= add_f32(bp + "idx_q_in_norm.weight", mp + "attention.indexer.q_input_norm.weight");
+                    ok_plan &= add_f32(bp + "idx_q_in_norm.bias", mp + "attention.indexer.q_input_norm.bias");
+                    ok_plan &= add_f32(bp + "idx_k_norm.weight", mp + "attention.indexer.k_norm.weight");
+                    ok_plan &= add_f32(bp + "idx_k_norm.bias", mp + "attention.indexer.k_norm.bias");
+                    ok_plan &= add_q8(bp + "idx_wq_b.weight", mp + "attention.indexer.wq_b.weight", true);
+                    ok_plan &= add_q8(bp + "idx_wk.weight", mp + "attention.indexer.wk.weight", true);
+                    ok_plan &= add_f32(bp + "idx_w_proj.weight", mp + "attention.indexer.weights_proj.weight");
+                }
+
+                if (b.ffn == 1) {
+                    const std::string fp = "layers." + std::to_string(b.ffn_sub) + ".";
+                    ok_plan &= add_f32(bp + "ffn_norm.weight", fp + "ffn_norm.weight");
+                    ok_plan &= add_f32(bp + "ffn_wr.read_logit", fp + "ffn_connection.reader.read_logit");
+                    ok_plan &= add_f32(bp + "ffn_wr.write_logit", fp + "ffn_connection.writer.write_logit");
+                    ok_plan &= add_f32(bp + "ffn_wr.retention_logit", fp + "ffn_connection.writer.discount.retention_logit");
+                    ok_plan &= add_q8(bp + "ffn_w1.weight", fp + "ffn.ffn.w1.weight", true);
+                    ok_plan &= add_q8(bp + "ffn_w2.weight", fp + "ffn.ffn.w2.weight", true);
+                } else if (b.ffn == 2) {
+                    ok_plan &= add_f32(bp + "ffn_norm.weight", mp + "ffn_norm.weight");
+                    ok_plan &= add_f32(bp + "ffn_wr.read_logit", mp + "ffn_connection.reader.read_logit");
+                    ok_plan &= add_f32(bp + "ffn_wr.write_logit", mp + "ffn_connection.writer.write_logit");
+                    ok_plan &= add_f32(bp + "ffn_wr.retention_logit", mp + "ffn_connection.writer.discount.retention_logit");
+                    ok_plan &= add_f32(bp + "sc_norm.weight", mp + "shortcut_moe_pre_norm.weight");
+                    ok_plan &= add_f32(bp + "sc_wr.read_logit", mp + "shortcut_moe_reader.read_logit");
+                    ok_plan &= add_f32(bp + "moe_gate.weight", mp + "gate.weight");
+                    ok_plan &= add_f32(bp + "moe_router_bias", mp + "router_biases");
+                    ok_plan &= add_q8(bp + "moe_down_proj.weight", mp + "routed_expert_down_proj.weight", true);
+                    ok_plan &= add_f32(bp + "moe_lat_norm.weight", mp + "routed_expert_norm.weight");
+                    ok_plan &= add_q8(bp + "moe_up_proj.weight", mp + "routed_expert_up_proj.weight", true);
+                    ok_plan &= add_q8(bp + "shexp_w1.weight", mp + "shared_experts.w1.weight", true);
+                    ok_plan &= add_q8(bp + "shexp_w2.weight", mp + "shared_experts.w2.weight", true);
+                    ok_plan &= add_mxfp4_exps(bp + "moe_w1_exps.weight", mp + "experts.", "w1",
+                                              (int64_t) nc.routed_expert_hidden_size, (int64_t) nc.n_ff_exp, (int64_t) nc.n_expert);
+                    ok_plan &= add_mxfp4_exps(bp + "moe_w2_exps.weight", mp + "experts.", "w2",
+                                              (int64_t) nc.n_ff_exp, (int64_t) nc.routed_expert_hidden_size, (int64_t) nc.n_expert);
+                }
+            }
+
+            // Built-in MTP layer (single-residual DSA + Shortcut Latent MoE)
+            if (nc.nc_has_mtp && rmap.find("mtp_linear.weight") != rmap.end()) {
+                const std::string mp = "mtp_layers.0.";
+                ok_plan &= add_f32("mtp.norm_e.weight", "mtp_norm_e.weight");
+                ok_plan &= add_f32("mtp.norm_h.weight", "mtp_norm_h.weight");
+                ok_plan &= add_f32("mtp.norm.weight", "mtp_norm.weight");
+                ok_plan &= add_q8("mtp.linear.weight", "mtp_linear.weight", true);
+                ok_plan &= add_f32("mtp.attn_norm.weight", mp + "attention_norm.weight");
+                ok_plan &= add_q8("mtp.dsa_wq.weight", mp + "attention.wq.weight", true);
+                ok_plan &= add_q8("mtp.dsa_wk.weight", mp + "attention.wk.weight", true);
+                ok_plan &= add_q8("mtp.dsa_wv.weight", mp + "attention.wv.weight", true);
+                ok_plan &= add_q8("mtp.dsa_wo.weight", mp + "attention.wo.weight", true);
+                ok_plan &= add_f32("mtp.idx_q_in_norm.weight", mp + "attention.indexer.q_input_norm.weight");
+                ok_plan &= add_f32("mtp.idx_q_in_norm.bias", mp + "attention.indexer.q_input_norm.bias");
+                ok_plan &= add_f32("mtp.idx_k_norm.weight", mp + "attention.indexer.k_norm.weight");
+                ok_plan &= add_f32("mtp.idx_k_norm.bias", mp + "attention.indexer.k_norm.bias");
+                ok_plan &= add_q8("mtp.idx_wq_b.weight", mp + "attention.indexer.wq_b.weight", true);
+                ok_plan &= add_q8("mtp.idx_wk.weight", mp + "attention.indexer.wk.weight", true);
+                ok_plan &= add_f32("mtp.idx_w_proj.weight", mp + "attention.indexer.weights_proj.weight");
+                ok_plan &= add_f32("mtp.ffn_norm.weight", mp + "ffn_norm.weight");
+                ok_plan &= add_f32("mtp.sc_norm.weight", mp + "shortcut_moe_pre_norm.weight");
+                ok_plan &= add_f32("mtp.moe_gate.weight", mp + "gate.weight");
+                ok_plan &= add_f32("mtp.moe_router_bias", mp + "router_biases");
+                ok_plan &= add_q8("mtp.moe_down_proj.weight", mp + "routed_expert_down_proj.weight", true);
+                ok_plan &= add_f32("mtp.moe_lat_norm.weight", mp + "routed_expert_norm.weight");
+                ok_plan &= add_q8("mtp.moe_up_proj.weight", mp + "routed_expert_up_proj.weight", true);
+                ok_plan &= add_q8("mtp.shexp_w1.weight", mp + "shared_experts.w1.weight", true);
+                ok_plan &= add_q8("mtp.shexp_w2.weight", mp + "shared_experts.w2.weight", true);
+                ok_plan &= add_mxfp4_exps("mtp.moe_w1_exps.weight", mp + "experts.", "w1",
+                                          (int64_t) nc.routed_expert_hidden_size, (int64_t) nc.n_ff_exp, (int64_t) nc.n_expert);
+                ok_plan &= add_mxfp4_exps("mtp.moe_w2_exps.weight", mp + "experts.", "w2",
+                                          (int64_t) nc.n_ff_exp, (int64_t) nc.routed_expert_hidden_size, (int64_t) nc.n_expert);
+            }
+            if (!ok_plan) { cleanup_shards(); return 1; }
+
+            // Embed Tekken v15 vocab + special flags directly in safetensors!
+            {
+                NcOutItem item;
+                item.name         = "__rocmfpx__.vocab_tokens";
+                item.kind         = NcSrcKind::INLINE_BYTES;
+                item.out_type     = TensorType::UNKNOWN;
+                item.st_dtype     = "U8";
+                item.inline_bytes = pack_string_list_blob(tok.id_to_token);
+                item.ne[0]        = (int64_t) item.inline_bytes.size();
+                item.rel_end      = item.inline_bytes.size();
+                plan.push_back(std::move(item));
+            }
+            {
+                NcOutItem item;
+                item.name         = "__rocmfpx__.vocab_special";
+                item.kind         = NcSrcKind::INLINE_BYTES;
+                item.out_type     = TensorType::UNKNOWN;
+                item.st_dtype     = "U8";
+                item.inline_bytes = tok.token_is_special;
+                item.ne[0]        = (int64_t) item.inline_bytes.size();
+                item.rel_end      = item.inline_bytes.size();
+                plan.push_back(std::move(item));
+            }
+
+            // Build 64B-aligned safetensors header
+            uint64_t cur_off = 0;
+            Json tm_obj = Json::make_obj();
+            Json hdr    = Json::make_obj();
+            hdr.set("__metadata__", Json::make_obj());
+            for (auto & item : plan) {
+                const uint64_t sz = item.rel_end;
+                cur_off = (cur_off + 63ull) & ~63ull;
+                item.rel_begin = cur_off;
+                item.rel_end   = cur_off + sz;
+                cur_off        = item.rel_end;
+
+                Json entry = Json::make_obj();
+                entry.set("dtype", Json::make_str(item.st_dtype));
+                Json shp = Json::make_arr();
+                if (std::strcmp(item.st_dtype, "U8") == 0) {
+                    shp.arr.push_back(Json::make_int((int64_t) sz));
+                } else {
+                    for (int d = (int) item.n_dims - 1; d >= 0; --d) shp.arr.push_back(Json::make_int(item.ne[d]));
+                }
+                entry.set("shape", std::move(shp));
+                Json offs = Json::make_arr();
+                offs.arr.push_back(Json::make_int((int64_t) item.rel_begin));
+                offs.arr.push_back(Json::make_int((int64_t) item.rel_end));
+                entry.set("data_offsets", std::move(offs));
+                hdr.set(item.name, std::move(entry));
+
+                if (item.kind != NcSrcKind::INLINE_BYTES) {
+                    Json tma = Json::make_arr();
+                    tma.arr.push_back(Json::make_int((int64_t) (uint32_t) item.out_type));
+                    tma.arr.push_back(Json::make_int((int64_t) item.n_dims));
+                    tma.arr.push_back(Json::make_int(item.ne[0]));
+                    tma.arr.push_back(Json::make_int(item.ne[1]));
+                    tma.arr.push_back(Json::make_int(item.ne[2]));
+                    tma.arr.push_back(Json::make_int(item.ne[3]));
+                    tma.arr.push_back(Json::make_int(item.preswizzle ? 1 : 0));
+                    tm_obj.set(item.name, std::move(tma));
+                }
+            }
+
+            Json meta = Json::make_obj();
+            meta.set("format", Json::make_str("rocmfpx_v1"));
+            meta.set("rocmfpx.architecture", Json::make_str(nc.architecture));
+            meta.set("rocmfpx.name", Json::make_str(nc.name));
+            meta.set("rocmfpx.layout", Json::make_str(do_preswizzle ? "AMD_TILE16_SWIZ" : "GGUF_ROW_MAJOR"));
+            meta.set("rocmfpx.config_json", Json::make_str(serialize_model_config_json(nc, false, true, tok.tekken_num_special)));
+            meta.set("rocmfpx.tensor_meta", Json::make_str(json_dump(tm_obj)));
+            hdr.set("__metadata__", std::move(meta));
+
+            std::string hdr_str = json_dump(hdr);
+            while (((8ull + hdr_str.size()) & 63ull) != 0) hdr_str.push_back(' ');
+            const uint64_t hdr_len = (uint64_t) hdr_str.size();
+            const uint64_t total_payload = cur_off;
+
+            FILE * fout = std::fopen(out_path.c_str(), "wb");
+            if (!fout) {
+                std::fprintf(stderr, "rocmfpx-quantize: failed to create '%s'\n", out_path.c_str());
+                cleanup_shards();
+                return 1;
+            }
+            if (std::fwrite(&hdr_len, 8, 1, fout) != 1 || std::fwrite(hdr_str.data(), 1, hdr_str.size(), fout) != hdr_str.size()) {
+                std::fclose(fout); cleanup_shards(); return 1;
+            }
+
+            auto t_start = std::chrono::steady_clock::now();
+            std::printf("rocmfpx-quantize [NemoChonk]: %s -> %s (%zu tensors, %.2f GiB payload, MXFP4 lossless experts + Q8_0 trunk, preswizzle=%s, threads=%d)\n",
+                        in_path.c_str(), out_path.c_str(), plan.size(),
+                        (double) total_payload / (1024.0 * 1024.0 * 1024.0),
+                        do_preswizzle ? "ON" : "OFF", n_threads);
+            std::fflush(stdout);
+
+            uint64_t written = 0;
+            uint8_t zero_pad[64] = {};
+            for (size_t idx = 0; idx < plan.size(); ++idx) {
+                const auto & item = plan[idx];
+                if (item.rel_begin > written) {
+                    const size_t pad = (size_t) (item.rel_begin - written);
+                    if (std::fwrite(zero_pad, 1, pad, fout) != pad) { std::fclose(fout); cleanup_shards(); return 1; }
+                    written += pad;
+                }
+                const size_t out_sz = (size_t) (item.rel_end - item.rel_begin);
+                if (item.kind == NcSrcKind::INLINE_BYTES) {
+                    if (std::fwrite(item.inline_bytes.data(), 1, out_sz, fout) != out_sz) { std::fclose(fout); cleanup_shards(); return 1; }
+                } else if (item.kind == NcSrcKind::F32_CONVERT) {
+                    const auto & rt = rmap.at(item.src_key);
+                    const uint8_t * src_p = (const uint8_t *) rshards[(size_t) rt.shard].base + rt.abs_off;
+                    const size_t elems = out_sz / 4;
+                    std::vector<float> fbuf(elems);
+                    if (rt.dt == "F32") {
+                        std::memcpy(fbuf.data(), src_p, out_sz);
+                    } else if (rt.dt == "BF16") {
+                        const uint16_t * p16 = (const uint16_t *) src_p;
+                        for (size_t i = 0; i < elems; ++i) fbuf[i] = bf16_to_f32_host(p16[i]);
+                    } else if (rt.dt == "F16") {
+                        const uint16_t * p16 = (const uint16_t *) src_p;
+                        for (size_t i = 0; i < elems; ++i) fbuf[i] = fp16_to_f32_host(p16[i]);
+                    }
+                    if (std::fwrite(fbuf.data(), 1, out_sz, fout) != out_sz) { std::fclose(fout); cleanup_shards(); return 1; }
+                } else if (item.kind == NcSrcKind::Q8_LINEAR) {
+                    const auto & rt = rmap.at(item.src_key);
+                    const uint8_t * src_p = (const uint8_t *) rshards[(size_t) rt.shard].base + rt.abs_off;
+                    const int64_t K = item.ne[0], M = item.ne[1];
+                    const size_t out_rb = row_nbytes(TensorType::Q8_0, K);
+                    std::vector<uint8_t> q_row((size_t) M * out_rb);
+                    const TensorType src_tt = (rt.dt == "F32") ? TensorType::F32 : (rt.dt == "F16" ? TensorType::F16 : TensorType::BF16);
+                    const size_t in_rb = row_nbytes(src_tt, K);
+                    const int use_thr = (int) std::min<int64_t>(n_threads, std::max<int64_t>(1, M / 16));
+                    std::vector<std::thread> workers;
+                    for (int tw = 0; tw < use_thr; ++tw) {
+                        const int64_t r0 = M * tw / use_thr, r1 = M * (tw + 1) / use_thr;
+                        workers.emplace_back([&, r0, r1]() {
+                            std::vector<float> frow((size_t) K);
+                            for (int64_t r = r0; r < r1; ++r) {
+                                decode_row_to_f32(src_p + (size_t) r * in_rb, src_tt, K, frow.data());
+                                quantize_row_q8_0(frow.data(), q_row.data() + (size_t) r * out_rb, K);
+                            }
+                        });
+                    }
+                    for (auto & th : workers) th.join();
+                    if (item.preswizzle) {
+                        std::vector<uint8_t> sw_buf(out_sz);
+                        MemoryManager::preswizzle_tile16(q_row.data(), sw_buf.data(), TensorType::Q8_0, M, K);
+                        if (std::fwrite(sw_buf.data(), 1, out_sz, fout) != out_sz) { std::fclose(fout); cleanup_shards(); return 1; }
+                    } else {
+                        if (std::fwrite(q_row.data(), 1, out_sz, fout) != out_sz) { std::fclose(fout); cleanup_shards(); return 1; }
+                    }
+                } else if (item.kind == NcSrcKind::MXFP4_EXPS) {
+                    // Bit-exact lossless OCP MXFP4 (interleaved nibbles + E8M0) -> GGML MXFP4 (split-half + E8M0) + Tile-16 preswizzle!
+                    // Stream in batches of 32 experts so peak host RAM stays < 100 MiB!
+                    const int64_t K = item.ne[0], M = item.ne[1], E = item.ne[2];
+                    const int64_t nb = K / 32;
+                    const size_t  rb = (size_t) nb * 17;
+                    const size_t  exp_bytes = (size_t) M * rb;
+                    const int64_t batch_e = 32;
+                    std::vector<uint8_t> chunk_out((size_t) batch_e * exp_bytes);
+                    for (int64_t e0 = 0; e0 < E; e0 += batch_e) {
+                        const int64_t ec_n = std::min(batch_e, E - e0);
+                        const int use_thr = (int) std::min<int64_t>(n_threads, ec_n);
+                        std::vector<std::thread> workers;
+                        for (int tw = 0; tw < use_thr; ++tw) {
+                            const int64_t i0 = ec_n * tw / use_thr, i1 = ec_n * (tw + 1) / use_thr;
+                            workers.emplace_back([&, i0, i1]() {
+                                std::vector<uint8_t> raw_ggml(exp_bytes);
+                                for (int64_t i = i0; i < i1; ++i) {
+                                    const int64_t e = e0 + i;
+                                    const std::string wn = item.exp_prefix + std::to_string(e) + "." + item.exp_which + ".weight";
+                                    const std::string sn = item.exp_prefix + std::to_string(e) + "." + item.exp_which + ".weight_scale";
+                                    const auto & rtw = rmap.at(wn);
+                                    const auto & rts = rmap.at(sn);
+                                    const uint8_t * wp = (const uint8_t *) rshards[(size_t) rtw.shard].base + rtw.abs_off;
+                                    const uint8_t * sp = (const uint8_t *) rshards[(size_t) rts.shard].base + rts.abs_off;
+                                    const size_t w_stride = (size_t) (K / 2);
+                                    const size_t s_stride = (size_t) nb;
+                                    for (int64_t r = 0; r < M; ++r) {
+                                        const uint8_t * wr = wp + (size_t) r * w_stride;
+                                        const uint8_t * sr = sp + (size_t) r * s_stride;
+                                        uint8_t * dr = raw_ggml.data() + (size_t) r * rb;
+                                        for (int64_t b = 0; b < nb; ++b) {
+                                            const uint8_t * p = wr + (size_t) b * 16;
+                                            uint8_t * dst = dr + (size_t) b * 17;
+                                            dst[0] = sr[b]; // exact E8M0 scale!
+                                            for (int q = 0; q < 8; ++q) {
+                                                const uint8_t lo0 = p[q] & 0x0Fu,     lo1 = p[q] >> 4;
+                                                const uint8_t hi0 = p[8 + q] & 0x0Fu, hi1 = p[8 + q] >> 4;
+                                                dst[1 + 2 * q]     = (uint8_t) (lo0 | (hi0 << 4));
+                                                dst[1 + 2 * q + 1] = (uint8_t) (lo1 | (hi1 << 4));
+                                            }
+                                        }
+                                    }
+                                    uint8_t * out_e = chunk_out.data() + (size_t) i * exp_bytes;
+                                    if (item.preswizzle) {
+                                        MemoryManager::preswizzle_tile16(raw_ggml.data(), out_e, TensorType::MXFP4, M, K);
+                                    } else {
+                                        std::memcpy(out_e, raw_ggml.data(), exp_bytes);
+                                    }
+                                }
+                            });
+                        }
+                        for (auto & th : workers) th.join();
+                        const size_t wb = (size_t) ec_n * exp_bytes;
+                        if (std::fwrite(chunk_out.data(), 1, wb, fout) != wb) { std::fclose(fout); cleanup_shards(); return 1; }
+                    }
+                }
+                written += out_sz;
+                if ((idx & 15) == 0 || idx + 1 == plan.size() || item.kind == NcSrcKind::MXFP4_EXPS) {
+                    const double el_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+                    const double pct  = 100.0 * (double) written / (double) std::max<uint64_t>(1, total_payload);
+                    std::printf("\r  [%4zu/%4zu] %5.1f%% | %.2f / %.2f GiB | %.1fs | %-34s",
+                                idx + 1, plan.size(), pct,
+                                (double) written / (1024.0 * 1024.0 * 1024.0),
+                                (double) total_payload / (1024.0 * 1024.0 * 1024.0),
+                                el_s, item.name.c_str());
+                    std::fflush(stdout);
+                }
+            }
+            std::fclose(fout);
+            cleanup_shards();
+            const double tot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            std::printf("\nDONE [NemoChonk]: wrote %s (%.2f GiB) in %.1fs!\n",
+                        out_path.c_str(), (double) (8 + hdr_len + total_payload) / (1024.0 * 1024.0 * 1024.0), tot_s);
+            return 0;
+        }
     }
 
     const bool use_mmap = (ple_path.empty() && hybrid_mode != 3 && !verify_gpu);
