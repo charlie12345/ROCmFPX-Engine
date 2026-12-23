@@ -76,6 +76,13 @@ struct KernelContext {
     void *          moe_stage_d       = nullptr; // per-expert Tier-1 HOST_RAM DMA staging (down)
     size_t          moe_stage_bytes   = 0;
 
+    // Hand-crafted pure RDNA4 (gfx1201) AMDGPU ISA assembly module (0-spill SGPR-uniform kernels)
+    hipModule_t     rdna4_asm_mod            = nullptr;
+    hipFunction_t   rdna4_gemv_rocmi4_2w_fn  = nullptr;
+    hipFunction_t   rdna4_moe_gu_fn          = nullptr;
+    hipFunction_t   rdna4_hc_combine_fn      = nullptr;
+    hipFunction_t   rdna4_moe_down_fn        = nullptr;
+
     bool init(int dev, size_t max_weight_elems, size_t max_act_elems, hipStream_t stream, bool need_fwht = true);
     bool init_moe(int max_tokens, int max_experts, int max_k, int d_model, int d_ff_exp);
     void destroy();
@@ -216,7 +223,12 @@ bool launch_moe_ffn(KernelContext & kctx,
                     int hc_count = 0,
                     bool * out_hc_combined_partsq = nullptr,
                     bool out_bf16 = false,
-                    bool * out_moe_deferred_reduce = nullptr);
+                    bool * out_moe_deferred_reduce = nullptr,
+                    const uint16_t * W_router_bf16 = nullptr);
+
+// 6b. Exact-BF16 check & lossless pack for F32 MoE router weights (returns true iff all low-16 bits == 0).
+bool launch_check_and_pack_f32_to_bf16_exact(const float * src_f32, uint16_t * dst_bf16,
+                                             int64_t n_elems, hipStream_t stream);
 
 // 7. Embedding lookup (supports Q6_K, Q8_0, Q8_0_ROCMFPX, Q4_0_ROCMI4, Q4_T/Q3_T/Q2_T, F16, BF16, F32).
 void launch_embed_lookup(const DeviceTensor & embd, const int32_t * token_ids_dev,
@@ -325,7 +337,10 @@ bool launch_gdn_conv1d_step_t1(KernelContext & kctx,
                                int64_t n_k_heads, int64_t n_v_heads, int64_t head_dim,
                                int64_t d_conv, int64_t qkv_stride, float eps, hipStream_t stream,
                                const float * w_ssm_norm = nullptr, const float * z_in = nullptr,
-                               bool use_sigmoid_gate = false, bool fuse_norm_q8 = false);
+                               bool use_sigmoid_gate = false, bool fuse_norm_q8 = false,
+                               const uint8_t * w_ba = nullptr, const float * x_norm = nullptr,
+                               const float * ssm_dt = nullptr, const float * ssm_a = nullptr,
+                               int64_t ba_K = 0, float scale_b = 0.0f, float scale_a = 0.0f);
 // Fused Prefill Conv1D (d_conv=4) + SiLU + Q/K L2-Norm + WY Pack + WMMA Chunked GDN (ZERO d_conv_out DRAM!)
 bool launch_gdn_conv1d_wy_prefill(KernelContext & kctx,
                                   const float * qkv_mixed, const float * conv_w, float * conv_state,
@@ -520,6 +535,32 @@ void launch_argmax_f32(const float * logits, int32_t * out_ids, float * out_vals
 void launch_top2_f32(const float * logits, int32_t * out_ids2, float * out_vals2,
                      int64_t n_tokens, int64_t vocab_size, hipStream_t stream,
                      KernelContext * kctx = nullptr);
+
+// 15b. Clean-Room Two-Stage 2-Bit LM-Head Screen + 64-CU Parallel Shortlist + Exact Q6_K Rescore.
+struct LmHead2StageState {
+    uint8_t *  d_q2s        = nullptr; // [M/16, K/64, 288] AMD_TILE16_SWIZ 2-bit symmetric screening weights
+    uint32_t * d_max_u32    = nullptr; // [1] ordered-float atomicMax (self-reset to 0)
+    uint32_t * d_hist       = nullptr; // [2048] GL2 histogram (self-reset to 0)
+    int32_t *  d_done_ctr   = nullptr; // [1] self-resetting 64-block barrier counter
+    int32_t *  d_thresh_bin = nullptr; // [1] selected threshold bin
+    int32_t *  d_cand_cnt   = nullptr; // [1] number of emitted shortlist candidates
+    int32_t *  d_cand_ids   = nullptr; // [1024] candidate vocab IDs
+    float *    d_cand_vals  = nullptr; // [1024] exact rescored logits
+    int64_t    M            = 0;
+    int64_t    K            = 0;
+    int        k_target     = 512;
+};
+
+void launch_build_lmhead_q2s_from_q6k_swiz(const uint8_t * W_q6k_swiz, uint8_t * W_q2s_out,
+                                           int64_t M, int64_t K, hipStream_t stream);
+bool launch_lmhead_2stage_t1(KernelContext & kctx, const DeviceTensor & W_exact,
+                             const LmHead2StageState & st2, const float * X_f32,
+                             float * logits_out, int32_t * argmax_id, float * argmax_val,
+                             float softcap, hipStream_t stream, bool reuse_q8);
+bool launch_lmhead_2stage_top2_t1(KernelContext & kctx, const DeviceTensor & W_exact,
+                                  const LmHead2StageState & st2, const float * X_f32,
+                                  float * logits_out, int32_t * out_ids2, float * out_vals2,
+                                  float softcap, hipStream_t stream, bool reuse_q8);
 // Exact FP32 Cross-Entropy Negative Log-Likelihood per token for built-in Perplexity eval.
 void launch_nll_from_logits_f32(const float * logits, const int32_t * targets, float * out_nll,
                                 int64_t n_tokens, int64_t vocab_size, hipStream_t stream);

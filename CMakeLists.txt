@@ -68,8 +68,53 @@ set_source_files_properties(src/kernels.hip src/kernels_ggml.hip src/kernels_ds4
 
 target_include_directories(rocmfpx_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_BINARY_DIR}
     /opt/rocm/include
 )
+
+option(ROCMFPX_RDNA4_ASM_HSACO
+    "Assemble and embed hand-crafted RDNA4 (gfx1201) AMDGPU ISA kernels (src/kernels_rdna4_asm.s)"
+    ON)
+if(ROCMFPX_RDNA4_ASM_HSACO AND NOT WIN32 AND CMAKE_HIP_ARCHITECTURES MATCHES "gfx1201")
+    find_program(ROCMFPX_ASM_CLANG NAMES clang PATHS /opt/rocm/lib/llvm/bin /opt/rocm/llvm/bin)
+    find_program(ROCMFPX_ASM_LLD   NAMES ld.lld PATHS /opt/rocm/lib/llvm/bin /opt/rocm/llvm/bin)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(ROCMFPX_ASM_CLANG AND ROCMFPX_ASM_LLD AND Python3_Interpreter_FOUND)
+        set(RDNA4_ASM_OBJ   "${CMAKE_CURRENT_BINARY_DIR}/rdna4_asm.o")
+        set(RDNA4_ASM_HSACO "${CMAKE_CURRENT_BINARY_DIR}/rdna4_asm.hsaco")
+        set(RDNA4_ASM_HPP   "${CMAKE_CURRENT_BINARY_DIR}/rdna4_asm_hsaco.hpp")
+        add_custom_command(
+            OUTPUT "${RDNA4_ASM_OBJ}"
+            COMMAND "${ROCMFPX_ASM_CLANG}" -x assembler -target amdgcn-amd-amdhsa -mcpu=gfx1201
+                    -c "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels_rdna4_asm.s" -o "${RDNA4_ASM_OBJ}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels_rdna4_asm.s"
+            COMMENT "Assembling RDNA4 gfx1201 ISA kernels (src/kernels_rdna4_asm.s)"
+            VERBATIM
+        )
+        add_custom_command(
+            OUTPUT "${RDNA4_ASM_HSACO}"
+            COMMAND "${ROCMFPX_ASM_LLD}" -shared "${RDNA4_ASM_OBJ}" -o "${RDNA4_ASM_HSACO}"
+            DEPENDS "${RDNA4_ASM_OBJ}"
+            COMMENT "Linking RDNA4 gfx1201 HSACO (rdna4_asm.hsaco)"
+            VERBATIM
+        )
+        add_custom_command(
+            OUTPUT "${RDNA4_ASM_HPP}"
+            COMMAND "${Python3_EXECUTABLE}" -c
+                    "import sys; d=open(sys.argv[1],'rb').read(); open(sys.argv[2],'w').write('#pragma once\\n#include <cstddef>\\n#include <cstdint>\\nnamespace rocmfpx {\\ninline constexpr uint8_t k_rdna4_asm_hsaco[] = {\\n' + ',\\n'.join(','.join(f'0x{b:02x}' for b in d[i:i+16]) for i in range(0,len(d),16)) + '\\n};\\ninline constexpr size_t k_rdna4_asm_hsaco_size = sizeof(k_rdna4_asm_hsaco);\\n}\\n')"
+                    "${RDNA4_ASM_HSACO}" "${RDNA4_ASM_HPP}"
+            DEPENDS "${RDNA4_ASM_HSACO}"
+            COMMENT "Embedding RDNA4 gfx1201 HSACO header (rdna4_asm_hsaco.hpp)"
+            VERBATIM
+        )
+        add_custom_target(rocmfpx_rdna4_asm_gen DEPENDS "${RDNA4_ASM_HPP}")
+        add_dependencies(rocmfpx_core rocmfpx_rdna4_asm_gen)
+        target_compile_definitions(rocmfpx_core PUBLIC ROCMFPX_HAS_RDNA4_ASM_HSACO=1)
+        message(STATUS "ROCmFPX Engine: Native RDNA4 (gfx1201) ISA HSACO enabled")
+    else()
+        message(STATUS "ROCmFPX Engine: RDNA4 ISA HSACO tools not found; falling back to HIP kernels")
+    endif()
+endif()
 
 target_compile_definitions(rocmfpx_core PUBLIC
     __HIP_PLATFORM_AMD__

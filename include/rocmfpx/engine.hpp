@@ -136,6 +136,7 @@ struct LayerWeights {
 
     // MoE FFN weights (Qwen4 / Qwen3.8 / DeepSeek / Mixtral / MiniCPM5 / Gemma 4)
     DeviceTensor w_router;
+    uint16_t *   w_router_bf16 = nullptr; // 0-ULP lossless BF16 mirror when all F32 low-16 bits == 0
     DeviceTensor ffn_router_scale; // Gemma 4 router.scale pre-scaled by hidden_size^-0.5
     DeviceTensor exp_probs_b;
     DeviceTensor exp_probs_scale;  // Gemma 4 router.per_expert_scale [n_expert]
@@ -176,6 +177,7 @@ struct RankState {
     DeviceTensor  ihc_head_scale;
     DeviceTensor  ihc_head_base;
     DeviceTensor  lm_head;
+    LmHead2StageState lm_head_2s;
 
     std::vector<LayerWeights> layers;
     std::unordered_map<uint32_t, int8_t *> hadamard_signs_dev;
@@ -235,6 +237,8 @@ struct RankState {
     // Full-model HIP Graph cache for T=1 decode, T=2..32 speculative verification, & O(1) state rollback!
     hipGraphExec_t graph_exec_t1          = nullptr;
     bool           graph_t1_tried         = false;
+    hipGraphExec_t graph_exec_t1_exact    = nullptr;
+    bool           graph_t1_exact_tried   = false;
     hipGraphExec_t graph_exec_verify[33]  = {};
     bool           graph_verify_tried[33] = {};
     int            graph_verify_hits[33]  = {};
@@ -907,6 +911,8 @@ private:
     int                    cur_pos_                                          = 0;
     uint32_t               p2p_epoch_             = 0;
     bool                   dist_has_draft_        = false;
+    bool                   need_full_exact_logits_= false;
+    bool                   mtp_pause_defer_sync_  = false;
     int                    dist_force_usb4_fused_ = -1;
     double                 load_time_ms_          = 0.0;
 

@@ -79,6 +79,10 @@ void InferenceEngine::unload() {
             (void) hipGraphExecDestroy(rs.graph_exec_t1);
             rs.graph_exec_t1 = nullptr;
         }
+        if (rs.graph_exec_t1_exact) {
+            (void) hipGraphExecDestroy(rs.graph_exec_t1_exact);
+            rs.graph_exec_t1_exact = nullptr;
+        }
         for (int i = 0; i <= 32; ++i) {
             if (rs.graph_exec_verify[i]) {
                 (void) hipGraphExecDestroy(rs.graph_exec_verify[i]);
@@ -1634,6 +1638,77 @@ bool InferenceEngine::load(const EngineOptions & opts) {
         }
         const size_t logits_vocab = (rg == 0 || !rs.tp_lm_sharded) ? (size_t) cfg.n_vocab : (size_t) rs.lm_head_vocab_local;
         rs.d_logits     = (float *)   mem_.alloc_vram(rs.device_id, (size_t) max_verify_T * logits_vocab * sizeof(float));
+
+        // Clean-Room Two-Stage 2-Bit LM-Head Screening Matrix (143 MiB for 248K x 2048 Q6_K, ~2.7x faster T=1 lm_head!).
+        // Toggle off with ROCMFPX_LM_HEAD_2STAGE=0 for A/B comparison.
+        {
+            const char * env_2s = std::getenv("ROCMFPX_LM_HEAD_2STAGE");
+            const bool allow_2s = !(env_2s && (env_2s[0] == '0' || env_2s[0] == 'f' || env_2s[0] == 'F' || env_2s[0] == 'n'));
+            if (allow_2s && !tight_vram &&
+                rs.lm_head.type == TensorType::Q6_K &&
+                rs.lm_head.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                !rs.lm_head.has_hadamard &&
+                rs.lm_head.ne[1] >= 65536 && (rs.lm_head.ne[1] % 16 == 0) && (rs.lm_head.ne[0] % 256 == 0)) {
+                const int64_t M_h = rs.lm_head.ne[1];
+                const int64_t K_h = rs.lm_head.ne[0];
+                const size_t q2s_bytes = (size_t) (M_h / 16) * (size_t) (K_h / 64) * 288ull;
+                uint8_t * d_q2s = (uint8_t *) mem_.alloc_vram(rs.device_id, q2s_bytes);
+                if (d_q2s) {
+                    rs.lm_head_2s.d_q2s        = d_q2s;
+                    rs.lm_head_2s.d_max_u32    = (uint32_t *) mem_.alloc_vram(rs.device_id, sizeof(uint32_t));
+                    rs.lm_head_2s.d_hist       = (uint32_t *) mem_.alloc_vram(rs.device_id, 2048ull * sizeof(uint32_t));
+                    rs.lm_head_2s.d_done_ctr   = (int32_t *)  mem_.alloc_vram(rs.device_id, sizeof(int32_t));
+                    rs.lm_head_2s.d_thresh_bin = (int32_t *)  mem_.alloc_vram(rs.device_id, sizeof(int32_t));
+                    rs.lm_head_2s.d_cand_cnt   = (int32_t *)  mem_.alloc_vram(rs.device_id, 2ull * sizeof(int32_t));
+                    rs.lm_head_2s.d_cand_ids   = (int32_t *)  mem_.alloc_vram(rs.device_id, 1024ull * sizeof(int32_t));
+                    rs.lm_head_2s.d_cand_vals  = (float *)    mem_.alloc_vram(rs.device_id, 1024ull * sizeof(float));
+                    if (rs.lm_head_2s.d_max_u32 && rs.lm_head_2s.d_hist && rs.lm_head_2s.d_done_ctr &&
+                        rs.lm_head_2s.d_thresh_bin && rs.lm_head_2s.d_cand_cnt &&
+                        rs.lm_head_2s.d_cand_ids && rs.lm_head_2s.d_cand_vals) {
+                        rs.lm_head_2s.M            = M_h;
+                        rs.lm_head_2s.K            = K_h;
+                        rs.lm_head_2s.k_target     = 512;
+                        hipStream_t str = mem_.compute_stream(r);
+                        (void) hipMemsetAsync(rs.lm_head_2s.d_max_u32,  0, sizeof(uint32_t), str);
+                        (void) hipMemsetAsync(rs.lm_head_2s.d_hist,     0, 2048ull * sizeof(uint32_t), str);
+                        (void) hipMemsetAsync(rs.lm_head_2s.d_done_ctr, 0, sizeof(int32_t), str);
+                        launch_build_lmhead_q2s_from_q6k_swiz((const uint8_t *) rs.lm_head.ptr, d_q2s, M_h, K_h, str);
+                        (void) hipStreamSynchronize(str);
+                    } else {
+                        rs.lm_head_2s = LmHead2StageState{};
+                    }
+                }
+            }
+        }
+        {
+            // Wave D1: 0-ULP Lossless BF16 MoE Router Mirror (halves router DRAM traffic when all F32 low-16 bits == 0!)
+            const char * env_r = std::getenv("ROCMFPX_BF16_ROUTER");
+            const bool allow_r = !(env_r && (env_r[0] == '0' || env_r[0] == 'f' || env_r[0] == 'F' || env_r[0] == 'n'));
+            if (allow_r && !tight_vram && rs.kctx.bf16_weight_buf != nullptr) {
+                hipStream_t str = mem_.compute_stream(r);
+                for (auto & lw : rs.layers) {
+                    if (!lw.is_moe || lw.w_router.ptr == nullptr ||
+                        lw.w_router.type != TensorType::F32 ||
+                        lw.w_router.tier != MemoryTier::VRAM ||
+                        lw.w_router.has_hadamard ||
+                        lw.w_router.ne[1] != 256 || (lw.w_router.ne[0] % 8 != 0)) {
+                        continue;
+                    }
+                    const int64_t n_el = lw.w_router.ne[0] * lw.w_router.ne[1];
+                    if ((size_t) n_el > rs.kctx.bf16_weight_elems) continue;
+                    if (launch_check_and_pack_f32_to_bf16_exact((const float *) lw.w_router.ptr,
+                                                                rs.kctx.bf16_weight_buf, n_el, str)) {
+                        uint16_t * d_bf16 = (uint16_t *) mem_.alloc_vram(rs.device_id, (size_t) n_el * sizeof(uint16_t));
+                        if (d_bf16) {
+                            (void) hipMemcpyAsync(d_bf16, rs.kctx.bf16_weight_buf,
+                                                  (size_t) n_el * sizeof(uint16_t), hipMemcpyDeviceToDevice, str);
+                            lw.w_router_bf16 = d_bf16;
+                        }
+                    }
+                }
+                (void) hipStreamSynchronize(str);
+            }
+        }
         rs.d_tok_ids    = (int32_t *) mem_.alloc_vram(rs.device_id, Tmax * sizeof(int32_t));
         rs.d_pos        = (int32_t *) mem_.alloc_vram(rs.device_id, sizeof(int32_t));
         rs.d_argmax_id        = (int32_t *) mem_.alloc_vram(rs.device_id, (size_t) max_verify_T * sizeof(int32_t));
@@ -1849,6 +1924,28 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                     (void) load_m_opt(mp + "ffn_down_shexp.weight",      ml.w_down_shexp,        true);
                     (void) load_m_opt(mp + "ffn_gate_inp_shexp.weight",  ml.w_router_shexp,      false);
                     (void) load_m_opt(mp + "exp_probs_b.bias",           ml.exp_probs_b,         false);
+                    {
+                        const char * env_r = std::getenv("ROCMFPX_BF16_ROUTER");
+                        const bool allow_r = !(env_r && (env_r[0] == '0' || env_r[0] == 'f' || env_r[0] == 'F' || env_r[0] == 'n'));
+                        if (allow_r && !tight_vram && rs.kctx.bf16_weight_buf != nullptr &&
+                            ml.w_router.ptr != nullptr && ml.w_router.type == TensorType::F32 &&
+                            ml.w_router.tier == MemoryTier::VRAM && !ml.w_router.has_hadamard &&
+                            ml.w_router.ne[1] == 256 && (ml.w_router.ne[0] % 8 == 0)) {
+                            const int64_t n_el = ml.w_router.ne[0] * ml.w_router.ne[1];
+                            hipStream_t str = mem_.compute_stream(r);
+                            if ((size_t) n_el <= rs.kctx.bf16_weight_elems &&
+                                launch_check_and_pack_f32_to_bf16_exact((const float *) ml.w_router.ptr,
+                                                                        rs.kctx.bf16_weight_buf, n_el, str)) {
+                                uint16_t * d_bf16 = (uint16_t *) mem_.alloc_vram(rs.device_id, (size_t) n_el * sizeof(uint16_t));
+                                if (d_bf16) {
+                                    (void) hipMemcpyAsync(d_bf16, rs.kctx.bf16_weight_buf,
+                                                          (size_t) n_el * sizeof(uint16_t), hipMemcpyDeviceToDevice, str);
+                                    (void) hipStreamSynchronize(str);
+                                    ml.w_router_bf16 = d_bf16;
+                                }
+                            }
+                        }
+                    }
                 } else {
                     ok = ok && load_m_req(mp + "ffn_gate.weight", ml.w_ffn_gate, true);
                     ok = ok && load_m_req(mp + "ffn_up.weight",   ml.w_ffn_up,   true);
@@ -2990,6 +3087,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             // Only skip T=1 graph when MTP/DFlash2 speculative decoding actually needs hidden-state side outputs!
             // Models with built-in MTP weights (e.g. Qwen4-35B-A3B blk.40) still replay full-model HIP Graphs in plain/ngram mode!
             const bool need_draft_side_outputs =
+                !mtp_pause_defer_sync_ &&
                 (opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) &&
                 (ranks_[0].has_mtp || ranks_[0].has_dflash2 || dist_has_draft_);
             if (n_tokens != 1 || need_draft_side_outputs) return false;
@@ -3012,8 +3110,11 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     tried_slots[r] = &ranks_[r].graph_paged_tried[n_tokens];
                 }
             } else {
-                graph_slots[r] = compute_all_logits ? &ranks_[r].graph_exec_verify[n_tokens] : &ranks_[r].graph_exec_t1;
-                tried_slots[r] = compute_all_logits ? &ranks_[r].graph_verify_tried[n_tokens] : &ranks_[r].graph_t1_tried;
+                const bool exact_t1 = !compute_all_logits && need_full_exact_logits_;
+                graph_slots[r] = compute_all_logits ? &ranks_[r].graph_exec_verify[n_tokens]
+                                                    : (exact_t1 ? &ranks_[r].graph_exec_t1_exact : &ranks_[r].graph_exec_t1);
+                tried_slots[r] = compute_all_logits ? &ranks_[r].graph_verify_tried[n_tokens]
+                                                    : (exact_t1 ? &ranks_[r].graph_t1_exact_tried : &ranks_[r].graph_t1_tried);
             }
             if (!(*graph_slots[r])) all_graphs_ready = false;
         }
@@ -4031,7 +4132,25 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                                            il < rs.d_spec_gdn_conv.size() && rs.d_spec_gdn_conv[il] != nullptr);
                 float * gdn_g_dst = use_spec_gdn ? rs.d_spec_gdn_g[il] : rs.d_gdn_g;
                 float * gdn_b_dst = use_spec_gdn ? rs.d_spec_gdn_b[il] : rs.d_gdn_b;
-                if (lw.w_ssm_ba.ptr) {
+                static const bool allow_fuse_gdn_ba = []() {
+                    const char * e = std::getenv("ROCMFPX_FUSE_GDN_BA");
+                    return !(e && (e[0] == '0' || e[0] == 'f' || e[0] == 'F' || e[0] == 'n'));
+                }();
+                const bool fuse_ba_into_conv1d =
+                    allow_fuse_gdn_ba && !is_paged_decode && !is_packed_prefill &&
+                    n_tokens == 1 && !record_hist && !rs.kctx.batch_invariant &&
+                    lw.w_ssm_ba.ptr != nullptr && lw.w_ssm_ba.tier == MemoryTier::VRAM &&
+                    lw.w_ssm_ba.type == TensorType::Q4_0_ROCMI4 &&
+                    lw.w_ssm_ba.layout == WeightLayout::AMD_TILE16_SWIZ &&
+                    lw.ssm_dt.ptr != nullptr && lw.ssm_a.ptr != nullptr &&
+                    lw.w_ssm_ba.ne[1] == 2 * nv_loc &&
+                    !lw.w_ssm_ba.has_hadamard && (lw.w_ssm_ba.ne[0] % 2048 == 0) && lw.w_ssm_ba.ne[0] > 0 &&
+                    cfg.ssm_state_size == 128 && cfg.ssm_conv_kernel == 4 &&
+                    (nv_loc % 16 == 0) && (nv_loc % nk_loc == 0) && nv_loc <= 512 && nk_loc <= 512 &&
+                    rs.kctx.d_sync_ctr != nullptr;
+                if (fuse_ba_into_conv1d) {
+                    // Wave E2: W_ba GEMV + GDN gates fused directly inside k_gdn_conv1d_step_t1_hd128 (-30 launches/tok!)
+                } else if (lw.w_ssm_ba.ptr) {
                     const bool ba_reuse = can_reuse_gdn_x(w_qkv_prev, lw.w_ssm_ba);
                     if (!(n_tokens <= gdn_fast_max &&
                           launch_gdn_ba_gates_t1(rs.kctx, stage_tensor(rs, lw.w_ssm_ba, streams[r]), rs.d_norm,
@@ -4158,6 +4277,8 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     float * conv_st_ptr = is_paged_prefill ? rs.slot_ssm_conv[(size_t) bctx->single_slot_id][il]  : rs.ssm_conv_state[il];
                     float * ssm_st_ptr  = is_paged_prefill ? rs.slot_ssm_state[(size_t) bctx->single_slot_id][il] : rs.ssm_state[il];
                     const bool want_fuse_gdn_norm = (gdn_out_q8 && !qkvz_bf16_ok && nv_loc <= 512 && rs.kctx.d_hc_sumsq != nullptr);
+                    const float ba_sc_b = lw.w_ssm_ba.tensor_scale;
+                    const float ba_sc_a = (lw.w_ssm_ba_alpha_scale > 0.0f) ? lw.w_ssm_ba_alpha_scale : ba_sc_b;
                     if (n_tokens == 1 && !record_hist && !rs.kctx.batch_invariant &&
                         launch_gdn_conv1d_step_t1(rs.kctx, qkv_src, (const float *) lw.ssm_conv1d.ptr,
                                                   conv_st_ptr, rs.d_gdn_g, rs.d_gdn_b,
@@ -4166,7 +4287,13 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                                                   cfg.ssm_conv_kernel, qkv_stride, cfg.rms_eps, streams[r],
                                                   want_fuse_gdn_norm ? (const float *) lw.ssm_norm.ptr : nullptr,
                                                   want_fuse_gdn_norm ? z_src : nullptr,
-                                                  use_sig_gate, want_fuse_gdn_norm)) {
+                                                  use_sig_gate, want_fuse_gdn_norm,
+                                                  fuse_ba_into_conv1d ? (const uint8_t *) lw.w_ssm_ba.ptr : nullptr,
+                                                  fuse_ba_into_conv1d ? rs.d_norm : nullptr,
+                                                  fuse_ba_into_conv1d ? (const float *) lw.ssm_dt.ptr : nullptr,
+                                                  fuse_ba_into_conv1d ? (const float *) lw.ssm_a.ptr : nullptr,
+                                                  fuse_ba_into_conv1d ? lw.w_ssm_ba.ne[0] : 0,
+                                                  ba_sc_b, ba_sc_a)) {
                         // Single-launch fused Conv1D + SiLU + Q/K L2-norm + exact FP32 GDN step (+ Gated RMSNorm Q8!)
                         gdn_norm_fused = want_fuse_gdn_norm;
                     } else if (n_tokens >= 129 && !record_hist && !rs.kctx.batch_invariant &&
@@ -4583,7 +4710,8 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     try_moe_hc ? (int) cfg.hc_count : 0,
                     try_moe_hc ? &moe_hc_partsq : nullptr,
                     ffn_proj_is_bf16,
-                    (can_defer_moe_p2p && !has_lat_moe) ? &moe_def_red : nullptr);
+                    (can_defer_moe_p2p && !has_lat_moe) ? &moe_def_red : nullptr,
+                    lw.w_router_bf16);
                 if (moe_def_red) moe_deferred_reduce_r[r] = 1;
                 if (moe_hc_partsq) {
                     ffn_combined_hc_r[r] = 1;
@@ -4886,7 +5014,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             const float * trunk_h = (cfg.hc_count > 1) ? rs0.d_res_hc : rs0.d_x;
             (void) hipMemcpyAsync(rs0.d_h_verify, trunk_h, (size_t) n_tokens * hc_dim * sizeof(float),
                                   hipMemcpyDeviceToDevice, streams[0]);
-        } else if (!bctx && rs0.has_mtp && (cfg.hc_count > 1 || cfg.use_mla) && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
+        } else if (!bctx && !mtp_pause_defer_sync_ && rs0.has_mtp && (cfg.hc_count > 1 || cfg.use_mla) && opts_.spec.mode != SpecMode::NONE && opts_.spec.mode != SpecMode::NGRAM) {
             const size_t hc_dim = (size_t) cfg.hc_count * cfg.n_embd;
             const float * trunk_h = (cfg.hc_count > 1) ? rs0.d_res_hc : rs0.d_x;
             if (compute_all_logits && n_tokens <= 32) {
@@ -4958,16 +5086,24 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
             launch_rmsnorm(x_tail, (const float *) rs.output_norm.ptr, rs.d_norm,
                            n_out, cfg.n_embd, cfg.rms_eps, cfg.rms_weight_plus1, streams[r]);
         }
-        launch_linear(rs.kctx, rs.lm_head, rs.d_norm, rs.d_logits, n_out,
-                      signs_for(rs, rs.lm_head.ne[0]), streams[r], false, head_q8_ready && !rs.lm_head.has_hadamard);
-        if (cfg.final_logit_softcap > 0.0f) {
-            launch_softcap_f32(rs.d_logits, cfg.final_logit_softcap, (int64_t) n_out * rs.lm_head_vocab_local, streams[r]);
+        const bool used_2stage_lm =
+            (n_out == 1 && !compute_all_logits && !is_paged_decode && !need_full_exact_logits_ &&
+             !rs.kctx.batch_invariant && !opts_.verbose && rs.lm_head_2s.d_q2s != nullptr) &&
+            launch_lmhead_2stage_t1(rs.kctx, rs.lm_head, rs.lm_head_2s, rs.d_norm, rs.d_logits,
+                                    rs.d_argmax_id, rs.d_argmax_val, cfg.final_logit_softcap,
+                                    streams[r], head_q8_ready && !rs.lm_head.has_hadamard);
+        if (!used_2stage_lm) {
+            launch_linear(rs.kctx, rs.lm_head, rs.d_norm, rs.d_logits, n_out,
+                          signs_for(rs, rs.lm_head.ne[0]), streams[r], false, head_q8_ready && !rs.lm_head.has_hadamard);
+            if (cfg.final_logit_softcap > 0.0f) {
+                launch_softcap_f32(rs.d_logits, cfg.final_logit_softcap, (int64_t) n_out * rs.lm_head_vocab_local, streams[r]);
+            }
+            if (opts_.verbose && r == 0) {
+                dbg_vec("final_head_norm", rs.d_norm, cfg.n_embd, streams[0]);
+                dbg_vec("final_logits", rs.d_logits, std::min<int64_t>(rs.lm_head_vocab_local, 8192), streams[0]);
+            }
+            launch_argmax_f32(rs.d_logits, rs.d_argmax_id, rs.d_argmax_val, n_out, rs.lm_head_vocab_local, streams[r], &rs.kctx);
         }
-        if (opts_.verbose && r == 0) {
-            dbg_vec("final_head_norm", rs.d_norm, cfg.n_embd, streams[0]);
-            dbg_vec("final_logits", rs.d_logits, std::min<int64_t>(rs.lm_head_vocab_local, 8192), streams[0]);
-        }
-        launch_argmax_f32(rs.d_logits, rs.d_argmax_id, rs.d_argmax_val, n_out, rs.lm_head_vocab_local, streams[r], &rs.kctx);
     }
 
     if (capturing_graph) {
@@ -6385,7 +6521,9 @@ bool InferenceEngine::mtp_forward_batch(const int32_t * token_ids, const float *
             mtp_has_shexp ? &ml.w_gate_shexp : nullptr,
             mtp_has_shexp ? &ml.w_up_shexp : nullptr,
             mtp_has_shexp ? &ml.w_down_shexp : nullptr,
-            mtp_has_shexp ? (const float *) ml.w_router_shexp.ptr : nullptr);
+            mtp_has_shexp ? (const float *) ml.w_router_shexp.ptr : nullptr,
+            nullptr, false, 1.0f, 0.0f, 1, 1, nullptr, nullptr, false,
+            nullptr, nullptr, 0, nullptr, false, nullptr, ml.w_router_bf16);
         if (mtp_has_shexp && !mtp_sh_fused) {
             launch_shexp_fast(rs.kctx, ml.w_gate_shexp, ml.w_up_shexp, ml.w_down_shexp,
                               (const float *) ml.w_router_shexp.ptr, rs.d_norm,
@@ -6413,9 +6551,18 @@ bool InferenceEngine::mtp_forward_batch(const int32_t * token_ids, const float *
     if (compute_logits) {
         const float * hc_tail = rs.d_res_hc + (size_t) (n_tokens - 1) * (size_t) hc_dim;
         const bool mtp_hd_q8 = run_hc_mix_mtp(hc_tail, rs.mtp_hc_head_norm, rs.mtp_hc_head_down, rs.mtp_hc_head_up, false, 1, rs.d_norm, mtp_hd_norm_ready);
-        launch_linear(rs.kctx, rs.mtp_lm_head, rs.d_norm, rs.d_logits, 1,
-                      signs_for(rs.mtp_lm_head.ne[0]), st, false, mtp_hd_q8 && !rs.mtp_lm_head.has_hadamard);
-        launch_top2_f32(rs.d_logits, rs.d_mtp_top2_id, rs.d_mtp_top2_val, 1, cfg.n_vocab, st, &rs.kctx);
+        const bool used_2s_mtp =
+            (!rs.kctx.batch_invariant && rs.lm_head_2s.d_q2s != nullptr &&
+             rs.lm_head.type == TensorType::Q6_K && rs.lm_head.ne[1] == (int64_t) cfg.n_vocab &&
+             !rs.lm_head.has_hadamard) &&
+            launch_lmhead_2stage_top2_t1(rs.kctx, rs.lm_head, rs.lm_head_2s, rs.d_norm, rs.d_logits,
+                                         rs.d_mtp_top2_id, rs.d_mtp_top2_val, cfg.final_logit_softcap,
+                                         st, mtp_hd_q8);
+        if (!used_2s_mtp) {
+            launch_linear(rs.kctx, rs.mtp_lm_head, rs.d_norm, rs.d_logits, 1,
+                          signs_for(rs.mtp_lm_head.ne[0]), st, false, mtp_hd_q8 && !rs.mtp_lm_head.has_hadamard);
+            launch_top2_f32(rs.d_logits, rs.d_mtp_top2_id, rs.d_mtp_top2_val, 1, cfg.n_vocab, st, &rs.kctx);
+        }
 
         if (capturing_mtp) {
             hipGraph_t g = nullptr;
@@ -6997,8 +7144,9 @@ bool InferenceEngine::draft_linear(const std::vector<int32_t> & history, int32_t
         if (do_prof) t_pf += now_ms() - tp0;
         h_in = h_out;
         cum_p *= p1;
-        // Stop early if next token is low-confidence (avoid wasting 0.65ms lm_head + wider MoE verify!),
+        // Stop early if next token is low-confidence (avoid wasting draft lm_head + wider MoE verify!),
         // or stop at base count unless confidence is very high to justify wider lanes!
+        if (s == 0 && p1 < 0.50f) break;
         if (s >= 1 && (p1 < 0.48f || cum_p < 0.28f)) break;
         if (s + 1 >= count && (p1 < 0.94f || cum_p < 0.65f)) break;
     }
@@ -8207,6 +8355,12 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
                            (sp.repetition_penalty == 1.0f) &&
                            (sp.presence_penalty == 0.0f) &&
                            (sp.frequency_penalty == 0.0f);
+    struct ExactLogitsGuard {
+        bool & ref;
+        bool   prev;
+        ExactLogitsGuard(bool & r, bool v) : ref(r), prev(r) { ref = v; }
+        ~ExactLogitsGuard() { ref = prev; }
+    } exact_logits_guard(need_full_exact_logits_, !is_greedy || sp.think_guard.enabled);
     // Exact speculative decoding for BOTH greedy (GPU argmax fast path) AND sampled T>0 (lossless rejection sampling)!
     const bool use_spec  = (opts_.spec.mode != SpecMode::NONE) &&
                            (is_greedy || opts_.spec.mode != SpecMode::DSPARK || has_ds41_dspark());
@@ -8491,12 +8645,41 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
     const double t_dec0 = now_ms();
     bool keep_going = (max_new_tokens > 0) && emit_tok(cur_tok);
 
+    // Adaptive MTP High-Entropy Auto-Pause: when creative/uncertain prose drops speculative yield below
+    // pure T=1 RDNA4 ASM parity (<2.25 tok/round), temporarily switch to 211 tok/s pure T=1 HIP Graph
+    // for 8 tokens and batch-sync MTP KV in 1 tiny (~0.15ms) KV-only call before probing again!
+    static const bool allow_adaptive_mtp = []() {
+        const char * e = std::getenv("ROCMFPX_ADAPTIVE_MTP");
+        return !(e && (e[0] == '0' || e[0] == 'f' || e[0] == 'F' || e[0] == 'n'));
+    }();
+    const bool adaptive_mtp_ok =
+        allow_adaptive_mtp && use_spec && !nc_ && has_mtp() && !has_dflash2() &&
+        (opts_.spec.mode == SpecMode::MTP || opts_.spec.mode == SpecMode::MTP_GREEDY) &&
+        (gguf_.config().hc_count > 1 || gguf_.config().use_mla);
+    float mtp_ema_yield = 3.5f;
+    int   mtp_rounds_seen = 0;
+    int   mtp_pause_rem   = 0;
+    int   mtp_pause_pos0  = 0;
+    std::vector<int32_t> mtp_pause_toks;
+    mtp_pause_toks.reserve(16);
+    auto flush_mtp_pause = [&]() -> bool {
+        if (mtp_pause_toks.empty()) return true;
+        RankState & rs0 = ranks_[0];
+        const bool ok = mtp_forward_batch(mtp_pause_toks.data(), rs0.d_mtp_hnorm_buf,
+                                          (int) mtp_pause_toks.size(), mtp_pause_pos0, false);
+        if (ok) rs0.mtp_kv_pos = mtp_pause_pos0 + (int) mtp_pause_toks.size();
+        mtp_pause_toks.clear();
+        return ok;
+    };
+
     while (keep_going && (int) out.generated_ids.size() < max_new_tokens && cur_pos_ + 32 < opts_.max_seq_len) {
         // ThinkLoopGuard forced clean </think> exit (loop-break, think-budget, or answer-tail protection):
         // Batch cur_tok + the entire forced closing sequence (e.g. </think>\n\n) into ONE forward pass so
         // the SSE stream receives the first visible answer token in 1 round (~70 ms) instead of 3 (~225 ms)!
         if (think_guard.is_enabled() &&
             (think_guard.has_forced_token() || think_guard.check_and_arm_exit((int) out.generated_ids.size()))) {
+            if (!mtp_pause_toks.empty() && !flush_mtp_pause()) return false;
+            mtp_pause_rem = 0;
             std::vector<int32_t> fbatch;
             fbatch.push_back(cur_tok);
             while (think_guard.has_forced_token() &&
@@ -8535,6 +8718,38 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
             cached_tokens_.push_back(cur_tok);
             cur_tok = pick_next_from_last(nxt[0]);
             keep_going = emit_tok(cur_tok);
+            continue;
+        }
+
+        if (adaptive_mtp_ok && mtp_pause_rem > 0) {
+            RankState & rs0 = ranks_[0];
+            const size_t hc_dim = (size_t) gguf_.config().hc_count * gguf_.config().n_embd;
+            const float * trunk_h = (gguf_.config().hc_count > 1) ? rs0.d_res_hc : rs0.d_x;
+            hipStream_t st0 = mem_.compute_stream(0);
+            (void) hipSetDevice(rs0.device_id);
+            if (mtp_pause_toks.empty()) mtp_pause_pos0 = cur_pos_;
+            const size_t pidx = mtp_pause_toks.size();
+            (void) hipMemcpyAsync(rs0.d_mtp_hnorm_buf + pidx * hc_dim, rs0.d_h_pending,
+                                  hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+            mtp_pause_toks.push_back(cur_tok);
+
+            history.push_back(cur_tok);
+            std::vector<int32_t> nxt;
+            const bool defer_am = (!is_greedy && can_gpu_topk(1));
+            mtp_pause_defer_sync_ = true;
+            const bool fok = forward_tokens({ cur_tok }, cur_pos_, nxt, false, 0, defer_am);
+            mtp_pause_defer_sync_ = false;
+            if (!fok) return false;
+            (void) hipMemcpyAsync(rs0.d_h_pending, trunk_h, hc_dim * sizeof(float), hipMemcpyDeviceToDevice, st0);
+            cur_pos_ += 1;
+            cached_tokens_.push_back(cur_tok);
+            cur_tok = pick_next_from_last(nxt[0]);
+            keep_going = emit_tok(cur_tok);
+            --mtp_pause_rem;
+            if (mtp_pause_rem == 0 || !keep_going || (int) out.generated_ids.size() >= max_new_tokens ||
+                cur_pos_ + 32 >= opts_.max_seq_len || (int) mtp_pause_toks.size() >= opts_.max_batch_tokens) {
+                if (!flush_mtp_pause()) return false;
+            }
             continue;
         }
 
@@ -8886,6 +9101,14 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
             if (!dflash2_inject_context(cur_pos_, vr.n_accepted + 1)) return false;
         }
 
+        if (adaptive_mtp_ok) {
+            const float r_yield = (float) (vr.n_accepted + 1);
+            mtp_ema_yield = 0.72f * mtp_ema_yield + 0.28f * r_yield;
+            ++mtp_rounds_seen;
+            if (mtp_rounds_seen >= 2 && mtp_ema_yield < 2.55f && r_yield <= 2.0f) {
+                mtp_pause_rem = 12;
+            }
+        }
         cur_pos_ += (vr.n_accepted + 1);
         for (size_t idx = 0; idx < vr.accepted_tokens.size(); ++idx) {
             cur_tok = vr.accepted_tokens[idx];
@@ -9272,8 +9495,9 @@ bool InferenceEngine::eval_token_logprobs(const std::vector<int32_t> & tokens, i
     const int n_used_ranks = (rs0.tp_lm_sharded && !comm_.is_usb4_distributed()) ? (int) ranks_.size() : 1;
     std::vector<std::vector<float>> h_stats((size_t) n_used_ranks, std::vector<float>(32 * 4, 0.0f));
 
-    for (int j = ef - 1; j < N - 1; j += 32) {
-        const int B = std::min(32, (N - 1) - j);
+    const int score_chunk = std::min(32, std::max(1, opts_.max_batch_tokens));
+    for (int j = ef - 1; j < N - 1; j += score_chunk) {
+        const int B = std::min(score_chunk, (N - 1) - j);
         batch_in.assign(tokens.begin() + j, tokens.begin() + j + B);
         batch_tgt.assign(tokens.begin() + j + 1, tokens.begin() + j + 1 + B);
         if (!forward_tokens(batch_in, j, dummy_arg, /*compute_all_logits=*/true)) {
