@@ -28,14 +28,19 @@ void ThinkLoopGuard::init(const ThinkGuardConfig & cfg, int max_new_tokens) {
         if (b >= 0) breaker_set_.insert(b);
     }
 
-    // Never perturb strict bit-exact parity test runs.
+    // Under ROCMFPX_EXACT_PARITY, never perturb logits with DRY or heuristic loop-breaks,
+    // while still honoring deterministic zero-perturbation think-budget / answer-tail exits.
     const char * ep = std::getenv("ROCMFPX_EXACT_PARITY");
     const bool exact_parity = (ep && std::atoi(ep) != 0);
+    if (exact_parity) {
+        cfg_.dry_multiplier  = 0.0f;
+        cfg_.loop_break_hits = 0;
+    }
 
     const bool has_dry    = (cfg_.dry_multiplier > 0.0f && cfg_.dry_base > 1.0f && cfg_.dry_allowed_length >= 1);
     const bool has_exit   = !cfg_.think_end_ids.empty() &&
                             (cfg_.loop_break_hits > 0 || cfg_.think_budget_tokens > 0 || cfg_.answer_tail_tokens > 0);
-    active_ = !exact_parity && cfg_.enabled && (has_dry || has_exit);
+    active_ = cfg_.enabled && (has_dry || has_exit);
 }
 
 bool ThinkLoopGuard::is_breaker(int32_t tok) const {
@@ -60,6 +65,7 @@ int ThinkLoopGuard::effective_tail_reserve() const {
 bool ThinkLoopGuard::suppress_recall() const {
     if (!active_ || !in_thinking_) return false;
     if (has_forced_token()) return true;
+    if (cfg_.dry_multiplier <= 0.0f && cfg_.loop_break_hits <= 0) return false;
     const int brake_len = std::max(3, std::min(4, cfg_.loop_min_span));
     if (severe_loop_hits_ > 0 || last_match_len_ >= brake_len) {
         ++stats_.recall_brakes;
@@ -232,7 +238,8 @@ void ThinkLoopGuard::observe_token(int32_t tok) {
 
     // Measure whether this newly emitted token continued a repeated span BEFORE appending it.
     int matched = 0;
-    if (in_thinking_ && gen_tokens_.size() > span_start_idx_ + 2 && !is_breaker(tok)) {
+    const bool need_scan = (cfg_.dry_multiplier > 0.0f || cfg_.loop_break_hits > 0);
+    if (need_scan && in_thinking_ && gen_tokens_.size() > span_start_idx_ + 2 && !is_breaker(tok)) {
         const size_t n = gen_tokens_.size();
         const size_t span_len = n - span_start_idx_;
         const size_t win_len  = (cfg_.dry_penalty_last_n > 0)
