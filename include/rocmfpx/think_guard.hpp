@@ -30,7 +30,7 @@ struct ThinkGuardConfig {
     bool  span_aware_think_only = true;  // True = apply DRY only inside <think>; false = all spans (reset on </think>)
     float dry_multiplier        = 0.8f;  // Escalating suffix-match penalty scale (0 disables DRY)
     float dry_base              = 1.75f; // Exponential base: mult * base^(match_len - allowed_len)
-    int   dry_allowed_length    = 2;     // Minimum repeated suffix length before applying DRY
+    int   dry_allowed_length    = 4;     // Minimum repeated suffix length before applying DRY (4 avoids penalizing short code/math idioms)
     int   dry_penalty_last_n    = 2048;  // Sliding window inside active span (0 = entire span)
     int   loop_break_hits       = 4;     // Severe repeating-span hits inside <think> before forcing clean exit
     int   loop_min_span         = 6;     // Suffix match length counted as a severe <think> cycle hit

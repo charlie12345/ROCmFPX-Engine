@@ -2536,14 +2536,17 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
     const bool is_packed_prefill = (bctx != nullptr && bctx->is_packed_prefill && bctx->n_segs > 0 && bctx->segs != nullptr);
 
     // Wave 4/5B/7E/8C: enforce 0-ULP bit-exact batch-invariant kernel dispatch when ROCMFPX_EXACT_PARITY is set
-    // or inside benchmark_concurrency() parity verification; otherwise unlock full-speed non-padded T=1..64 decode
-    // kernels and 318-TFLOPS FP8-WMMA prefill!
+    // or inside benchmark_concurrency() parity verification; when ROCMFPX_EXACT_PREFILL / --exact-prefill is set,
+    // enforce exact non-FP8 batch-invariant kernels ONLY during prefill while keeping full-speed decode!
     const bool exact_parity_env = (std::getenv("ROCMFPX_EXACT_PARITY") != nullptr);
+    const char * epf_env        = std::getenv("ROCMFPX_EXACT_PREFILL");
+    const bool exact_prefill_on = opts_.exact_prefill || (epf_env && std::atoi(epf_env) != 0);
     const bool force_bi         = (exact_parity_env || in_parity_bench_);
+    const bool force_bi_prefill = exact_prefill_on && (in_prefill_ || is_packed_prefill || is_paged_prefill);
     std::vector<bool> saved_bi((size_t) L, false);
     for (int r = 0; r < L; ++r) {
         saved_bi[(size_t) r] = ranks_[r].kctx.batch_invariant;
-        if (force_bi && (is_paged_decode || is_packed_prefill || is_paged_prefill)) {
+        if ((force_bi && (is_paged_decode || is_packed_prefill || is_paged_prefill)) || force_bi_prefill) {
             ranks_[r].kctx.batch_invariant = true;
         }
     }
@@ -3078,6 +3081,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
 
     // FAST PATH: Replay Full-Model Captured HIP Graph (1-GPU, 2-GPU Direct P2P, 2-Node Dual-USB4, OR Wave 4 Paged Decode B=1..64!)
     auto can_graph = [&]() -> bool {
+        if (force_bi_prefill) return false;
         if (use_paged_graph) return true;
         if (bctx != nullptr || do_prof || no_graphs_env || !opts_.use_hip_graphs || opts_.verbose || !moe_zero_sync_ok) return false;
         if (W != 1 && !use_p2p_ar && !use_usb4_ar) return false;
@@ -7485,7 +7489,10 @@ bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, R
     // Prefill
     const double t_pre0 = now_ms();
     std::vector<int32_t> first_arg;
-    if (!forward_tokens(prompt_ids, 0, first_arg, false)) return false;
+    {
+        struct PrefillGuard { bool & f; bool p; PrefillGuard(bool & r) : f(r), p(r) { f = true; } ~PrefillGuard() { f = p; } } pg(in_prefill_);
+        if (!forward_tokens(prompt_ids, 0, first_arg, false)) return false;
+    }
     const double t_pre1 = now_ms();
     out.prefill_ms    = t_pre1 - t_pre0;
     out.ttft_ms       = out.prefill_ms;
@@ -8477,6 +8484,7 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
         if (sess_slot >= 0) {
             std::vector<int32_t> pfx(prompt_ids.begin(), prompt_ids.begin() + prefix_ckpt_len);
             std::vector<int32_t> dummy_arg;
+            struct PrefillGuard { bool & f; bool p; PrefillGuard(bool & r) : f(r), p(r) { f = true; } ~PrefillGuard() { f = p; } } pg(in_prefill_);
             if (!forward_tokens(pfx, 0, dummy_arg, false, total_prompt_len)) return false;
             cur_pos_       = prefix_ckpt_len;
             cached_tokens_ = pfx;
@@ -8496,7 +8504,10 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
         while (next_mark < total_prompt_len - 512) {
             std::vector<int32_t> seg(prompt_ids.begin() + seg_pos, prompt_ids.begin() + next_mark);
             std::vector<int32_t> dummy_arg;
-            if (!forward_tokens(seg, seg_pos, dummy_arg, false, total_prompt_len)) return false;
+            {
+                struct PrefillGuard { bool & f; bool p; PrefillGuard(bool & r) : f(r), p(r) { f = true; } ~PrefillGuard() { f = p; } } pg(in_prefill_);
+                if (!forward_tokens(seg, seg_pos, dummy_arg, false, total_prompt_len)) return false;
+            }
             seg_pos = next_mark;
             cur_pos_ = seg_pos;
             std::vector<int32_t> pfx_ring(prompt_ids.begin(), prompt_ids.begin() + seg_pos);
@@ -8509,7 +8520,10 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
     }
 
     std::vector<int32_t> suffix(prompt_ids.begin() + seg_pos, prompt_ids.end());
-    if (!forward_tokens(suffix, seg_pos, first_arg, false, total_prompt_len)) return false;
+    {
+        struct PrefillGuard { bool & f; bool p; PrefillGuard(bool & r) : f(r), p(r) { f = true; } ~PrefillGuard() { f = p; } } pg(in_prefill_);
+        if (!forward_tokens(suffix, seg_pos, first_arg, false, total_prompt_len)) return false;
+    }
     const double t_pre1 = now_ms();
     out.prefill_ms    = t_pre1 - t_pre0;
     out.ttft_ms       = out.prefill_ms;
@@ -9204,7 +9218,10 @@ bool InferenceEngine::benchmark_throughput(int prompt_len, int gen_len, RunMetri
 
     const double tp0 = now_ms();
     std::vector<int32_t> first_arg;
-    if (!forward_tokens(prompt_ids, 0, first_arg, false)) return false;
+    {
+        struct PrefillGuard { bool & f; bool p; PrefillGuard(bool & r) : f(r), p(r) { f = true; } ~PrefillGuard() { f = p; } } pg(in_prefill_);
+        if (!forward_tokens(prompt_ids, 0, first_arg, false)) return false;
+    }
     const double tp1 = now_ms();
 
     out.prompt_tokens = prompt_len;

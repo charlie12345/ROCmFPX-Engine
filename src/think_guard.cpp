@@ -130,6 +130,7 @@ void ThinkLoopGuard::compute_dry_penalties(const int32_t * extra_toks,
 
     // Determine effective <think> state after tentative extra_toks (speculative verify lookahead).
     bool eff_in_think = in_thinking_;
+    bool eff_closed   = think_closed_once_;
     size_t eff_span_start = span_start_idx_;
     const size_t base_n = gen_tokens_.size();
     const int eff_extra = (extra_toks && extra_len > 0) ? extra_len : 0;
@@ -138,17 +139,25 @@ void ThinkLoopGuard::compute_dry_penalties(const int32_t * extra_toks,
     auto tok_at = [&](size_t idx) -> int32_t {
         return (idx < base_n) ? gen_tokens_[idx] : extra_toks[idx - base_n];
     };
+    auto suffix_matches_at = [&](size_t len, const std::vector<int32_t> & pat) -> bool {
+        if (pat.empty() || len < pat.size()) return false;
+        const size_t off = len - pat.size();
+        for (size_t j = 0; j < pat.size(); ++j) {
+            if (tok_at(off + j) != pat[j]) return false;
+        }
+        return true;
+    };
 
-    // Fast lookahead update for single-token think_start / think_end tags inside extra_toks.
+    // Exact lookahead update for single-token AND multi-token think_start / think_end tags inside extra_toks.
     if (eff_extra > 0) {
         for (int e = 0; e < eff_extra; ++e) {
-            const int32_t t = extra_toks[e];
             const size_t pos_after = base_n + (size_t) e + 1;
-            if (eff_in_think && cfg_.think_end_ids.size() == 1 && t == cfg_.think_end_ids[0]) {
-                eff_in_think = false;
+            if (eff_in_think && suffix_matches_at(pos_after, cfg_.think_end_ids)) {
+                eff_in_think   = false;
+                eff_closed     = true;
                 eff_span_start = pos_after;
-            } else if (!eff_in_think && !think_closed_once_ && cfg_.think_start_ids.size() == 1 && t == cfg_.think_start_ids[0]) {
-                eff_in_think = true;
+            } else if (!eff_in_think && !eff_closed && suffix_matches_at(pos_after, cfg_.think_start_ids)) {
+                eff_in_think   = true;
                 eff_span_start = pos_after;
             }
         }

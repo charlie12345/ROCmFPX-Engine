@@ -151,6 +151,7 @@ void print_usage() {
         "  -n <N>                Max tokens to generate (default 128)\n"
         "  --ctx <N>             Max sequence length (default 4096)\n"
         "  --batch <N>           Max prefill batch chunk size (default 2048, e.g. 4096 for 8K+)\n"
+        "  --exact-prefill       Use 0-ULP batch-invariant non-FP8 prefill while keeping full-speed decode\n"
         "  --bench <pp> <tg>     Run pure prefill/decode benchmark (prompt_len, gen_len)\n"
         "  --bench-concurrency <C_list> <pp> <tg>  Benchmark concurrent batching (e.g. 1,16,32,48,63 128 128)\n"
         "  --reps <N>            Repeat benchmark/generation N times and report median/stdev (default 1)\n"
@@ -169,7 +170,7 @@ void print_usage() {
         "  --think-loop-guard    Enable clean-room span-aware <think> DRY + Recall loop brake + answer-tail protection\n"
         "  --dry-multiplier <f>  DRY suffix-match penalty multiplier when guard enabled (default 0.8)\n"
         "  --dry-base <f>        DRY exponential base (default 1.75)\n"
-        "  --dry-allowed-length <N> Min repeated suffix tokens before DRY triggers (default 2)\n"
+        "  --dry-allowed-length <N> Min repeated suffix tokens before DRY triggers (default 4)\n"
         "  --think-budget <N>    Optional max tokens inside <think> before clean exit (default 0 = off)\n"
         "  --answer-tail <N>     Reserve final N tokens of max_tokens for final answer (default 256)\n"
     );
@@ -285,6 +286,8 @@ int main(int argc, char ** argv) {
             }
         }
         else if (a == "--batch" && need(1))           { opts.max_batch_tokens = std::atoi(argv[++i]); batch_explicit = true; }
+        else if (a == "--exact-prefill")              opts.exact_prefill = true;
+        else if (a == "--no-exact-prefill")           opts.exact_prefill = false;
         else if (a == "--server")                     run_server = true;
         else if (a == "--host" && need(1))            srv_opts.host = argv[++i];
         else if (a == "--port" && need(1))            srv_opts.port = std::atoi(argv[++i]);
@@ -340,6 +343,9 @@ int main(int argc, char ** argv) {
 
     if (const char * tlg = std::getenv("ROCMFPX_THINK_LOOP_GUARD"); tlg && std::atoi(tlg) != 0) {
         srv_opts.think_loop_guard = true;
+    }
+    if (const char * epf = std::getenv("ROCMFPX_EXACT_PREFILL"); epf && std::atoi(epf) != 0) {
+        opts.exact_prefill = true;
     }
 
     if (opts.model_path.empty()) {

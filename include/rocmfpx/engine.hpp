@@ -46,6 +46,7 @@ struct EngineOptions {
     KvCacheType      kv_type          = KvCacheType::F16;
     bool             kv_type_auto     = true;
     bool             use_hip_graphs   = true;
+    bool             exact_prefill    = false; // Use 0-ULP batch-invariant non-FP8 prefill while keeping full-speed decode
     bool             verbose          = false;
 };
 
@@ -912,6 +913,7 @@ private:
     uint32_t               p2p_epoch_             = 0;
     bool                   dist_has_draft_        = false;
     bool                   need_full_exact_logits_= false;
+    bool                   in_prefill_            = false;
     bool                   mtp_pause_defer_sync_  = false;
     int                    dist_force_usb4_fused_ = -1;
     double                 load_time_ms_          = 0.0;

@@ -20,7 +20,7 @@ struct ServerOptions {
     bool        think_loop_guard    = false;
     float       dry_multiplier      = 0.8f;
     float       dry_base            = 1.75f;
-    int         dry_allowed_length  = 2;
+    int         dry_allowed_length  = 4;
     int         think_budget_tokens = 0;
     int         answer_tail_tokens  = 256;
 };
