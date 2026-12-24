@@ -918,6 +918,18 @@ private:
     int                    dist_force_usb4_fused_ = -1;
     double                 load_time_ms_          = 0.0;
 
+    // Optional 512K+ per-neuron calibration Hessian collector (active only when ROCMFPX_IMATRIX_OUT is set)
+    std::string            calib_imatrix_out_;
+    double *               d_calib_gu_     = nullptr; // [NL * D]
+    double *               d_calib_dn_     = nullptr; // [NL * NE * FF]
+    uint64_t *             d_calib_dn_cnt_ = nullptr; // [NL * NE]
+    double *               d_calib_attn_   = nullptr; // [NL * D]
+    uint64_t               calib_tok_cnt_  = 0;
+    int                    calib_nl_       = 0;
+    int                    calib_ne_       = 0;
+    int                    calib_d_        = 0;
+    int                    calib_ff_       = 0;
+
     // Persistent zero-spawn multi-GPU dispatch pool (prevents MoE host sync from serializing GPUs in prefill!)
     std::vector<std::thread>             rank_workers_;
     std::mutex                           rank_mtx_;

@@ -37,6 +37,84 @@ InferenceEngine::~InferenceEngine() {
 }
 
 void InferenceEngine::unload() {
+    if (d_calib_gu_ != nullptr && !ranks_.empty()) {
+        (void) hipSetDevice(ranks_[0].device_id);
+        (void) hipDeviceSynchronize();
+        if (!calib_imatrix_out_.empty() && calib_tok_cnt_ > 0 && calib_nl_ > 0) {
+            const int NL = calib_nl_, NE = calib_ne_, D = calib_d_, FF = calib_ff_;
+            std::vector<double>   h_gu((size_t) NL * D, 0.0);
+            std::vector<double>   h_dn((size_t) NL * NE * FF, 0.0);
+            std::vector<uint64_t> h_cnt((size_t) NL * NE, 0);
+            std::vector<double>   h_at((size_t) NL * D, 0.0);
+            (void) hipMemcpy(h_gu.data(),  d_calib_gu_,     h_gu.size()  * sizeof(double),   hipMemcpyDeviceToHost);
+            (void) hipMemcpy(h_dn.data(),  d_calib_dn_,     h_dn.size()  * sizeof(double),   hipMemcpyDeviceToHost);
+            (void) hipMemcpy(h_cnt.data(), d_calib_dn_cnt_, h_cnt.size() * sizeof(uint64_t), hipMemcpyDeviceToHost);
+            (void) hipMemcpy(h_at.data(),  d_calib_attn_,   h_at.size()  * sizeof(double),   hipMemcpyDeviceToHost);
+
+            std::vector<float> gu_f((size_t) NL * D, 1.0f);
+            std::vector<float> dn_f((size_t) NL * NE * FF, 1.0f);
+            std::vector<float> at_f((size_t) NL * D, 1.0f);
+            uint64_t covered_exps = 0;
+            for (int il = 0; il < NL; ++il) {
+                for (int c = 0; c < D; ++c) {
+                    gu_f[(size_t) il * D + c] = (float) (h_gu[(size_t) il * D + c] / (double) calib_tok_cnt_);
+                    at_f[(size_t) il * D + c] = (float) (h_at[(size_t) il * D + c] / (double) calib_tok_cnt_);
+                }
+                std::vector<double> lay_avg((size_t) FF, 0.0);
+                uint64_t lay_tot = 0;
+                for (int e = 0; e < NE; ++e) {
+                    const uint64_t ce = h_cnt[(size_t) il * NE + e];
+                    if (ce > 0) {
+                        ++covered_exps;
+                        lay_tot += ce;
+                        const double * src = h_dn.data() + ((size_t) il * NE + e) * FF;
+                        float * dst = dn_f.data() + ((size_t) il * NE + e) * FF;
+                        for (int c = 0; c < FF; ++c) {
+                            dst[c] = (float) (src[c] / (double) ce);
+                            lay_avg[(size_t) c] += src[c];
+                        }
+                    }
+                }
+                if (lay_tot > 0) {
+                    for (int e = 0; e < NE; ++e) {
+                        if (h_cnt[(size_t) il * NE + e] == 0) {
+                            float * dst = dn_f.data() + ((size_t) il * NE + e) * FF;
+                            for (int c = 0; c < FF; ++c) dst[c] = (float) (lay_avg[(size_t) c] / (double) lay_tot);
+                        }
+                    }
+                }
+            }
+            if (FILE * f = std::fopen(calib_imatrix_out_.c_str(), "wb")) {
+                const char magic[8] = { 'F','P','X','I','0','0','0','1' };
+                const uint32_t hdr[4] = { (uint32_t) NL, (uint32_t) NE, (uint32_t) D, (uint32_t) FF };
+                (void) std::fwrite(magic, 1, 8, f);
+                (void) std::fwrite(hdr, 4, 4, f);
+                (void) std::fwrite(gu_f.data(), sizeof(float), gu_f.size(), f);
+                (void) std::fwrite(dn_f.data(), sizeof(float), dn_f.size(), f);
+                std::fclose(f);
+            }
+            const std::string meta_path = calib_imatrix_out_ + ".meta";
+            if (FILE * fm = std::fopen(meta_path.c_str(), "wb")) {
+                const char magic[8] = { 'F','P','X','M','0','0','0','1' };
+                const uint32_t hdr[4] = { (uint32_t) NL, (uint32_t) NE, (uint32_t) D, (uint32_t) FF };
+                (void) std::fwrite(magic, 1, 8, fm);
+                (void) std::fwrite(hdr, 4, 4, fm);
+                (void) std::fwrite(&calib_tok_cnt_, sizeof(uint64_t), 1, fm);
+                (void) std::fwrite(h_cnt.data(), sizeof(uint64_t), h_cnt.size(), fm);
+                (void) std::fwrite(at_f.data(), sizeof(float), at_f.size(), fm);
+                std::fclose(fm);
+            }
+            std::fprintf(stderr, "rocmfpx[calib]: Saved 512K+ per-neuron imatrix -> %s (+ .meta) | tokens=%llu | covered_experts=%llu/%d\n",
+                         calib_imatrix_out_.c_str(), (unsigned long long) calib_tok_cnt_,
+                         (unsigned long long) covered_exps, NL * NE);
+        }
+        if (d_calib_gu_)     { (void) hipFree(d_calib_gu_);     d_calib_gu_     = nullptr; }
+        if (d_calib_dn_)     { (void) hipFree(d_calib_dn_);     d_calib_dn_     = nullptr; }
+        if (d_calib_dn_cnt_) { (void) hipFree(d_calib_dn_cnt_); d_calib_dn_cnt_ = nullptr; }
+        if (d_calib_attn_)   { (void) hipFree(d_calib_attn_);   d_calib_attn_   = nullptr; }
+        calib_tok_cnt_ = 0;
+        calib_imatrix_out_.clear();
+    }
     unload_deepseek41();
     unload_nemochonk();
     ple_warm_stop_.store(true, std::memory_order_relaxed);
@@ -2362,6 +2440,35 @@ bool InferenceEngine::load(const EngineOptions & opts) {
         }
         start_batch_scheduler();
     }
+    if (const char * imo = std::getenv("ROCMFPX_IMATRIX_OUT"); imo && *imo && !ranks_.empty() && cfg.n_expert > 0 && cfg.n_ff_exp > 0) {
+        calib_imatrix_out_ = imo;
+        calib_nl_          = (int) cfg.n_layer;
+        calib_ne_          = (int) cfg.n_expert;
+        calib_d_           = (int) cfg.n_embd;
+        calib_ff_          = (int) cfg.n_ff_exp;
+        calib_tok_cnt_     = 0;
+        (void) hipSetDevice(ranks_[0].device_id);
+        const size_t gu_bytes  = (size_t) calib_nl_ * calib_d_ * sizeof(double);
+        const size_t dn_bytes  = (size_t) calib_nl_ * calib_ne_ * calib_ff_ * sizeof(double);
+        const size_t cnt_bytes = (size_t) calib_nl_ * calib_ne_ * sizeof(uint64_t);
+        if (hipMalloc(&d_calib_gu_, gu_bytes) == hipSuccess &&
+            hipMalloc(&d_calib_dn_, dn_bytes) == hipSuccess &&
+            hipMalloc(&d_calib_dn_cnt_, cnt_bytes) == hipSuccess &&
+            hipMalloc(&d_calib_attn_, gu_bytes) == hipSuccess) {
+            (void) hipMemset(d_calib_gu_,     0, gu_bytes);
+            (void) hipMemset(d_calib_dn_,     0, dn_bytes);
+            (void) hipMemset(d_calib_dn_cnt_, 0, cnt_bytes);
+            (void) hipMemset(d_calib_attn_,   0, gu_bytes);
+            std::fprintf(stderr, "rocmfpx[calib]: Per-neuron Hessian collector ACTIVE -> %s (%dL x %dE x D=%d FF=%d, %.1f MiB VRAM)\n",
+                         calib_imatrix_out_.c_str(), calib_nl_, calib_ne_, calib_d_, calib_ff_,
+                         (double) (2 * gu_bytes + dn_bytes + cnt_bytes) / (1024.0 * 1024.0));
+        } else {
+            if (d_calib_gu_)     { (void) hipFree(d_calib_gu_);     d_calib_gu_     = nullptr; }
+            if (d_calib_dn_)     { (void) hipFree(d_calib_dn_);     d_calib_dn_     = nullptr; }
+            if (d_calib_dn_cnt_) { (void) hipFree(d_calib_dn_cnt_); d_calib_dn_cnt_ = nullptr; }
+            if (d_calib_attn_)   { (void) hipFree(d_calib_attn_);   d_calib_attn_   = nullptr; }
+        }
+    }
     load_time_ms_ = now_ms() - t0;
     return true;
 }
@@ -3621,6 +3728,10 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 }
             }
 
+            if (d_calib_attn_ != nullptr && r == 0 && n_tokens >= 64 && (int) il < calib_nl_) {
+                launch_calib_accum_f32_sumsq(rs.d_norm, d_calib_attn_ + (size_t) il * calib_d_, n_tokens, calib_d_, streams[r]);
+                if (il == 0) calib_tok_cnt_ += (uint64_t) n_tokens;
+            }
             if (!is_recr && cfg.use_mla) {
                 // DeepSeek-V2/V3/R1 & Tencent HY4 Multi-Head Latent Attention (MLA + Gated MLA + Learnable Sink)
                 const int8_t * s_in = signs_for(rs, cfg.n_embd);
@@ -4691,6 +4802,12 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 bool moe_hc_partsq = false;
                 bool moe_def_red   = false;
                 const bool try_moe_hc = can_fuse_moe_hc_combine && !has_lat_moe;
+                const bool collect_moe_calib = (d_calib_gu_ != nullptr && r == 0 && n_tokens >= 128 && (int) il < calib_nl_ && !has_lat_moe);
+                if (collect_moe_calib) {
+                    rs.kctx.calib_gu_sumsq = d_calib_gu_     + (size_t) il * calib_d_;
+                    rs.kctx.calib_dn_sumsq = d_calib_dn_     + (size_t) il * calib_ne_ * calib_ff_;
+                    rs.kctx.calib_dn_cnt   = d_calib_dn_cnt_ + (size_t) il * calib_ne_;
+                }
                 const bool shexp_fused = launch_moe_ffn(
                     rs.kctx, lw.w_router, lw.w_gate_exps, lw.w_up_exps, lw.w_down_exps,
                     moe_in_ptr, moe_out_ptr, n_tokens, (int) cfg.n_expert, (int) cfg.n_expert_used,
@@ -4716,6 +4833,11 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     ffn_proj_is_bf16,
                     (can_defer_moe_p2p && !has_lat_moe) ? &moe_def_red : nullptr,
                     lw.w_router_bf16);
+                if (collect_moe_calib) {
+                    rs.kctx.calib_gu_sumsq = nullptr;
+                    rs.kctx.calib_dn_sumsq = nullptr;
+                    rs.kctx.calib_dn_cnt   = nullptr;
+                }
                 if (moe_def_red) moe_deferred_reduce_r[r] = 1;
                 if (moe_hc_partsq) {
                     ffn_combined_hc_r[r] = 1;
@@ -9316,6 +9438,10 @@ bool InferenceEngine::eval_perplexity(const std::string & path, int n_chunks, in
         return false;
     }
 
+    if (const char * cl_env = std::getenv("ROCMFPX_PPL_CHUNK_LEN"); cl_env && std::atoi(cl_env) >= 128) {
+        chunk_len = std::min(opts_.max_seq_len - 16, std::atoi(cl_env));
+    }
+
     std::vector<int32_t> tokens;
     const bool is_tok = (path.size() >= 4 && path.compare(path.size() - 4, 4, ".tok") == 0);
     if (is_tok) {
@@ -9343,6 +9469,7 @@ bool InferenceEngine::eval_perplexity(const std::string & path, int n_chunks, in
         tokens = gguf_.tokenizer().encode(text, false);
     }
 
+    const bool calib_only = (std::getenv("ROCMFPX_CALIB_ONLY") != nullptr);
     const int avail_chunks = (int) (tokens.size() / (size_t) chunk_len);
     const int use_chunks   = std::min(n_chunks, avail_chunks);
     if (use_chunks <= 0) {
@@ -9366,6 +9493,18 @@ bool InferenceEngine::eval_perplexity(const std::string & path, int n_chunks, in
     for (int c = 0; c < use_chunks; ++c) {
         reset_kv_cache();
         const int base = c * chunk_len;
+
+        if (calib_only) {
+            batch_in.assign(tokens.begin() + base, tokens.begin() + base + chunk_len);
+            if (!forward_tokens(batch_in, 0, dummy_arg, false)) return false;
+            count += chunk_len;
+            if (((c + 1) % 32 == 0) || (c + 1 == use_chunks)) {
+                const double el_s = (now_ms() - t0) / 1000.0;
+                std::fprintf(stderr, "[calib] %d/%d chunks | tokens=%d | elapsed=%.1fs | %.0f tok/s\n",
+                             c + 1, use_chunks, count, el_s, (el_s > 0.0 ? count / el_s : 0.0));
+            }
+            continue;
+        }
 
         // Prefill context prefix [0 .. half - 2]
         if (half > 1) {

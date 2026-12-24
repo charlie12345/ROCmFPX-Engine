@@ -24834,6 +24834,107 @@ void launch_fused_gate_up_silu(KernelContext & kctx,
     launch_mul_silu_f32(out_f32, scratch_up, out_f32, n_tokens * W_gate.ne[1], stream);
 }
 
+// =================================================================================================
+// 512K+ Token Per-Neuron Calibration Hessian Accumulators (zero overhead when calib_* == nullptr)
+// =================================================================================================
+__global__ void k_calib_accum_f32_sumsq(const float * __restrict__ X,
+                                        double * __restrict__ accum,
+                                        int64_t n_tokens,
+                                        int64_t D) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= D) return;
+    double s = 0.0;
+    for (int64_t t = 0; t < n_tokens; ++t) {
+        const double v = (double) X[t * D + c];
+        s += v * v;
+    }
+    accum[c] += s;
+}
+
+__global__ void k_calib_accum_moe_down_bf16(const uint16_t * __restrict__ h_bf16,
+                                            const int32_t * __restrict__ exp_offs,
+                                            double * __restrict__ accum_dn,
+                                            uint64_t * __restrict__ accum_cnt,
+                                            int n_experts,
+                                            int FF) {
+    const int e = (int) blockIdx.y;
+    const int c = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (e >= n_experts || c >= FF) return;
+    const int s  = exp_offs[e];
+    const int en = exp_offs[e + 1];
+    if (blockIdx.x == 0 && threadIdx.x == 0 && en > s) {
+        accum_cnt[e] += (uint64_t) (en - s);
+    }
+    if (en <= s) return;
+    double acc = 0.0;
+    for (int row = s; row < en; ++row) {
+        const uint32_t bits = ((uint32_t) h_bf16[(size_t) row * (size_t) FF + (size_t) c]) << 16;
+        const double v = (double) __uint_as_float(bits);
+        acc += v * v;
+    }
+    accum_dn[(size_t) e * (size_t) FF + (size_t) c] += acc;
+}
+
+__global__ void k_calib_accum_moe_down_q8(const int32_t * __restrict__ h_qs,
+                                          const float * __restrict__ h_d,
+                                          const int32_t * __restrict__ exp_offs,
+                                          double * __restrict__ accum_dn,
+                                          uint64_t * __restrict__ accum_cnt,
+                                          int n_experts,
+                                          int FF) {
+    const int e = (int) blockIdx.y;
+    const int c = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (e >= n_experts || c >= FF) return;
+    const int s  = exp_offs[e];
+    const int en = exp_offs[e + 1];
+    if (blockIdx.x == 0 && threadIdx.x == 0 && en > s) {
+        accum_cnt[e] += (uint64_t) (en - s);
+    }
+    if (en <= s) return;
+    const int nb_row = FF / 32;
+    const int w_idx  = c >> 2;
+    const int b_sh   = (c & 3) * 8;
+    const int blk    = c >> 5;
+    double acc = 0.0;
+    for (int row = s; row < en; ++row) {
+        const int32_t w = h_qs[(size_t) row * (size_t) (FF >> 2) + (size_t) w_idx];
+        const int8_t  q = (int8_t) ((w >> b_sh) & 0xFF);
+        const double  v = (double) q * (double) h_d[(size_t) row * (size_t) nb_row + (size_t) blk];
+        acc += v * v;
+    }
+    accum_dn[(size_t) e * (size_t) FF + (size_t) c] += acc;
+}
+
+__global__ void k_calib_accum_moe_down_f32(const float * __restrict__ h_f32,
+                                           const int32_t * __restrict__ exp_offs,
+                                           double * __restrict__ accum_dn,
+                                           uint64_t * __restrict__ accum_cnt,
+                                           int n_experts,
+                                           int FF) {
+    const int e = (int) blockIdx.y;
+    const int c = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (e >= n_experts || c >= FF) return;
+    const int s  = exp_offs[e];
+    const int en = exp_offs[e + 1];
+    if (blockIdx.x == 0 && threadIdx.x == 0 && en > s) {
+        accum_cnt[e] += (uint64_t) (en - s);
+    }
+    if (en <= s) return;
+    double acc = 0.0;
+    for (int row = s; row < en; ++row) {
+        const double v = (double) h_f32[(size_t) row * (size_t) FF + (size_t) c];
+        acc += v * v;
+    }
+    accum_dn[(size_t) e * (size_t) FF + (size_t) c] += acc;
+}
+
+void launch_calib_accum_f32_sumsq(const float * X_f32, double * accum,
+                                  int64_t n_tokens, int64_t D, hipStream_t stream) {
+    if (!X_f32 || !accum || n_tokens <= 0 || D <= 0) return;
+    hipLaunchKernelGGL(k_calib_accum_f32_sumsq, dim3((uint32_t) ((D + 255) / 256)), dim3(256u), 0, stream,
+                       X_f32, accum, n_tokens, D);
+}
+
 bool launch_moe_ffn(KernelContext & kctx,
                     const DeviceTensor & W_router,
                     const DeviceTensor & W_gate_exps,
@@ -24898,6 +24999,9 @@ bool launch_moe_ffn(KernelContext & kctx,
          (n_tokens == 1 && W_down_exps.type == TensorType::Q4_0_ROCMFP4_FAST));
 
     // 1. Router projection: reuse moe_inter_gate as router logits [n_tokens, n_experts]
+    if (kctx.calib_gu_sumsq != nullptr && X_f32 != nullptr && n_tokens > 0) {
+        launch_calib_accum_f32_sumsq(X_f32, kctx.calib_gu_sumsq, n_tokens, d_model, stream);
+    }
     float * router_logits = kctx.moe_inter_gate;
     const bool router_fused_topk =
         (!kctx.batch_invariant && t1_gpu_ok && n_tokens >= 1 && n_tokens <= 16 && !use_geglu && X_router == nullptr && w_router_shexp != nullptr &&
@@ -25723,6 +25827,13 @@ bool launch_moe_ffn(KernelContext & kctx,
                     h_bf16, d_ff_exp, d_model, n_expert_used, gate_exp_bytes);
             }
 
+            if (kctx.calib_dn_sumsq != nullptr && kctx.calib_dn_cnt != nullptr) {
+                hipLaunchKernelGGL(k_calib_accum_moe_down_bf16,
+                                   dim3((uint32_t) ((d_ff_exp + 255) / 256), (uint32_t) n_experts), dim3(256u), 0, stream,
+                                   h_bf16, kctx.moe_expert_offs, kctx.calib_dn_sumsq, kctx.calib_dn_cnt,
+                                   n_experts, (int) d_ff_exp);
+            }
+
             uint32_t * h_fp8 = (uint32_t *) kctx.moe_inter_up;
             float *    h_sc  = ((size_t) n_tokens + (size_t) n_entries <= kctx.q8_act_elems / 32)
                                    ? (kctx.q8_x_d + n_tokens)
@@ -25915,6 +26026,19 @@ bool launch_moe_ffn(KernelContext & kctx,
         }
 
         // 4. Optional Down-FWHT + Q8 quantize (SKIPPED completely when fused into Gate+Up!) -> Down INT8-WMMA!
+        if (kctx.calib_dn_sumsq != nullptr && kctx.calib_dn_cnt != nullptr) {
+            if (fuse_gu_q8) {
+                hipLaunchKernelGGL(k_calib_accum_moe_down_q8,
+                                   dim3((uint32_t) ((d_ff_exp + 255) / 256), (uint32_t) n_experts), dim3(256u), 0, stream,
+                                   h_qs_dn, h_d_dn, kctx.moe_expert_offs, kctx.calib_dn_sumsq, kctx.calib_dn_cnt,
+                                   n_experts, (int) d_ff_exp);
+            } else {
+                hipLaunchKernelGGL(k_calib_accum_moe_down_f32,
+                                   dim3((uint32_t) ((d_ff_exp + 255) / 256), (uint32_t) n_experts), dim3(256u), 0, stream,
+                                   kctx.moe_inter_gate, kctx.moe_expert_offs, kctx.calib_dn_sumsq, kctx.calib_dn_cnt,
+                                   n_experts, (int) d_ff_exp);
+            }
+        }
         if (!fuse_gu_q8) {
             const int8_t * s_dn = W_down_exps.hadamard_signs_dev ? W_down_exps.hadamard_signs_dev : hadamard_signs_down;
             if (W_down_exps.has_hadamard && (d_ff_exp % 256 == 0)) {

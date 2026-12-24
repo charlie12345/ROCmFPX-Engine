@@ -63,6 +63,10 @@ struct KernelContext {
     float *         d_splitk_buf      = nullptr; // [16 * 8192] zero-memset Split-K partial sums (512 KB in L3!)
     int32_t *       d_sync_ctr        = nullptr; // [4096] self-resetting zero-init device atomic barriers (HIP-Graph safe!)
     float *         d_hc_sumsq        = nullptr; // [16] zero-init HC channel sum-of-squares scratch (HIP-Graph safe!)
+    // Optional 512K+ per-neuron calibration Hessian accumulators (nullptr in normal inference -> zero overhead!)
+    double *        calib_gu_sumsq    = nullptr; // [D]    MoE gate/up input channel E[x^2] accumulator
+    double *        calib_dn_sumsq    = nullptr; // [E*FF] MoE down per-expert per-neuron E[h^2] accumulator
+    uint64_t *      calib_dn_cnt      = nullptr; // [E]    MoE per-expert routing token count
     float *         moe_gathered_x    = nullptr; // [max_tokens * max_k * d_model] (lazily allocated for fallback MoE)
     size_t          moe_gathered_bytes = 0;
     float *         moe_inter_gate    = nullptr; // [max_tokens * max_k * d_ff_exp]
@@ -825,5 +829,8 @@ void launch_ple_conv_commit_spec(const float * saved_ng, float * const * d_slot_
                                  const int32_t * d_commit_steps,
                                  int64_t C, int64_t S, int64_t hc_dim, int kern, int dil,
                                  hipStream_t stream);
+
+void launch_calib_accum_f32_sumsq(const float * X_f32, double * accum,
+                                  int64_t n_tokens, int64_t D, hipStream_t stream);
 
 } // namespace rocmfpx
