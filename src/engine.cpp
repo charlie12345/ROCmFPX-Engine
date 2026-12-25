@@ -7513,6 +7513,9 @@ bool InferenceEngine::draft_block_parallel(const std::vector<int32_t> & history,
         }
         return !out_tokens.empty();
     }
+    if (nc_ != nullptr) {
+        return has_nc_mtp() ? nc_mtp_draft(last_token, std::min(block_size, 3), out_tokens, out_probs) : false;
+    }
     if (!has_mtp() || block_size <= 0) {
         for (int n = 3; n >= 1; --n) {
             out_tokens = SpeculativeEngine::ngram_suffix_search(history, last_token, n, block_size);

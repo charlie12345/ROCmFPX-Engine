@@ -111,6 +111,7 @@ __device__ __forceinline__ void qg_warp_bitonic_merge32_pair(float & ae, uint32_
 // 1-Warp (32-lane) = 1 Block of 256 weights, B=32 Beam Viterbi with optional Hessian/imatrix weighting!
 // - KB == 1: Q1_5_ROCMFPX (1.625 bpw, 13 u32/256, 2D vector trellis: 128 pairs x 3-bit sym, top-4/lane -> exact top-32/128!)
 // - KB == 2: Q2_T_ROCMFPX (2.125 bpw, 17 u32/256, 1D scalar trellis: 256 steps x 2-bit sym, top-2/lane -> exact top-32/64!)
+// - KB == 3: Q3_T_ROCMFPX (3.125 bpw, 25 u32/256, 1D scalar trellis: 256 steps x 3-bit sym, top-4/lane -> exact top-32/128!)
 // 100% pure-register DPP + Batcher bitonic selection, ZERO inner barriers, 0 B private register spills!
 template <uint32_t KB, bool SRC_IS_BF16>
 __global__ void k_gpu_viterbi_trellis(const void * __restrict__ src_weights,
@@ -123,12 +124,12 @@ __global__ void k_gpu_viterbi_trellis(const void * __restrict__ src_weights,
     const int64_t blk_id = (int64_t) blockIdx.x;
     if (blk_id >= n_blocks_total) return;
 
-    constexpr uint32_t NW       = (KB == 1u) ? 13u : 17u;
+    constexpr uint32_t NW       = (KB == 1u) ? 13u : (1u + 8u * KB);
     constexpr int      N_STEPS  = (KB == 1u) ? 128 : 256;
-    constexpr uint32_t SHIFT_B  = (KB == 1u) ? 3u  : 2u;
-    constexpr uint32_t SHIFT_IN = 14u - SHIFT_B; // 11 for KB=1, 12 for KB=2
-    constexpr uint32_t PRE_STEP = (KB == 1u) ? 64u : 128u;
-    constexpr float    ALPHA    = (KB == 1u) ? 1.00f : 1.12f;
+    constexpr uint32_t SHIFT_B  = (KB == 1u) ? 3u  : KB;
+    constexpr uint32_t SHIFT_IN = 14u - SHIFT_B; // 11 for KB=1/3, 12 for KB=2
+    constexpr uint32_t PRE_STEP = (SHIFT_B == 3u) ? 64u : 128u;
+    constexpr float    ALPHA    = (KB == 1u) ? 1.00f : ((KB == 2u) ? 1.12f : 1.15f);
 
     const int lane = (int) threadIdx.x; // 0..31
 
@@ -229,6 +230,16 @@ __global__ void k_gpu_viterbi_trellis(const void * __restrict__ src_weights,
             const float e  = im0 * e0 * e0 + im1 * e1 * e1;
             if (e < cur_err) { cur_err = e; cur_st = (uint16_t) st; best_s0 = (uint8_t) sym; }
         }
+    } else if constexpr (KB == 3u) {
+        const float t0  = load_x(0) * inv_d;
+        const float im0 = s_im[0];
+#pragma unroll
+        for (uint32_t sym = 0; sym < 8u; ++sym) {
+            const uint32_t st = pre0 | (sym << 11);
+            const float e0 = t0 - (float) qg_trellis_i8(st, TRELLIS_MUL_LO, TRELLIS_MUL_HI);
+            const float e  = im0 * e0 * e0;
+            if (e < cur_err) { cur_err = e; cur_st = (uint16_t) st; best_s0 = (uint8_t) sym; }
+        }
     } else {
         const float t0  = load_x(0) * inv_d;
         const float im0 = s_im[0];
@@ -261,6 +272,43 @@ __global__ void k_gpu_viterbi_trellis(const void * __restrict__ src_weights,
                 const float e0 = t0 - (float) qg_trellis_i8(st, TRELLIS_MUL_LO, TRELLIS_MUL_HI);
                 const float e1 = t1 - (float) qg_trellis_i8(st, TRELLIS_MUL2_LO, TRELLIS_MUL2_HI);
                 const float e  = cur_err + im0 * e0 * e0 + im1 * e1 * e1;
+                const uint32_t p = st | p_bits_hi | (sym << 16);
+                if (e < b1_e) {
+                    b4_e = b3_e; b4_p = b3_p;
+                    b3_e = b2_e; b3_p = b2_p;
+                    b2_e = b1_e; b2_p = b1_p;
+                    b1_e = e;    b1_p = p;
+                } else if (e < b2_e) {
+                    b4_e = b3_e; b4_p = b3_p;
+                    b3_e = b2_e; b3_p = b2_p;
+                    b2_e = e;    b2_p = p;
+                } else if (e < b3_e) {
+                    b4_e = b3_e; b4_p = b3_p;
+                    b3_e = e;    b3_p = p;
+                } else if (e < b4_e) {
+                    b4_e = e;    b4_p = p;
+                }
+            }
+            qg_warp_bitonic_sort32_pair(b1_e, b1_p, b2_e, b2_p, lane);
+            if (b2_e < b1_e) { b1_e = b2_e; b1_p = b2_p; }
+            qg_warp_bitonic_sort32_pair(b3_e, b3_p, b4_e, b4_p, lane);
+            if (b4_e < b3_e) { b3_e = b4_e; b3_p = b4_p; }
+            qg_warp_bitonic_merge32_pair(b1_e, b1_p, b3_e, b3_p, lane);
+            if (b3_e < b1_e) { b1_e = b3_e; b1_p = b3_p; }
+
+            cur_err       = b1_e;
+            cur_st        = (uint16_t) (b1_p & 0xFFFFu);
+            s_bt[j][lane] = (uint8_t) ((b1_p >> 16) & 0xFFu);
+        } else if constexpr (KB == 3u) {
+            const float t0  = load_x(j) * inv_d;
+            const float im0 = s_im[j];
+            float    b1_e = 1e30f, b2_e = 1e30f, b3_e = 1e30f, b4_e = 1e30f;
+            uint32_t b1_p = 0u,    b2_p = 0u,    b3_p = 0u,    b4_p = 0u;
+#pragma unroll
+            for (uint32_t sym = 0; sym < 8u; ++sym) {
+                const uint32_t st = sh | (sym << 11);
+                const float e0 = t0 - (float) qg_trellis_i8(st, TRELLIS_MUL_LO, TRELLIS_MUL_HI);
+                const float e  = cur_err + im0 * e0 * e0;
                 const uint32_t p = st | p_bits_hi | (sym << 16);
                 if (e < b1_e) {
                     b4_e = b3_e; b4_p = b3_p;
@@ -364,7 +412,7 @@ __global__ void k_gpu_viterbi_trellis(const void * __restrict__ src_weights,
         }
 
         const uint32_t pre_mask = (1u << SHIFT_IN) - 1u;
-        const uint32_t pre_sh   = (KB == 1u) ? 21u : 20u;
+        const uint32_t pre_sh   = (SHIFT_B == 3u) ? 21u : 20u;
         out_w[0] = (uint32_t) dh | (((uint32_t) best_init_pre & pre_mask) << pre_sh);
         for (uint32_t w = 1u; w < NW; ++w) out_w[w] = 0u;
         for (uint32_t j = 0; j < (uint32_t) N_STEPS; ++j) {
@@ -464,7 +512,7 @@ bool gpu_quantize_trellis_rows(int device_id,
                                bool do_preswizzle,
                                const float * h_col_imp,
                                int64_t imp_plane_rows) {
-    if (dst_type != TensorType::Q1_5_ROCMFPX && dst_type != TensorType::Q2_T_ROCMFPX) return false;
+    if (dst_type != TensorType::Q1_5_ROCMFPX && dst_type != TensorType::Q2_T_ROCMFPX && dst_type != TensorType::Q3_T_ROCMFPX) return false;
     if (src_type != TensorType::MXFP4 && src_type != TensorType::BF16 && src_type != TensorType::F32) return false;
     if (n_rows <= 0 || K <= 0 || (K % 256 != 0)) return false;
     if (do_preswizzle && (n_rows % 16 != 0)) return false;
@@ -514,6 +562,9 @@ bool gpu_quantize_trellis_rows(int device_id,
         if (dst_type == TensorType::Q1_5_ROCMFPX) {
             if (is_bf16) hipLaunchKernelGGL((k_gpu_viterbi_trellis<1u, true>),  dim3((uint32_t) n_blks), dim3(32), 0, g_ws.st, viterbi_src, g_ws.d_raw, d_im_ptr, n_blks, nb_k, r0, imp_plane_rows);
             else         hipLaunchKernelGGL((k_gpu_viterbi_trellis<1u, false>), dim3((uint32_t) n_blks), dim3(32), 0, g_ws.st, viterbi_src, g_ws.d_raw, d_im_ptr, n_blks, nb_k, r0, imp_plane_rows);
+        } else if (dst_type == TensorType::Q3_T_ROCMFPX) {
+            if (is_bf16) hipLaunchKernelGGL((k_gpu_viterbi_trellis<3u, true>),  dim3((uint32_t) n_blks), dim3(32), 0, g_ws.st, viterbi_src, g_ws.d_raw, d_im_ptr, n_blks, nb_k, r0, imp_plane_rows);
+            else         hipLaunchKernelGGL((k_gpu_viterbi_trellis<3u, false>), dim3((uint32_t) n_blks), dim3(32), 0, g_ws.st, viterbi_src, g_ws.d_raw, d_im_ptr, n_blks, nb_k, r0, imp_plane_rows);
         } else {
             if (is_bf16) hipLaunchKernelGGL((k_gpu_viterbi_trellis<2u, true>),  dim3((uint32_t) n_blks), dim3(32), 0, g_ws.st, viterbi_src, g_ws.d_raw, d_im_ptr, n_blks, nb_k, r0, imp_plane_rows);
             else         hipLaunchKernelGGL((k_gpu_viterbi_trellis<2u, false>), dim3((uint32_t) n_blks), dim3(32), 0, g_ws.st, viterbi_src, g_ws.d_raw, d_im_ptr, n_blks, nb_k, r0, imp_plane_rows);

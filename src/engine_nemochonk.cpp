@@ -32,43 +32,136 @@ static int nc_cur_dev() {
     return d;
 }
 
-// Upload a full tensor from GgufFile into GPU VRAM (preserving type & layout).
+static void nc_maybe_load_scales(MemoryManager & mem, const GgufFile & gguf, int rank,
+                                 const std::string & weight_name, DeviceTensor & out) {
+    if (weight_name.size() <= 7 || weight_name.compare(weight_name.size() - 7, 7, ".weight") != 0) return;
+    const std::string sname = weight_name.substr(0, weight_name.size() - 7) + ".scale";
+    const auto * sti = gguf.find_tensor(sname);
+    if (!sti || sti->type != TensorType::F32 || sti->nbytes == 0) return;
+    if (sti->nbytes == sizeof(float)) {
+        float sc = 1.0f;
+        const void * mp = gguf.mapped_ptr(*sti);
+        if (mp) std::memcpy(&sc, mp, sizeof(float));
+        else (void) gguf.read_tensor_slice(*sti, 0, &sc, sizeof(float));
+        out.tensor_scale = sc;
+        return;
+    }
+    void * sdev = mem.alloc_vram(rank, sti->nbytes);
+    if (!sdev) return;
+    const void * mp = gguf.mapped_ptr(*sti);
+    if (mp) {
+        (void) hipMemcpy(sdev, mp, sti->nbytes, hipMemcpyHostToDevice);
+    } else {
+        std::vector<uint8_t> tmp(sti->nbytes);
+        if (gguf.read_tensor_slice(*sti, 0, tmp.data(), sti->nbytes)) {
+            (void) hipMemcpy(sdev, tmp.data(), sti->nbytes, hipMemcpyHostToDevice);
+        }
+    }
+    out.expert_scales_dev = (const float *) sdev;
+}
+
+static void * nc_alloc_weight_buf(MemoryManager & mem, int rank, size_t nbytes,
+                                  bool allow_host_spill, size_t vram_reserve_bytes,
+                                  MemoryTier & out_tier,
+                                  size_t * host_spill_used_out = nullptr) {
+    constexpr size_t MAX_SAFE_HOST_SPILL = 4ull << 30; // Cap zero-copy pinned spill at 4 GiB (amdgpu SVM safety)
+    bool use_vram = true;
+    if (allow_host_spill) {
+        size_t free_b = 0, total_b = 0;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
+            if (free_b < nbytes + vram_reserve_bytes) use_vram = false;
+        }
+    }
+    if (use_vram) {
+        void * dev = mem.alloc_vram(rank, nbytes);
+        if (dev) {
+            out_tier = MemoryTier::VRAM;
+            return dev;
+        }
+        if (!allow_host_spill) return nullptr;
+    }
+    if (host_spill_used_out && (*host_spill_used_out + nbytes > MAX_SAFE_HOST_SPILL)) {
+        std::fprintf(stderr,
+                     "rocmfpx[nc]: refusing >4.0 GiB host-RAM spill (%.2f GiB requested) to protect amdgpu driver; "
+                     "use a <=29 GiB quant (e.g. FPX-2.75) or TP=2.\n",
+                     (double) (*host_spill_used_out + nbytes) / (1024.0 * 1024.0 * 1024.0));
+        return nullptr;
+    }
+    void * hptr = mem.alloc_pinned(nbytes);
+    if (!hptr) return nullptr;
+    if (host_spill_used_out) *host_spill_used_out += nbytes;
+    void * dptr = nullptr;
+    if (hipHostGetDevicePointer(&dptr, hptr, 0) == hipSuccess && dptr) {
+        out_tier = MemoryTier::HOST_RAM;
+        return dptr;
+    }
+    out_tier = MemoryTier::HOST_RAM;
+    return hptr;
+}
+
+// Upload a full tensor from GgufFile into GPU VRAM (or bounded <=4 GiB pinned Host RAM if allow_host_spill).
 bool nc_upload_full(MemoryManager & mem, const GgufFile & gguf, int rank, const std::string & name,
-                    DeviceTensor & out, bool required = true) {
+                    DeviceTensor & out, bool required = true,
+                    bool allow_host_spill = false, size_t vram_reserve_bytes = 0,
+                    size_t * host_spill_used_out = nullptr) {
     const auto * ti = gguf.find_tensor(name);
     if (!ti) {
         if (required) std::fprintf(stderr, "rocmfpx[nc]: missing tensor '%s'\n", name.c_str());
         return !required;
     }
-    void * dev = mem.alloc_vram(rank, ti->nbytes);
+    MemoryTier tier = MemoryTier::VRAM;
+    void * dev = nc_alloc_weight_buf(mem, rank, ti->nbytes, allow_host_spill, vram_reserve_bytes, tier, host_spill_used_out);
     if (!dev) return false;
     const void * mp = gguf.mapped_ptr(*ti);
     hipError_t err = hipSuccess;
-    if (mp) {
-        err = hipMemcpy(dev, mp, ti->nbytes, hipMemcpyHostToDevice);
+    if (tier == MemoryTier::HOST_RAM) {
+        if (mp) {
+            std::memcpy(dev, mp, ti->nbytes);
+#ifndef _WIN32
+            const uintptr_t p0 = reinterpret_cast<uintptr_t>(mp) & ~uintptr_t(4095);
+            const size_t len   = (reinterpret_cast<uintptr_t>(mp) + ti->nbytes) - p0;
+            (void) madvise(reinterpret_cast<void *>(p0), len, MADV_DONTNEED);
+#endif
+        } else {
+            if (!gguf.read_tensor_slice(*ti, 0, dev, ti->nbytes)) return false;
+        }
     } else {
-        std::vector<uint8_t> tmp(ti->nbytes);
-        if (!gguf.read_tensor_slice(*ti, 0, tmp.data(), ti->nbytes)) return false;
-        err = hipMemcpy(dev, tmp.data(), ti->nbytes, hipMemcpyHostToDevice);
+        if (mp) {
+            err = hipMemcpy(dev, mp, ti->nbytes, hipMemcpyHostToDevice);
+#ifndef _WIN32
+            if (ti->nbytes >= (64ull << 20)) {
+                const uintptr_t p0 = reinterpret_cast<uintptr_t>(mp) & ~uintptr_t(4095);
+                const size_t len   = (reinterpret_cast<uintptr_t>(mp) + ti->nbytes) - p0;
+                (void) madvise(reinterpret_cast<void *>(p0), len, MADV_DONTNEED);
+            }
+#endif
+        } else {
+            std::vector<uint8_t> tmp(ti->nbytes);
+            if (!gguf.read_tensor_slice(*ti, 0, tmp.data(), ti->nbytes)) return false;
+            err = hipMemcpy(dev, tmp.data(), ti->nbytes, hipMemcpyHostToDevice);
+        }
     }
     if (err != hipSuccess) return false;
     out.ptr       = dev;
     out.type      = ti->type;
     out.layout    = ti->is_preswizzled ? WeightLayout::AMD_TILE16_SWIZ : WeightLayout::GGUF_ROW_MAJOR;
-    out.tier      = MemoryTier::VRAM;
+    out.tier      = tier;
     out.device_id = nc_cur_dev();
     for (int d = 0; d < 4; ++d) out.ne[d] = ti->ne[d];
     out.nbytes    = ti->nbytes;
+    nc_maybe_load_scales(mem, gguf, rank, name, out);
     return true;
 }
 
 // Column-parallel shard (splits M = ne[1] across tp_size ranks; exact tile-16 slice when preswizzled).
 // Supports both 2D [K, M] and 3D [K, M, E] tensors!
 bool nc_upload_col_shard(MemoryManager & mem, const GgufFile & gguf, int rank,
-                         const std::string & name, int tp_rank, int tp_size, DeviceTensor & out) {
+                         const std::string & name, int tp_rank, int tp_size, DeviceTensor & out,
+                         bool allow_host_spill = false, size_t vram_reserve_bytes = 0,
+                         size_t * host_spill_used_out = nullptr) {
     const auto * ti = gguf.find_tensor(name);
     if (!ti) { std::fprintf(stderr, "rocmfpx[nc]: missing tensor '%s'\n", name.c_str()); return false; }
-    if (tp_size <= 1) return nc_upload_full(mem, gguf, rank, name, out, true);
+    if (tp_size <= 1) return nc_upload_full(mem, gguf, rank, name, out, true, allow_host_spill, vram_reserve_bytes, host_spill_used_out);
 
     const int64_t K      = ti->ne[0];
     const int64_t M_full = ti->ne[1];
@@ -131,15 +224,18 @@ bool nc_upload_col_shard(MemoryManager & mem, const GgufFile & gguf, int rank,
     out.ne[2]     = ti->ne[2];
     out.ne[3]     = ti->ne[3];
     out.nbytes    = total_loc_b;
+    nc_maybe_load_scales(mem, gguf, rank, name, out);
     return true;
 }
 
 // Row-parallel shard (splits K = ne[0] across tp_size ranks; handles both AMD_TILE16_SWIZ and row-major, 2D & 3D!).
 bool nc_upload_row_shard(MemoryManager & mem, const GgufFile & gguf, int rank,
-                         const std::string & name, int tp_rank, int tp_size, DeviceTensor & out) {
+                         const std::string & name, int tp_rank, int tp_size, DeviceTensor & out,
+                         bool allow_host_spill = false, size_t vram_reserve_bytes = 0,
+                         size_t * host_spill_used_out = nullptr) {
     const auto * ti = gguf.find_tensor(name);
     if (!ti) { std::fprintf(stderr, "rocmfpx[nc]: missing tensor '%s'\n", name.c_str()); return false; }
-    if (tp_size <= 1) return nc_upload_full(mem, gguf, rank, name, out, true);
+    if (tp_size <= 1) return nc_upload_full(mem, gguf, rank, name, out, true, allow_host_spill, vram_reserve_bytes, host_spill_used_out);
 
     const auto tr = get_type_traits(ti->type);
     const int64_t K_full = ti->ne[0];
@@ -217,6 +313,7 @@ bool nc_upload_row_shard(MemoryManager & mem, const GgufFile & gguf, int rank,
     out.ne[2]     = ti->ne[2];
     out.ne[3]     = ti->ne[3];
     out.nbytes    = total_loc_b;
+    nc_maybe_load_scales(mem, gguf, rank, name, out);
     return true;
 }
 
@@ -685,16 +782,14 @@ bool InferenceEngine::load_nemochonk() {
                     !nc_upload_full(mem_, gguf_, r, bp + "moe_lat_norm.weight", bl.moe_lat_norm) ||
                     !nc_upload_row_shard(mem_, gguf_, r, bp + "moe_up_proj.weight", r, L, bl.moe_up_proj) ||
                     !nc_upload_col_shard(mem_, gguf_, r, bp + "shexp_w1.weight", r, L, bl.shexp_w1) ||
-                    !nc_upload_row_shard(mem_, gguf_, r, bp + "shexp_w2.weight", r, L, bl.shexp_w2) ||
-                    !nc_upload_col_shard(mem_, gguf_, r, bp + "moe_w1_exps.weight", r, L, bl.moe_w1_exps) ||
-                    !nc_upload_row_shard(mem_, gguf_, r, bp + "moe_w2_exps.weight", r, L, bl.moe_w2_exps)) {
+                    !nc_upload_row_shard(mem_, gguf_, r, bp + "shexp_w2.weight", r, L, bl.shexp_w2)) {
                     load_ok = false; break;
                 }
             }
         }
         if (!load_ok) break;
 
-        // Built-in MTP layer
+        // Built-in MTP layer (non-MoE weights first; MoE experts uploaded after scratch/KV so trunk stays 100% VRAM!)
         if (has_mtp_tensors) {
             auto & m = nr.mtp;
             m.enabled = true;
@@ -724,9 +819,7 @@ bool InferenceEngine::load_nemochonk() {
                 !nc_upload_full(mem_, gguf_, r, "mtp.moe_lat_norm.weight",  m.moe_lat_norm) ||
                 !nc_upload_row_shard(mem_, gguf_, r, "mtp.moe_up_proj.weight", r, L, m.moe_up_proj) ||
                 !nc_upload_col_shard(mem_, gguf_, r, "mtp.shexp_w1.weight",    r, L, m.shexp_w1) ||
-                !nc_upload_row_shard(mem_, gguf_, r, "mtp.shexp_w2.weight",    r, L, m.shexp_w2) ||
-                !nc_upload_col_shard(mem_, gguf_, r, "mtp.moe_w1_exps.weight", r, L, m.moe_w1_exps) ||
-                !nc_upload_row_shard(mem_, gguf_, r, "mtp.moe_w2_exps.weight", r, L, m.moe_w2_exps)) {
+                !nc_upload_row_shard(mem_, gguf_, r, "mtp.shexp_w2.weight",    r, L, m.shexp_w2)) {
                 load_ok = false; break;
             }
             m.kv_k_f16  = (uint16_t *) mem_.alloc_vram(r, (size_t) max_seq * dsa_hd * sizeof(uint16_t));
@@ -803,6 +896,51 @@ bool InferenceEngine::load_nemochonk() {
             if (hipExtMallocWithFlags((void **) &nr.d_p2p_sig, 2048 * sizeof(uint32_t), hipDeviceMallocUncached) == hipSuccess) {
                 (void) hipMemset(nr.d_p2p_sig, 0, 2048 * sizeof(uint32_t));
             }
+        }
+
+        // Upload 3D MoE expert tensors LAST so all trunk/KV/scratch stay 100% VRAM-resident;
+        // on 1x 32GB GPU, small overflow (<=4 GiB) safely uses pinned Host RAM (never hipHostRegister!).
+        const size_t vram_reserve = (want_dflash2 ? (2200ull << 20) : (600ull << 20));
+        const bool allow_spill    = (L == 1);
+        size_t host_spill_used = 0;
+        int n_moe_vram = 0, n_moe_ram = 0, n_mxfp4 = 0, n_e8 = 0, n_u4 = 0, n_q2t = 0, n_q3t = 0;
+        size_t b_moe_vram = 0, b_moe_ram = 0;
+        auto tally_moe = [&](const DeviceTensor & dt) {
+            if (dt.tier == MemoryTier::VRAM) { ++n_moe_vram; b_moe_vram += dt.nbytes; }
+            else                             { ++n_moe_ram;  b_moe_ram  += dt.nbytes; }
+            if (dt.type == TensorType::MXFP4)             ++n_mxfp4;
+            else if (dt.type == TensorType::Q2_0_ROCME8)  ++n_e8;
+            else if (dt.type == TensorType::Q4_16_UNIQ)   ++n_u4;
+            else if (dt.type == TensorType::Q2_T_ROCMFPX) ++n_q2t;
+            else if (dt.type == TensorType::Q3_T_ROCMFPX) ++n_q3t;
+        };
+        for (int il = 0; il < (int) cfg.n_layer; ++il) {
+            auto & bl = nr.blocks[il];
+            if (bl.ffn != 2) continue;
+            const std::string bp = "blk." + std::to_string(il) + ".";
+            if (!nc_upload_col_shard(mem_, gguf_, r, bp + "moe_w1_exps.weight", r, L, bl.moe_w1_exps, allow_spill, vram_reserve, &host_spill_used) ||
+                !nc_upload_row_shard(mem_, gguf_, r, bp + "moe_w2_exps.weight", r, L, bl.moe_w2_exps, allow_spill, vram_reserve, &host_spill_used)) {
+                load_ok = false; break;
+            }
+            tally_moe(bl.moe_w1_exps);
+            tally_moe(bl.moe_w2_exps);
+        }
+        if (!load_ok) break;
+        if (has_mtp_tensors) {
+            auto & m = nr.mtp;
+            if (!nc_upload_col_shard(mem_, gguf_, r, "mtp.moe_w1_exps.weight", r, L, m.moe_w1_exps, allow_spill, vram_reserve, &host_spill_used) ||
+                !nc_upload_row_shard(mem_, gguf_, r, "mtp.moe_w2_exps.weight", r, L, m.moe_w2_exps, allow_spill, vram_reserve, &host_spill_used)) {
+                load_ok = false; break;
+            }
+            tally_moe(m.moe_w1_exps);
+            tally_moe(m.moe_w2_exps);
+        }
+        if (r == 0) {
+            std::fprintf(stderr,
+                         "rocmfpx[nc]: MoE placement: %d tensors VRAM (%.2f GiB), %d tensors Pinned RAM (%.2f GiB) | MXFP4=%d Q2_T=%d Q3_T=%d Q2_E8=%d Q4_UNIQ=%d\n",
+                         n_moe_vram, (double) b_moe_vram / (1024.0 * 1024.0 * 1024.0),
+                         n_moe_ram,  (double) b_moe_ram  / (1024.0 * 1024.0 * 1024.0),
+                         n_mxfp4, n_q2t, n_q3t, n_e8, n_u4);
         }
     }
 

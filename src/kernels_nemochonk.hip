@@ -44,6 +44,38 @@ __device__ __forceinline__ float nc_e8m0_half_to_f32(uint8_t e) {
     return __uint_as_float(bits);
 }
 
+__device__ __forceinline__ float nc_ue4m3_to_f32(uint8_t x) {
+    const uint32_t u = x < 0x7Fu ? (uint32_t) x : 0u;
+    const bool sub = u < 8u;
+    const uint32_t bits = (u << 20) + ((sub ? 120u : 119u) << 23);
+    const float f = __uint_as_float(bits);
+    return sub ? (f - (1.0f / 128.0f)) : f;
+}
+
+__device__ __constant__ uint64_t k_nc_rocme8_tbl[256] = ROCME8_TABLE_U64_INIT;
+
+__device__ __forceinline__ int2 nc_rocme8_apply_signs(uint64_t m8, uint8_t signs) {
+    const uint32_t lo     = (uint32_t) (m8 & 0xFFFFFFFFu);
+    const uint32_t hi     = (uint32_t) (m8 >> 32);
+    const uint32_t s_lo   = signs & 0x0Fu;
+    const uint32_t s_hi   = signs >> 4;
+    const uint32_t add_lo = __umul24(s_lo, 0x00204081u) & 0x01010101u;
+    const uint32_t add_hi = __umul24(s_hi, 0x00204081u) & 0x01010101u;
+    const uint32_t msk_lo = (add_lo << 8) - add_lo;
+    const uint32_t msk_hi = (add_hi << 8) - add_hi;
+    return make_int2((int32_t) ((lo ^ msk_lo) + add_lo),
+                     (int32_t) ((hi ^ msk_hi) + add_hi));
+}
+
+__device__ __forceinline__ int2 nc_unpack_i4_nibbles(uint32_t q4) {
+    const uint32_t even = q4 & 0x0F0F0F0Fu;
+    const uint32_t odd  = (q4 >> 4) & 0x0F0F0F0Fu;
+    const uint32_t se   = even & 0x08080808u;
+    const uint32_t so   = odd  & 0x08080808u;
+    return make_int2((int) (even | (((se << 4) - se) << 1)),
+                     (int) (odd  | (((so << 4) - so) << 1)));
+}
+
 __device__ __forceinline__ int nc_sdot4(int a, int b, int c) {
 #if defined(__gfx1200__) || defined(__gfx1201__) || \
     defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
@@ -99,6 +131,128 @@ __device__ __forceinline__ float nc_dot_mxfp4_swiz(const uint8_t * blk, int r,
     acc = nc_sdot4(nc_mxfp4_lut4_pack(q2 >> 4),   x_qs[6], acc);
     acc = nc_sdot4(nc_mxfp4_lut4_pack(q3 >> 4),   x_qs[7], acc);
     return d * x_d * (float) acc;
+}
+
+// Tile-16 preswizzled Q2_0_ROCME8 (9B/32 -> 144B/tile: s32[16] + i32[16] + sc[16]) x Q8_0 dot!
+__device__ __forceinline__ float nc_dot_rocme8_swiz(const uint8_t * blk, int r,
+                                                    const int32_t * x_qs, float x_d) {
+    const uint32_t sv = ((const uint32_t *) blk)[r];
+    const uint32_t iv = ((const uint32_t *) (blk + 64))[r];
+    const float d     = nc_ue4m3_to_f32(blk[128 + r]) * ROCME8_SCALE_SHIFT;
+    int acc = 0;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint8_t sg = (uint8_t) ((sv >> (8 * g)) & 0xFFu);
+        const uint8_t ig = (uint8_t) ((iv >> (8 * g)) & 0xFFu);
+        const int2 w2 = nc_rocme8_apply_signs(k_nc_rocme8_tbl[ig], sg);
+        acc = nc_sdot4(w2.x, x_qs[2 * g + 0], acc);
+        acc = nc_sdot4(w2.y, x_qs[2 * g + 1], acc);
+    }
+    return d * x_d * (float) acc;
+}
+
+// Tile-16 preswizzled Q4_16_UNIQ (18B/32 -> 288B/tile: q32[4][16] + e16[16]) x Q8_0 dot!
+__device__ __forceinline__ float nc_dot_uniq4_16_swiz(const uint8_t * blk, int r,
+                                                      const int32_t * x_qs, float x_d) {
+    const uint32_t * q32 = (const uint32_t *) blk;
+    const int2 v0 = nc_unpack_i4_nibbles(q32[0 * 16 + r]);
+    const int2 v1 = nc_unpack_i4_nibbles(q32[1 * 16 + r]);
+    const int2 v2 = nc_unpack_i4_nibbles(q32[2 * 16 + r]);
+    const int2 v3 = nc_unpack_i4_nibbles(q32[3 * 16 + r]);
+    const uint16_t ev = ((const uint16_t *) (blk + 256))[r];
+    const float d0 = nc_ue4m3_to_f32((uint8_t) (ev & 0xFFu));
+    const float d1 = nc_ue4m3_to_f32((uint8_t) (ev >> 8));
+    int acc0 = 0, acc1 = 0;
+    acc0 = nc_sdot4(v0.x, x_qs[0], acc0);
+    acc0 = nc_sdot4(v1.x, x_qs[1], acc0);
+    acc0 = nc_sdot4(v2.x, x_qs[2], acc0);
+    acc0 = nc_sdot4(v3.x, x_qs[3], acc0);
+    acc1 = nc_sdot4(v0.y, x_qs[4], acc1);
+    acc1 = nc_sdot4(v1.y, x_qs[5], acc1);
+    acc1 = nc_sdot4(v2.y, x_qs[6], acc1);
+    acc1 = nc_sdot4(v3.y, x_qs[7], acc1);
+    return x_d * (d0 * (float) acc0 + d1 * (float) acc1);
+}
+
+// Exact 14-bit ROCmTrellis Q2_T_ROCMFPX (2.125 bpw, 17 u32/256) & Q3_T_ROCMFPX (3.125 bpw, 25 u32/256) device decode!
+// Matches src/kernels.hip:dev_trellis_unpack4_at BIT-FOR-BIT with zero LUTs and zero bank conflicts.
+__device__ __forceinline__ uint32_t nc_trellis_mul_u24(uint32_t s) {
+    return __umul24(s, TRELLIS_MUL_LO) + (__umul24(s, TRELLIS_MUL_HI) << 24);
+}
+
+template <uint32_t k_bits>
+__device__ __forceinline__ int32_t nc_trellis_pack4(uint32_t bits) {
+    const uint32_t s0 = bits & 0x3FFFu;
+    const uint32_t s1 = __builtin_amdgcn_ubfe(bits, 1u * k_bits, 14u);
+    const uint32_t s2 = __builtin_amdgcn_ubfe(bits, 2u * k_bits, 14u);
+    const uint32_t s3 = __builtin_amdgcn_ubfe(bits, 3u * k_bits, 14u);
+    const uint32_t u0 = nc_trellis_mul_u24(s0);
+    const uint32_t u1 = nc_trellis_mul_u24(s1);
+    const uint32_t u2 = nc_trellis_mul_u24(s2);
+    const uint32_t u3 = nc_trellis_mul_u24(s3);
+    uint32_t p02 = __builtin_amdgcn_sad_u8(u0, 0u, 0x02030203u);
+    p02 = __builtin_amdgcn_sad_hi_u8(u2, 0u, p02);
+    uint32_t p13 = __builtin_amdgcn_sad_u8(u1, 0u, 0x02030203u);
+    p13 = __builtin_amdgcn_sad_hi_u8(u3, 0u, p13);
+    return (int32_t) (((p02 >> 2) & 0x00FF00FFu) | ((p13 << 6) & 0xFF00FF00u));
+}
+
+template <uint32_t k_bits>
+__device__ __forceinline__ int32_t nc_trellis_unpack4_swiz(const uint32_t * blk_base, uint32_t j) {
+    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    const uint32_t p  = (32u - 14u + k_bits) + j * k_bits;
+    const uint32_t wi = p >> 5;
+    const uint32_t sh = p & 31u;
+    const uint32_t lo = blk_base[wi * 16u];
+    uint32_t bits = lo;
+    if (sh != 0u) {
+        const uint32_t hi = (wi + 1u < nwords) ? blk_base[(wi + 1u) * 16u] : 0u;
+        bits = __builtin_amdgcn_alignbit(hi, lo, sh);
+    }
+    return nc_trellis_pack4<k_bits>(bits);
+}
+
+// Compute 32-weight sub-block `bk` (bk256 = bk >> 3, g32 = bk & 7) of Tile-16 preswizzled Trellis x Q8_0!
+template <uint32_t k_bits>
+__device__ __forceinline__ float nc_dot_trellis_sub32_swiz(const uint8_t * tbase, int bk, int r,
+                                                           const int32_t * x_qs, float x_d) {
+    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr size_t TB256    = 16u * (size_t) nwords * 4u; // 1088B (Q2_T) or 1600B (Q3_T)
+    const int bk256 = bk >> 3;
+    const int g32   = bk & 7;
+    const uint32_t * blk_base = (const uint32_t *) (tbase + (size_t) bk256 * TB256) + r;
+    const float d = nc_f16_to_f32((uint16_t) (blk_base[0] & 0xFFFFu));
+    const uint32_t j0 = (uint32_t) (g32 * 32);
+    int acc = 0;
+#pragma unroll
+    for (uint32_t q = 0; q < 8u; ++q) {
+        acc = nc_sdot4(nc_trellis_unpack4_swiz<k_bits>(blk_base, j0 + q * 4u), x_qs[q], acc);
+    }
+    return d * x_d * (float) acc;
+}
+
+template <int QMODE>
+__device__ __forceinline__ constexpr size_t nc_tile_bytes() {
+    if constexpr (QMODE == 1)      return 16u * 9u;   // Q2_0_ROCME8  (144B / 32-blk)
+    else if constexpr (QMODE == 2) return 16u * 18u;  // Q4_16_UNIQ   (288B / 32-blk)
+    else if constexpr (QMODE == 3) return 136u;       // Q2_T_ROCMFPX (1088B / 256-blk = 136B / 32-sub)
+    else if constexpr (QMODE == 4) return 200u;       // Q3_T_ROCMFPX (1600B / 256-blk = 200B / 32-sub)
+    else                           return 16u * 17u;  // MXFP4        (272B / 32-blk)
+}
+
+template <int QMODE>
+__device__ __forceinline__ float nc_dot_swiz(const uint8_t * tbase, int bk, int r,
+                                             const int32_t * x_qs, float x_d) {
+    if constexpr (QMODE == 3) {
+        return nc_dot_trellis_sub32_swiz<2u>(tbase, bk, r, x_qs, x_d);
+    } else if constexpr (QMODE == 4) {
+        return nc_dot_trellis_sub32_swiz<3u>(tbase, bk, r, x_qs, x_d);
+    } else {
+        const uint8_t * blk = tbase + (size_t) bk * nc_tile_bytes<QMODE>();
+        if constexpr (QMODE == 1)      return nc_dot_rocme8_swiz(blk, r, x_qs, x_d);
+        else if constexpr (QMODE == 2) return nc_dot_uniq4_16_swiz(blk, r, x_qs, x_d);
+        else                           return nc_dot_mxfp4_swiz(blk, r, x_qs, x_d);
+    }
 }
 
 // Raw row-major MXFP4 (17B = 1B e8m0 + 16B qs) x Q8_0 activation dot product (fallback for unswizzled tensors)
@@ -856,10 +1010,12 @@ __global__ void k_nc_router_sigmoid_bias_topk(const float * __restrict__ logits,
     }
 }
 
-// Pass 1: Fused non-gated MXFP4 W1 [E, FF_loc, D_lat] * lat_in_q8 -> ClampedReLU2(16.0) -> Q8 [T, topk, FF_loc]!
+// Pass 1: Fused non-gated MoE W1 [E, FF_loc, D_lat] * lat_in_q8 -> ClampedReLU2(16.0) -> Q8 [T, topk, FF_loc]!
+// Supports QMODE: 0=MXFP4 (4.25 bpw), 1=Q2_0_ROCME8 (2.25 bpw), 2=Q4_16_UNIQ (4.50 bpw).
 // Grid: (FF_loc / 32, topk, T), Block: (32, 8)
-template <bool SWIZ>
+template <bool SWIZ, int QMODE = 0>
 __global__ void k_nc_moe_mxfp4_w1_relu2_to_q8(const uint8_t * __restrict__ W1,
+                                              const float * __restrict__ exp_scales,
                                               const int32_t * __restrict__ in_qs,
                                               const float * __restrict__ in_d,
                                               const int32_t * __restrict__ topk_ids,
@@ -872,6 +1028,7 @@ __global__ void k_nc_moe_mxfp4_w1_relu2_to_q8(const uint8_t * __restrict__ W1,
     const int tok   = (int) blockIdx.z;
     const int entry = tok * topk + slot;
     const int eid   = topk_ids[entry];
+    const float esc = exp_scales ? exp_scales[eid] : 1.0f;
 
     const uint8_t * w_exp = W1 + (size_t) eid * exp_bytes;
     const int nb32 = D_lat / 32;
@@ -888,19 +1045,19 @@ __global__ void k_nc_moe_mxfp4_w1_relu2_to_q8(const uint8_t * __restrict__ W1,
         const int r    = lane & 15; // 0..15
         const int lk   = lane >> 4; // 0 or 1
         const int tile = grp32 * 2 + half;
-        constexpr size_t TB = 16 * 17; // 272B
+        constexpr size_t TB = nc_tile_bytes<QMODE>();
 
         const uint8_t * tbase = w_exp + (size_t) tile * (size_t) nb32 * TB;
         float acc = 0.0f;
         for (int bk = lw * 2 + lk; bk < nb32; bk += 8) {
-            acc += nc_dot_mxfp4_swiz(tbase + (size_t) bk * TB, r, xq + bk * 8, xd[bk]);
+            acc += nc_dot_swiz<QMODE>(tbase, bk, r, xq + bk * 8, xd[bk]);
         }
         acc += __shfl_down(acc, 16, WAVE);
         __shared__ float s_red[2][4][16];
         if (lk == 0) s_red[half][lw][r] = acc;
         __syncthreads();
         if (lw == 0 && lk == 0) {
-            const float tot = s_red[half][0][r] + s_red[half][1][r] + s_red[half][2][r] + s_red[half][3][r];
+            const float tot = (s_red[half][0][r] + s_red[half][1][r] + s_red[half][2][r] + s_red[half][3][r]) * esc;
             s_act[half * 16 + r] = nc_clamped_relu2(tot, clamp_scale);
         }
     } else {
@@ -914,7 +1071,7 @@ __global__ void k_nc_moe_mxfp4_w1_relu2_to_q8(const uint8_t * __restrict__ W1,
             for (int bk = lane; bk < nb32; bk += WAVE) {
                 acc += nc_dot_mxfp4_raw(rbase + (size_t) bk * BB, xq + bk * 8, xd[bk]);
             }
-            acc = nc_warp_sum(acc);
+            acc = nc_warp_sum(acc) * esc;
             if (lane == 0) s_act[r_loc] = nc_clamped_relu2(acc, clamp_scale);
         }
     }
@@ -940,10 +1097,11 @@ __global__ void k_nc_moe_mxfp4_w1_relu2_to_q8(const uint8_t * __restrict__ W1,
     }
 }
 
-// Pass 2: Fused MXFP4 W2 [E, D_lat, FF_loc] * h_q8 + weighted topk reduction -> lat_out [T, D_lat]!
+// Pass 2: Fused MoE W2 [E, D_lat, FF_loc] * h_q8 + weighted topk reduction -> lat_out [T, D_lat]!
 // Grid: (D_lat / 16, T), Block: (32, 8) -> ZERO atomics, deterministic reduction order!
-template <bool SWIZ>
+template <bool SWIZ, int QMODE = 0>
 __global__ void k_nc_moe_mxfp4_w2_reduce(const uint8_t * __restrict__ W2,
+                                         const float * __restrict__ exp_scales,
                                          const int32_t * __restrict__ h_qs,
                                          const float * __restrict__ h_d,
                                          const int32_t * __restrict__ topk_ids,
@@ -960,8 +1118,9 @@ __global__ void k_nc_moe_mxfp4_w2_reduce(const uint8_t * __restrict__ W2,
     __shared__ int32_t s_eids[16];
     __shared__ float   s_wts[16];
     if (wid == 0 && lane < topk) {
-        s_eids[lane] = topk_ids[tok * topk + lane];
-        s_wts[lane]  = topk_weights[tok * topk + lane];
+        const int eid = topk_ids[tok * topk + lane];
+        s_eids[lane] = eid;
+        s_wts[lane]  = topk_weights[tok * topk + lane] * (exp_scales ? exp_scales[eid] : 1.0f);
     }
     __syncthreads();
 
@@ -969,7 +1128,7 @@ __global__ void k_nc_moe_mxfp4_w2_reduce(const uint8_t * __restrict__ W2,
         const int r  = lane & 15;
         const int lk = lane >> 4;
         const int row = tile * 16 + r;
-        constexpr size_t TB = 16 * 17;
+        constexpr size_t TB = nc_tile_bytes<QMODE>();
 
         float acc = 0.0f;
         if (row < D_lat) {
@@ -982,7 +1141,7 @@ __global__ void k_nc_moe_mxfp4_w2_reduce(const uint8_t * __restrict__ W2,
                 const float *   hd = h_d  + (int64_t) entry * nb32;
                 float esum = 0.0f;
                 for (int bk = wid * 2 + lk; bk < nb32; bk += 16) {
-                    esum += nc_dot_mxfp4_swiz(tbase + (size_t) bk * TB, r, hq + bk * 8, hd[bk]);
+                    esum += nc_dot_swiz<QMODE>(tbase, bk, r, hq + bk * 8, hd[bk]);
                 }
                 acc += wt * esum;
             }
@@ -1007,7 +1166,7 @@ __global__ void k_nc_moe_mxfp4_w2_reduce(const uint8_t * __restrict__ W2,
             for (int slot = 0; slot < topk; ++slot) {
                 const int entry = tok * topk + slot;
                 const int eid   = topk_ids[entry];
-                const float wt  = topk_weights[entry];
+                const float wt  = topk_weights[entry] * (exp_scales ? exp_scales[eid] : 1.0f);
                 const uint8_t * rbase = W2 + (size_t) eid * exp_bytes + (size_t) row * (size_t) nb32 * BB;
                 const int32_t * hq = h_qs + (int64_t) entry * nb32 * 8;
                 const float *   hd = h_d  + (int64_t) entry * nb32;
@@ -1022,9 +1181,10 @@ __global__ void k_nc_moe_mxfp4_w2_reduce(const uint8_t * __restrict__ W2,
     }
 }
 
-// Pass 2b: 5-way expert-split MXFP4 W2 for T <= 4 (Grid: (D_lat/16, 5, T) = 240 blocks -> 100% 64-CU saturation!)
-template <bool SWIZ>
+// Pass 2b: 5-way expert-split MoE W2 for T <= 4 (Grid: (D_lat/16, 5, T) = 240 blocks -> 100% 64-CU saturation!)
+template <bool SWIZ, int QMODE = 0>
 __global__ void k_nc_moe_mxfp4_w2_part5(const uint8_t * __restrict__ W2,
+                                        const float * __restrict__ exp_scales,
                                         const int32_t * __restrict__ h_qs,
                                         const float * __restrict__ h_d,
                                         const int32_t * __restrict__ topk_ids,
@@ -1045,20 +1205,20 @@ __global__ void k_nc_moe_mxfp4_w2_part5(const uint8_t * __restrict__ W2,
         const int r  = lane & 15;
         const int lk = lane >> 4;
         const int row = tile * 16 + r;
-        constexpr size_t TB = 16 * 17;
+        constexpr size_t TB = nc_tile_bytes<QMODE>();
 
         float acc = 0.0f;
         if (row < D_lat) {
             for (int slot = s0; slot < s1; ++slot) {
                 const int entry = tok * topk + slot;
                 const int eid   = topk_ids[entry];
-                const float wt  = topk_weights[entry];
+                const float wt  = topk_weights[entry] * (exp_scales ? exp_scales[eid] : 1.0f);
                 const uint8_t * tbase = W2 + (size_t) eid * exp_bytes + (size_t) tile * (size_t) nb32 * TB;
                 const int32_t * hq = h_qs + (int64_t) entry * nb32 * 8;
                 const float *   hd = h_d  + (int64_t) entry * nb32;
                 float esum = 0.0f;
                 for (int bk = wid * 2 + lk; bk < nb32; bk += 8) {
-                    esum += nc_dot_mxfp4_swiz(tbase + (size_t) bk * TB, r, hq + bk * 8, hd[bk]);
+                    esum += nc_dot_swiz<QMODE>(tbase, bk, r, hq + bk * 8, hd[bk]);
                 }
                 acc += wt * esum;
             }
@@ -1620,11 +1780,22 @@ bool launch_nc_moe_mxfp4_gpu(KernelContext & kctx,
                              int T, int D_lat, int FF_loc, int topk, float clamp_scale,
                              hipStream_t stream, bool reuse_q8,
                              float * split_scratch_opt) {
-    if (T <= 0 || W1_exps.type != TensorType::MXFP4 || W2_exps.type != TensorType::MXFP4) return false;
+    auto qmode_of = [](TensorType t) -> int {
+        if (t == TensorType::MXFP4)        return 0;
+        if (t == TensorType::Q2_0_ROCME8)  return 1;
+        if (t == TensorType::Q4_16_UNIQ)   return 2;
+        if (t == TensorType::Q2_T_ROCMFPX) return 3;
+        if (t == TensorType::Q3_T_ROCMFPX) return 4;
+        return -1;
+    };
+    const int qm1 = qmode_of(W1_exps.type);
+    const int qm2 = qmode_of(W2_exps.type);
+    if (T <= 0 || qm1 < 0 || qm2 < 0) return false;
     if ((D_lat % 32) != 0 || (FF_loc % 32) != 0) return false;
+    if ((qm1 >= 3 && (D_lat % 256) != 0) || (qm2 >= 3 && (FF_loc % 256) != 0)) return false;
     if ((size_t) T * (size_t) D_lat > kctx.q8_act_elems || !kctx.moe_inter_gate || !kctx.moe_inter_up) return false;
-    const size_t w1_exp_b = (size_t) FF_loc * row_nbytes(TensorType::MXFP4, D_lat);
-    const size_t w2_exp_b = (size_t) D_lat  * row_nbytes(TensorType::MXFP4, FF_loc);
+    const size_t w1_exp_b = (size_t) FF_loc * row_nbytes(W1_exps.type, D_lat);
+    const size_t w2_exp_b = (size_t) D_lat  * row_nbytes(W2_exps.type, FF_loc);
     const int64_t n_in_blks = (int64_t) T * (int64_t) (D_lat / 32);
     if (!reuse_q8) {
         hipLaunchKernelGGL(k_nc_quantize_f32_to_q8, dim3((uint32_t) ((n_in_blks + 7) / 8)), dim3(32u, 8u), 0, stream,
@@ -1636,31 +1807,104 @@ bool launch_nc_moe_mxfp4_gpu(KernelContext & kctx,
     const bool sw2 = (W2_exps.layout == WeightLayout::AMD_TILE16_SWIZ);
     const dim3 g1((uint32_t) (FF_loc / 32), (uint32_t) topk, (uint32_t) T);
     if (sw1) {
-        hipLaunchKernelGGL((k_nc_moe_mxfp4_w1_relu2_to_q8<true>), g1, dim3(32u, 8u), 0, stream,
-                           (const uint8_t *) W1_exps.ptr, kctx.q8_x_qs, kctx.q8_x_d, topk_ids,
-                           h_qs, h_d, FF_loc, D_lat, topk, w1_exp_b, clamp_scale);
+        switch (qm1) {
+            case 1:
+                hipLaunchKernelGGL((k_nc_moe_mxfp4_w1_relu2_to_q8<true, 1>), g1, dim3(32u, 8u), 0, stream,
+                                   (const uint8_t *) W1_exps.ptr, W1_exps.expert_scales_dev, kctx.q8_x_qs, kctx.q8_x_d, topk_ids,
+                                   h_qs, h_d, FF_loc, D_lat, topk, w1_exp_b, clamp_scale);
+                break;
+            case 2:
+                hipLaunchKernelGGL((k_nc_moe_mxfp4_w1_relu2_to_q8<true, 2>), g1, dim3(32u, 8u), 0, stream,
+                                   (const uint8_t *) W1_exps.ptr, W1_exps.expert_scales_dev, kctx.q8_x_qs, kctx.q8_x_d, topk_ids,
+                                   h_qs, h_d, FF_loc, D_lat, topk, w1_exp_b, clamp_scale);
+                break;
+            case 3:
+                hipLaunchKernelGGL((k_nc_moe_mxfp4_w1_relu2_to_q8<true, 3>), g1, dim3(32u, 8u), 0, stream,
+                                   (const uint8_t *) W1_exps.ptr, W1_exps.expert_scales_dev, kctx.q8_x_qs, kctx.q8_x_d, topk_ids,
+                                   h_qs, h_d, FF_loc, D_lat, topk, w1_exp_b, clamp_scale);
+                break;
+            case 4:
+                hipLaunchKernelGGL((k_nc_moe_mxfp4_w1_relu2_to_q8<true, 4>), g1, dim3(32u, 8u), 0, stream,
+                                   (const uint8_t *) W1_exps.ptr, W1_exps.expert_scales_dev, kctx.q8_x_qs, kctx.q8_x_d, topk_ids,
+                                   h_qs, h_d, FF_loc, D_lat, topk, w1_exp_b, clamp_scale);
+                break;
+            default:
+                hipLaunchKernelGGL((k_nc_moe_mxfp4_w1_relu2_to_q8<true, 0>), g1, dim3(32u, 8u), 0, stream,
+                                   (const uint8_t *) W1_exps.ptr, W1_exps.expert_scales_dev, kctx.q8_x_qs, kctx.q8_x_d, topk_ids,
+                                   h_qs, h_d, FF_loc, D_lat, topk, w1_exp_b, clamp_scale);
+                break;
+        }
     } else {
-        hipLaunchKernelGGL((k_nc_moe_mxfp4_w1_relu2_to_q8<false>), g1, dim3(32u, 8u), 0, stream,
-                           (const uint8_t *) W1_exps.ptr, kctx.q8_x_qs, kctx.q8_x_d, topk_ids,
+        if (qm1 != 0) return false;
+        hipLaunchKernelGGL((k_nc_moe_mxfp4_w1_relu2_to_q8<false, 0>), g1, dim3(32u, 8u), 0, stream,
+                           (const uint8_t *) W1_exps.ptr, W1_exps.expert_scales_dev, kctx.q8_x_qs, kctx.q8_x_d, topk_ids,
                            h_qs, h_d, FF_loc, D_lat, topk, w1_exp_b, clamp_scale);
     }
     if (sw2 && split_scratch_opt && T <= 4 && topk == 10 && !kctx.batch_invariant) {
-        // 5-way expert split: 48 * 5 * T = 240..960 blocks -> 100% 64-CU saturation on R9700!
         const dim3 g2p((uint32_t) ((D_lat + 15) / 16), 5u, (uint32_t) T);
-        hipLaunchKernelGGL((k_nc_moe_mxfp4_w2_part5<true>), g2p, dim3(32u, 4u), 0, stream,
-                           (const uint8_t *) W2_exps.ptr, h_qs, h_d,
-                           topk_ids, topk_weights, split_scratch_opt, D_lat, FF_loc, topk, w2_exp_b);
+        switch (qm2) {
+            case 1:
+                hipLaunchKernelGGL((k_nc_moe_mxfp4_w2_part5<true, 1>), g2p, dim3(32u, 4u), 0, stream,
+                                   (const uint8_t *) W2_exps.ptr, W2_exps.expert_scales_dev, h_qs, h_d,
+                                   topk_ids, topk_weights, split_scratch_opt, D_lat, FF_loc, topk, w2_exp_b);
+                break;
+            case 2:
+                hipLaunchKernelGGL((k_nc_moe_mxfp4_w2_part5<true, 2>), g2p, dim3(32u, 4u), 0, stream,
+                                   (const uint8_t *) W2_exps.ptr, W2_exps.expert_scales_dev, h_qs, h_d,
+                                   topk_ids, topk_weights, split_scratch_opt, D_lat, FF_loc, topk, w2_exp_b);
+                break;
+            case 3:
+                hipLaunchKernelGGL((k_nc_moe_mxfp4_w2_part5<true, 3>), g2p, dim3(32u, 4u), 0, stream,
+                                   (const uint8_t *) W2_exps.ptr, W2_exps.expert_scales_dev, h_qs, h_d,
+                                   topk_ids, topk_weights, split_scratch_opt, D_lat, FF_loc, topk, w2_exp_b);
+                break;
+            case 4:
+                hipLaunchKernelGGL((k_nc_moe_mxfp4_w2_part5<true, 4>), g2p, dim3(32u, 4u), 0, stream,
+                                   (const uint8_t *) W2_exps.ptr, W2_exps.expert_scales_dev, h_qs, h_d,
+                                   topk_ids, topk_weights, split_scratch_opt, D_lat, FF_loc, topk, w2_exp_b);
+                break;
+            default:
+                hipLaunchKernelGGL((k_nc_moe_mxfp4_w2_part5<true, 0>), g2p, dim3(32u, 4u), 0, stream,
+                                   (const uint8_t *) W2_exps.ptr, W2_exps.expert_scales_dev, h_qs, h_d,
+                                   topk_ids, topk_weights, split_scratch_opt, D_lat, FF_loc, topk, w2_exp_b);
+                break;
+        }
         hipLaunchKernelGGL(k_nc_sum5_rows, dim3((uint32_t) ((D_lat + 255) / 256), (uint32_t) T), dim3(256u), 0, stream,
                            split_scratch_opt, lat_out_f32, T, D_lat);
     } else {
         const dim3 g2((uint32_t) ((D_lat + 15) / 16), (uint32_t) T);
         if (sw2) {
-            hipLaunchKernelGGL((k_nc_moe_mxfp4_w2_reduce<true>), g2, dim3(32u, 8u), 0, stream,
-                               (const uint8_t *) W2_exps.ptr, h_qs, h_d,
-                               topk_ids, topk_weights, lat_out_f32, D_lat, FF_loc, topk, w2_exp_b);
+            switch (qm2) {
+                case 1:
+                    hipLaunchKernelGGL((k_nc_moe_mxfp4_w2_reduce<true, 1>), g2, dim3(32u, 8u), 0, stream,
+                                       (const uint8_t *) W2_exps.ptr, W2_exps.expert_scales_dev, h_qs, h_d,
+                                       topk_ids, topk_weights, lat_out_f32, D_lat, FF_loc, topk, w2_exp_b);
+                    break;
+                case 2:
+                    hipLaunchKernelGGL((k_nc_moe_mxfp4_w2_reduce<true, 2>), g2, dim3(32u, 8u), 0, stream,
+                                       (const uint8_t *) W2_exps.ptr, W2_exps.expert_scales_dev, h_qs, h_d,
+                                       topk_ids, topk_weights, lat_out_f32, D_lat, FF_loc, topk, w2_exp_b);
+                    break;
+                case 3:
+                    hipLaunchKernelGGL((k_nc_moe_mxfp4_w2_reduce<true, 3>), g2, dim3(32u, 8u), 0, stream,
+                                       (const uint8_t *) W2_exps.ptr, W2_exps.expert_scales_dev, h_qs, h_d,
+                                       topk_ids, topk_weights, lat_out_f32, D_lat, FF_loc, topk, w2_exp_b);
+                    break;
+                case 4:
+                    hipLaunchKernelGGL((k_nc_moe_mxfp4_w2_reduce<true, 4>), g2, dim3(32u, 8u), 0, stream,
+                                       (const uint8_t *) W2_exps.ptr, W2_exps.expert_scales_dev, h_qs, h_d,
+                                       topk_ids, topk_weights, lat_out_f32, D_lat, FF_loc, topk, w2_exp_b);
+                    break;
+                default:
+                    hipLaunchKernelGGL((k_nc_moe_mxfp4_w2_reduce<true, 0>), g2, dim3(32u, 8u), 0, stream,
+                                       (const uint8_t *) W2_exps.ptr, W2_exps.expert_scales_dev, h_qs, h_d,
+                                       topk_ids, topk_weights, lat_out_f32, D_lat, FF_loc, topk, w2_exp_b);
+                    break;
+            }
         } else {
-            hipLaunchKernelGGL((k_nc_moe_mxfp4_w2_reduce<false>), g2, dim3(32u, 8u), 0, stream,
-                               (const uint8_t *) W2_exps.ptr, h_qs, h_d,
+            if (qm2 != 0) return false;
+            hipLaunchKernelGGL((k_nc_moe_mxfp4_w2_reduce<false, 0>), g2, dim3(32u, 8u), 0, stream,
+                               (const uint8_t *) W2_exps.ptr, W2_exps.expert_scales_dev, h_qs, h_d,
                                topk_ids, topk_weights, lat_out_f32, D_lat, FF_loc, topk, w2_exp_b);
         }
     }

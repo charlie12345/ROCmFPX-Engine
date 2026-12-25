@@ -793,6 +793,7 @@ bool should_preswizzle_tensor(const std::string & name, TensorType type, uint32_
         type != TensorType::Q4_0_ROCMFP4_FAST &&
         type != TensorType::Q2_0_ROCME8 && type != TensorType::Q2_0_ROCMFPX &&
         type != TensorType::Q6_0_ROCMFPX &&
+        type != TensorType::MXFP4 &&
         type != TensorType::Q8_0 && type != TensorType::Q6_K) {
         return false;
     }
@@ -811,6 +812,11 @@ TensorType parse_quant_type(const std::string & s, bool & is_copy, int & hybrid_
         u == "DS41_TRELLIS" || u == "DS41-TRELLIS" || u == "DS41_T172" || u == "ROCMFPX_T172" || u == "T172") {
         hybrid_mode = 3;
         return TensorType::Q1_5_ROCMFPX;
+    }
+    if (u == "FPX-2.75" || u == "FPX_2.75" || u == "FPX275" ||
+        u == "NC_TRELLIS_275" || u == "NC-TRELLIS-275" || u == "TRELLIS_275" || u == "TRELLIS-2.75") {
+        hybrid_mode = 4;
+        return TensorType::Q2_T_ROCMFPX;
     }
     if (u == "FPX-2" || u == "FPX_2" || u == "FPX2" ||
         u == "ROCME8_MOE" || u == "ROCME8-MOE" || u == "HYBRID_E8_ALL" || u == "E8_MOE") {
@@ -871,6 +877,7 @@ void print_usage() {
         "  rocmfpx-quantize -i <input.gguf|input.safetensors|hf_dir> -o <out.safetensors> [options]\n"
         "Standard ROCmFPX Quant Tiers (-t / --type):\n"
         "  FPX-1.8                 ~1.85 bpw | Frontier 400B-600B+ MoEs (Trellis Q1_5/Q2_T MoE + Q6_0 trunk)\n"
+        "  FPX-2.75                ~2.55 bpw | 14-bit Trellis MoE hybrid (Q3_T sensitive + Q2_T MoE, 100%% 32GB VRAM NemoChonk)\n"
         "  FPX-2                   ~2.50 bpw | Large MoEs (E8-lattice Q2_0_ROCME8 MoE + Q4_0_ROCMI4 trunk + Q8_0 core)\n"
         "  FPX-3                   ~3.05 bpw | High-throughput balanced (Q2_0_ROCME8 gate/up + Q4_0_ROCMI4 down/trunk)\n"
         "  FPX-4                   ~4.25 bpw | Everyday sweet spot: max speed native AMD INT4 (Q4_0_ROCMI4 + Q8_0 core)\n"
@@ -1637,7 +1644,7 @@ int main(int argc, char ** argv) {
         }
     }
 
-    const bool use_mmap = (ple_path.empty() && hybrid_mode != 3 && !verify_gpu);
+    const bool use_mmap = (ple_path.empty() && hybrid_mode != 3 && hybrid_mode != 4 && !verify_gpu);
     GgufFile src;
     if (!src.open(in_path, use_mmap, ple_path)) {
         std::fprintf(stderr, "rocmfpx-quantize: failed to open input '%s'\n", in_path.c_str());
@@ -2442,7 +2449,8 @@ int main(int argc, char ** argv) {
         for (int d = 0; d < 4; ++d) item.ne[d] = ti.ne[d];
 
         const bool is_float_src = (ti.type == TensorType::F32 || ti.type == TensorType::F16 || ti.type == TensorType::BF16);
-        const bool is_quantizable_src = is_float_src || (ti.type == TensorType::MXFP4);
+        const bool is_quantizable_src = out_cfg.is_nemochonk ? (ti.type == TensorType::MXFP4)
+                                                             : (is_float_src || (ti.type == TensorType::MXFP4));
         const bool lm_q4_repack = (lm_head_q4 && ti.name == "output.weight" &&
                                    ti.type == TensorType::Q8_0 && !ti.is_preswizzled && ti.n_dims == 2 && ti.ne[1] >= 16);
         const bool can_quant_ple = (!copy_mode && is_float_src && is_ple_table && ti.n_dims == 2 && (ti.ne[0] % 32 == 0));
@@ -2498,7 +2506,33 @@ int main(int argc, char ** argv) {
             }
         } else if (can_quant_2d3d) {
             TensorType tgt = req_type;
-            if (hybrid_mode == 1) {
+            if (out_cfg.is_nemochonk && ti.type == TensorType::MXFP4) {
+                const bool is_nc_w1 = (ti.name.find("moe_w1_exps.weight") != std::string::npos);
+                const bool is_nc_w2 = (ti.name.find("moe_w2_exps.weight") != std::string::npos);
+                const int  lid      = parse_blk_layer_idx(ti.name);
+                if (hybrid_mode == 4) {
+                    // NemoChonk FPX-2.75 (~28.3 GiB total -> 100% VRAM-resident on 1x 32GB R9700 with DFlash2 or MTP!):
+                    // Top 10 sensitive MoE tensors -> 14-bit Trellis Q3_T_ROCMFPX (3.125 bpw, ~17.5 dB);
+                    // remaining 46 trunk + 2 MTP MoE tensors -> 14-bit Trellis Q2_T_ROCMFPX (2.125 bpw, ~12.5 dB)!
+                    const bool is_q3_sens = (is_nc_w2 && (lid == 3 || lid == 4 || lid == 10 || lid == 15 ||
+                                                          lid == 25 || lid == 30 || lid == 36 || lid == 37)) ||
+                                            (is_nc_w1 && (lid == 3 || lid == 37));
+                    tgt = is_q3_sens ? TensorType::Q3_T_ROCMFPX : TensorType::Q2_T_ROCMFPX;
+                } else if (hybrid_mode == 1) {
+                    // NemoChonk FPX-3 (~3.25 bpw MoE): W1 -> Q2_0_ROCME8 (2.25 bpw), W2 -> lossless MXFP4 (4.25 bpw)!
+                    tgt = is_nc_w1 ? TensorType::Q2_0_ROCME8 : TensorType::MXFP4;
+                } else if (hybrid_mode == 2) {
+                    // NemoChonk UniQ-2.6 / FPX-2 (~2.55 bpw overall, ~28.7 GiB -> 100% VRAM-resident on 1x 32GB R9700!):
+                    // Protect first (blk.3) and last (blk.37) MoE layer W2 as 100% lossless MXFP4; all other MoE -> Q2_0_ROCME8!
+                    const bool keep_lossless = (is_nc_w2 && (lid == 3 || lid == 37));
+                    tgt = keep_lossless ? TensorType::MXFP4 : TensorType::Q2_0_ROCME8;
+                } else if (req_type == TensorType::Q2_0_ROCME8 || req_type == TensorType::Q4_16_UNIQ ||
+                           req_type == TensorType::Q2_T_ROCMFPX || req_type == TensorType::Q3_T_ROCMFPX) {
+                    tgt = req_type;
+                } else {
+                    tgt = ti.type;
+                }
+            } else if (hybrid_mode == 1) {
                 // Wave 7D HYBRID_I4_E8 (~3.0 bpw mixed precision):
                 // - Routed MoE gate+up (or dense FFN gate+up) -> Q2_0_ROCME8 (2.25 bpw, native 8D E8 lattice!)
                 // - MoE down_exps, shared experts, GDN, HC, dense down/attn -> Q4_0_ROCMI4 (4.25 bpw)
@@ -2732,7 +2766,7 @@ int main(int argc, char ** argv) {
     meta.set("rocmfpx.architecture", Json::make_str(out_cfg.architecture));
     meta.set("rocmfpx.name", Json::make_str(out_cfg.name));
     meta.set("rocmfpx.layout", Json::make_str(do_preswizzle ? "AMD_TILE16_SWIZ" : "GGUF_ROW_MAJOR"));
-    meta.set("rocmfpx.config_json", Json::make_str(serialize_model_config_json(out_cfg, tok.is_byte_level)));
+    meta.set("rocmfpx.config_json", Json::make_str(serialize_model_config_json(out_cfg, tok.is_byte_level, tok.is_tekken, tok.tekken_num_special)));
     meta.set("rocmfpx.tensor_meta", Json::make_str(json_dump(tm_obj)));
     if (uniq_api) {
         if (uniq_api->quantizer_name) meta.set("uniq.quantizer", Json::make_str(uniq_api->quantizer_name));
@@ -2766,7 +2800,8 @@ int main(int argc, char ** argv) {
                           : (hybrid_mode == 1 ? "FPX-3 (HYBRID_I4_E8)"
                           : (hybrid_mode == 2 ? "FPX-2 (ROCME8_MOE)"
                           : (hybrid_mode == 3 ? "FPX-1.8 (DS41_TRELLIS)"
-                                              : get_type_traits(req_type).name)));
+                          : (hybrid_mode == 4 ? "FPX-2.75 (NC_TRELLIS_275)"
+                                              : get_type_traits(req_type).name))));
     if (json_progress) {
         std::printf("{\"event\":\"start\",\"total_tensors\":%zu,\"total_bytes\":%llu,\"mode\":\"%s\",\"preswizzle\":%s,\"hadamard\":%d,\"gpu\":%d}\n",
                     plan.size(), (unsigned long long) total_payload,
@@ -2800,7 +2835,9 @@ int main(int argc, char ** argv) {
             const auto & ti = *item.src_ti;
             const bool use_gpu_trellis = item.will_quantize && !item.will_hadamard && !item.has_companion_scale &&
                                          gpu_dev >= 0 &&
-                                         (item.out_type == TensorType::Q1_5_ROCMFPX || item.out_type == TensorType::Q2_T_ROCMFPX) &&
+                                         (item.out_type == TensorType::Q1_5_ROCMFPX ||
+                                          item.out_type == TensorType::Q2_T_ROCMFPX ||
+                                          item.out_type == TensorType::Q3_T_ROCMFPX) &&
                                          (ti.type == TensorType::MXFP4 || ti.type == TensorType::BF16 || ti.type == TensorType::F32) &&
                                          (!item.will_preswizzle || (item.ne[1] % 16 == 0));
 
@@ -2815,6 +2852,8 @@ int main(int argc, char ** argv) {
                 const size_t  plane_out_b = (size_t) M_plane * out_rb;
                 const int64_t batch_p    = std::max<int64_t>(1, std::min<int64_t>(n_planes, 16));
                 std::vector<uint8_t> chunk_in((size_t) batch_p * plane_in_b);
+                std::vector<uint8_t> chunk_unswiz;
+                if (ti.is_preswizzled) chunk_unswiz.resize((size_t) batch_p * plane_in_b);
                 std::vector<uint8_t> chunk_out((size_t) batch_p * plane_out_b);
 
                 // Resolve optional calibration imatrix slice for this tensor (shared [D] for gate/up, per-expert [FF] for down!)
@@ -2837,6 +2876,26 @@ int main(int argc, char ** argv) {
                         gpu_quantize_trellis_cleanup();
                         return 1;
                     }
+                    const uint8_t * gpu_in_ptr = chunk_in.data();
+                    if (ti.is_preswizzled) {
+                        const int uthr = (int) std::min<int64_t>(n_threads, pc);
+                        std::vector<std::thread> uw;
+                        uw.reserve((size_t) uthr);
+                        for (int tw = 0; tw < uthr; ++tw) {
+                            const int64_t i0 = pc * tw / uthr;
+                            const int64_t i1 = pc * (tw + 1) / uthr;
+                            uw.emplace_back([&, i0, i1]() {
+                                for (int64_t i = i0; i < i1; ++i) {
+                                    MemoryManager::unswizzle_tile16(
+                                        chunk_in.data() + (size_t) i * plane_in_b,
+                                        chunk_unswiz.data() + (size_t) i * plane_in_b,
+                                        ti.type, M_plane, K);
+                                }
+                            });
+                        }
+                        for (auto & th : uw) th.join();
+                        gpu_in_ptr = chunk_unswiz.data();
+                    }
                     const float * imp_ptr = nullptr;
                     int64_t imp_prows = 0;
                     if (is_gu_im) {
@@ -2846,7 +2905,7 @@ int main(int argc, char ** argv) {
                         imp_ptr   = im_dn_data.data() + ((size_t) layer_id * im_ne + (size_t) p0) * im_ff;
                         imp_prows = M_plane;
                     }
-                    if (!gpu_quantize_trellis_rows(gpu_dev, chunk_in.data(), ti.type, chunk_out.data(),
+                    if (!gpu_quantize_trellis_rows(gpu_dev, gpu_in_ptr, ti.type, chunk_out.data(),
                                                    item.out_type, pc * M_plane, K, item.will_preswizzle,
                                                    imp_ptr, imp_prows)) {
                         std::fprintf(stderr, "\nrocmfpx-quantize: GPU Viterbi failed on %s\n", item.name.c_str());
@@ -2880,6 +2939,34 @@ int main(int argc, char ** argv) {
                     const int64_t n_rows   = M_plane * n_planes;
                     const size_t  in_rb    = row_nbytes(ti.type, K);
                     const size_t  out_rb   = row_nbytes(item.out_type, K);
+
+                    // If source tensor is already AMD_TILE16_SWIZ on disk (e.g., re-quantizing preswizzled MXFP4),
+                    // unswizzle all planes back to row-major in parallel before decoding FP32 rows!
+                    std::vector<uint8_t> unswiz_in_buf;
+                    if (ti.is_preswizzled) {
+                        const int64_t rows_pad   = (M_plane + 15) & ~15ll;
+                        const size_t  plane_sw_b = (size_t) rows_pad * in_rb;
+                        const size_t  plane_rm_b = (size_t) M_plane  * in_rb;
+                        unswiz_in_buf.resize((size_t) n_planes * plane_rm_b);
+                        const int uthr = (int) std::min<int64_t>(n_threads, std::max<int64_t>(1, n_planes));
+                        std::vector<std::thread> uw;
+                        uw.reserve((size_t) uthr);
+                        for (int tw = 0; tw < uthr; ++tw) {
+                            const int64_t p0 = n_planes * tw / uthr;
+                            const int64_t p1 = n_planes * (tw + 1) / uthr;
+                            uw.emplace_back([&, p0, p1]() {
+                                for (int64_t p = p0; p < p1; ++p) {
+                                    MemoryManager::unswizzle_tile16(
+                                        raw_in + (size_t) p * plane_sw_b,
+                                        unswiz_in_buf.data() + (size_t) p * plane_rm_b,
+                                        ti.type, M_plane, K);
+                                }
+                            });
+                        }
+                        for (auto & th : uw) th.join();
+                        raw_in = unswiz_in_buf.data();
+                    }
+
                     std::vector<uint8_t> q_rowmajor((size_t) n_rows * out_rb);
                     const int8_t * signs = nullptr;
                     if (item.will_hadamard) {
