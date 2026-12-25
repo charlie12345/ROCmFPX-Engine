@@ -431,25 +431,39 @@ void quantize_row_rocmfp6(const float * x, uint8_t * dst, int64_t K) {
     quantize_row_rocmfp6_w(x, dst, K, nullptr, nullptr);
 }
 
-// Quantize a single FP32 row (length K % 32 == 0) -> Q8_0 (34B per 32 weights).
-void quantize_row_q8_0(const float * x, uint8_t * dst, int64_t K) {
+// Quantize a single FP32 row (length K % 32 == 0) -> Q8_0 (34B per 32 weights) with optional weighted MSE scoring.
+void quantize_row_q8_0_w(const float * x, uint8_t * dst, int64_t K,
+                         const float * h_w = nullptr, double * out_werr = nullptr) {
     const int64_t nb = K / 32;
+    double tot_err = 0.0;
     for (int64_t b = 0; b < nb; ++b) {
         const float * xb = x + b * 32;
+        const float * hb = h_w ? (h_w + b * 32) : nullptr;
         float amax = 0.0f;
         for (int i = 0; i < 32; ++i) amax = std::max(amax, std::abs(xb[i]));
         const float d = amax / 127.0f;
         const uint16_t dh = f32_to_fp16_host(d);
         const float d_eff = fp16_to_f32_host(dh);
         const float inv_d = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
-        uint8_t * out = dst + (size_t) b * 34;
-        std::memcpy(out, &dh, 2);
-        int8_t * qs = (int8_t *) (out + 2);
+        uint8_t * out = dst ? (dst + (size_t) b * 34) : nullptr;
+        if (out) std::memcpy(out, &dh, 2);
+        int8_t * qs = out ? (int8_t *) (out + 2) : nullptr;
         for (int i = 0; i < 32; ++i) {
             int q = (int) std::lrintf(xb[i] * inv_d);
-            qs[i] = (int8_t) std::max(-127, std::min(127, q));
+            q = std::max(-127, std::min(127, q));
+            if (qs) qs[i] = (int8_t) q;
+            if (out_werr) {
+                const double diff = (double) xb[i] - (double) q * (double) d_eff;
+                const double w = hb ? (double) hb[i] : 1.0;
+                tot_err += w * diff * diff;
+            }
         }
     }
+    if (out_werr) *out_werr = tot_err;
+}
+
+void quantize_row_q8_0(const float * x, uint8_t * dst, int64_t K) {
+    quantize_row_q8_0_w(x, dst, K, nullptr, nullptr);
 }
 
 // Quantize a single FP32 row (length K % 256 == 0) -> ROCmTrellis Q2_T / Q3_T / Q4_T using Beam Viterbi.
@@ -875,7 +889,8 @@ void print_usage() {
         "  --imatrix <path>        Optional FPXI0001 calibration importance matrix for Hessian-weighted quant\n"
         "  --error-budget-gb <GB>  Rank every neuron/group by 512K-token error & promote top groups to Q6_0_ROCMFPX up to GB\n"
         "  --uniq-opt              (External UniQ plugin) Enable per-expert transform via libuniq_quant.so\n"
-        "  --uniq-budget-gb <GB>   (External UniQ plugin) Budgeted 3-rung allocation via libuniq_quant.so (+ --uniq-opt)\n"
+        "  --uniq-budget-gb <GB>   (External UniQ plugin) Budgeted 4-rung allocation (Q4->Q4_16->Q6->Q8) via libuniq_quant.so\n"
+        "  --bf16-core             (External UniQ plugin) Keep always-active core (attn/ssm/hc/shexp/lm_head) in source BF16/F16\n"
         "  --error-report <json>   Optional JSON output path for 512K-token per-neuron/group error ranking report\n"
         "  --gpu <id>              GPU device ID for accelerated Viterbi Trellis quantization (-1=CPU, default: GPU 1 if >=2 GPUs else 0)\n"
         "  --verify-gpu-viterbi    Run fast GPU Viterbi SQNR + preswizzle parity check on input model and exit\n"
@@ -926,7 +941,7 @@ const RocmfpxUniqPluginAPI * load_uniq_plugin(const char * argv0, std::string & 
             api->abi_version == ROCMFPX_UNIQ_PLUGIN_ABI_VERSION &&
             api->quantize_row_uniq4_16 &&
             api->compute_expert_transform &&
-            api->solve_mckp_3rung &&
+            api->solve_mckp_4rung &&
             api->plane_scale_grid &&
             api->classify_core_tier) {
             loaded_from = cand;
@@ -947,6 +962,7 @@ int main(int argc, char ** argv) {
     double error_budget_gb = 0.0;
     double uniq_budget_gb  = 0.0;
     bool   uniq_opt        = false;
+    bool   bf16_core       = false;
     std::string type_str = "auto";
     int hadamard_blk = 0;
     int trellis_beam = 8;
@@ -971,6 +987,7 @@ int main(int argc, char ** argv) {
         else if (a == "--error-budget-gb" && need(1))        error_budget_gb = std::atof(argv[++i]);
         else if (a == "--uniq-budget-gb" && need(1))         { uniq_budget_gb = std::atof(argv[++i]); uniq_opt = true; }
         else if (a == "--uniq-opt")                          uniq_opt = true;
+        else if (a == "--bf16-core")                         bf16_core = true;
         else if (a == "--error-report" && need(1))           error_report_path = argv[++i];
         else if (a == "--gpu" && need(1))                    gpu_dev = std::atoi(argv[++i]);
         else if (a == "--verify-gpu-viterbi")                verify_gpu = true;
@@ -1960,8 +1977,8 @@ int main(int argc, char ** argv) {
 
     std::unordered_map<std::string, TensorType> uniq_assigned_type;
     if (uniq_api && uniq_budget_gb > 0.0 && !copy_mode) {
-        std::fprintf(stderr, "\n[UNIQ-PLUGIN] Evaluating 3-rung MoE error across Q4_0 / Q4_16_UNIQ / Q6_0 (budget=%.2f GiB)...\n",
-                     uniq_budget_gb);
+        std::fprintf(stderr, "\n[UNIQ-PLUGIN] Evaluating 4-rung MoE error across Q4_0 / Q4_16_UNIQ / Q6_0 / Q8_0 (budget=%.2f GiB, bf16_core=%s)...\n",
+                     uniq_budget_gb, bf16_core ? "ON" : "OFF");
         std::vector<double> exp_prob;
         if (!im_dn_cnt.empty() && im_nl > 0 && im_ne > 0) {
             exp_prob.assign((size_t) im_nl * im_ne, 1.0 / (double) im_ne);
@@ -1995,12 +2012,12 @@ int main(int argc, char ** argv) {
             TensorType bt = ti.type;
             if (is_float && !is_sensitive_tensor(ti.name) && (ti.n_dims == 2 || ti.n_dims == 3) && ti.ne[1] >= 16 && (ti.ne[0] % 32 == 0)) {
                 if (is_moe_exp) bt = TensorType::Q4_0_ROCMI4;
-                else if (ti.name == "token_embd.weight" || ti.name == "output.weight" ||
+                else if (!bf16_core && (ti.name == "token_embd.weight" || ti.name == "output.weight" ||
                          ti.name.find("attn_q") != std::string::npos || ti.name.find("attn_k") != std::string::npos ||
                          ti.name.find("attn_v") != std::string::npos || ti.name.find("attn_output") != std::string::npos ||
-                         ti.name.find("nextn.") != std::string::npos) bt = TensorType::Q8_0;
+                         ti.name.find("nextn.") != std::string::npos)) bt = TensorType::Q8_0;
                 else {
-                    const int32_t cls = uniq_api->classify_core_tier(ti.name.c_str(), 1);
+                    const int32_t cls = uniq_api->classify_core_tier(ti.name.c_str(), 1, bf16_core ? 1 : 0);
                     if (cls == 0) bt = ti.type;
                     else if (cls == 2) bt = TensorType::Q6_0_ROCMFPX;
                     else if (cls == 3) bt = TensorType::Q8_0;
@@ -2013,7 +2030,8 @@ int main(int argc, char ** argv) {
             base_gpu_bytes += (size_t) np * (size_t) rp * row_nbytes(bt, ti.ne[0]);
         }
 
-        auto eval_moe_3rung = [&](const GgufTensorInfo & ti, int lid, double & s_q4, double & s_q416, double & s_q6) {
+        auto eval_moe_4rung = [&](const GgufTensorInfo & ti, int lid,
+                                  double & s_q4, double & s_q416, double & s_q6, double & s_q8) {
             const int64_t K        = ti.ne[0];
             const int64_t M_plane  = ti.ne[1];
             const int64_t n_planes = ti.ne[2] * ti.ne[3];
@@ -2022,7 +2040,7 @@ int main(int argc, char ** argv) {
             const uint8_t * raw_in = (const uint8_t *) src.mapped_ptr(ti);
             if (!raw_in) { raw_buf.resize(ti.nbytes); if (!src.read_tensor_slice(ti, 0, raw_buf.data(), ti.nbytes)) return; raw_in = raw_buf.data(); }
             const int thr = (int) std::min<int64_t>(n_threads, std::max<int64_t>(1, n_planes));
-            std::vector<double> t4((size_t) thr, 0.0), t416((size_t) thr, 0.0), t6((size_t) thr, 0.0);
+            std::vector<double> t4((size_t) thr, 0.0), t416((size_t) thr, 0.0), t6((size_t) thr, 0.0), t8((size_t) thr, 0.0);
             std::vector<std::thread> ws;
             ws.reserve((size_t) thr);
             for (int tw = 0; tw < thr; ++tw) {
@@ -2030,7 +2048,7 @@ int main(int argc, char ** argv) {
                 const int64_t p1 = n_planes * (tw + 1) / thr;
                 ws.emplace_back([&, tw, p0, p1]() {
                     std::vector<float> frow((size_t) K), tmp((size_t) K), srow((size_t) K);
-                    double l4 = 0.0, l416 = 0.0, l6 = 0.0;
+                    double l4 = 0.0, l416 = 0.0, l6 = 0.0, l8 = 0.0;
                     for (int64_t p = p0; p < p1; ++p) {
                         const float * hw = resolve_eff_imatrix_h(ti.name, K, n_planes, p);
                         const double p_wt = (!exp_prob.empty() && lid >= 0 && (uint32_t) lid < im_nl && p < (int64_t) im_ne)
@@ -2046,31 +2064,36 @@ int main(int argc, char ** argv) {
                         const float inv4 = 1.0f / sc4;
                         const float inv6 = 1.0f / sc6;
                         const int64_t step_m = std::max<int64_t>(1, M_plane / 64);
-                        double e4 = 0.0, e416 = 0.0, e6 = 0.0;
+                        double e4 = 0.0, e416 = 0.0, e6 = 0.0, e8 = 0.0;
                         int64_t n_samp = 0;
                         for (int64_t m = 0; m < M_plane; m += step_m) {
                             decode_uniq_row(ti.name, raw_in, ti.type, K, M_plane, in_rb, p, m, frow.data(), tmp);
                             for (int64_t c = 0; c < K; ++c) srow[(size_t) c] = frow[(size_t) c] * inv4;
-                            double r4 = 0.0, r416 = 0.0, r6 = 0.0;
+                            double r4 = 0.0, r416 = 0.0, r6 = 0.0, r8 = 0.0;
                             quantize_row_rocmi4_w(srow.data(), nullptr, K, hw, &r4);
                             uniq_api->quantize_row_uniq4_16(srow.data(), nullptr, K, hw, &r416);
                             for (int64_t c = 0; c < K; ++c) srow[(size_t) c] = frow[(size_t) c] * inv6;
                             quantize_row_rocmfp6_w(srow.data(), nullptr, K, hw, &r6);
+                            quantize_row_q8_0_w(frow.data(), nullptr, K, hw, &r8);
                             e4   += r4   * (double) sc4 * (double) sc4;
                             e416 += r416 * (double) sc4 * (double) sc4;
                             e6   += r6   * (double) sc6 * (double) sc6;
+                            e8   += r8;
                             ++n_samp;
                         }
                         const double scale_m = (n_samp > 0) ? ((double) M_plane / (double) n_samp) : 1.0;
                         l4   += p_wt * e4   * scale_m;
                         l416 += p_wt * e416 * scale_m;
                         l6   += p_wt * e6   * scale_m;
+                        l8   += p_wt * e8   * scale_m;
                     }
-                    t4[(size_t) tw] = l4; t416[(size_t) tw] = l416; t6[(size_t) tw] = l6;
+                    t4[(size_t) tw] = l4; t416[(size_t) tw] = l416; t6[(size_t) tw] = l6; t8[(size_t) tw] = l8;
                 });
             }
             for (auto & th : ws) th.join();
-            for (int tw = 0; tw < thr; ++tw) { s_q4 += t4[(size_t) tw]; s_q416 += t416[(size_t) tw]; s_q6 += t6[(size_t) tw]; }
+            for (int tw = 0; tw < thr; ++tw) {
+                s_q4 += t4[(size_t) tw]; s_q416 += t416[(size_t) tw]; s_q6 += t6[(size_t) tw]; s_q8 += t8[(size_t) tw];
+            }
         };
 
         std::vector<int> lids;
@@ -2095,8 +2118,9 @@ int main(int argc, char ** argv) {
                 it.bytes_q4    = bytes_of(tg, TensorType::Q4_0_ROCMI4) + bytes_of(tu, TensorType::Q4_0_ROCMI4);
                 it.bytes_uniq4 = bytes_of(tg, TensorType::Q4_16_UNIQ)  + bytes_of(tu, TensorType::Q4_16_UNIQ);
                 it.bytes_q6    = bytes_of(tg, TensorType::Q6_0_ROCMFPX)+ bytes_of(tu, TensorType::Q6_0_ROCMFPX);
-                eval_moe_3rung(tg, lid, it.err_q4, it.err_uniq4, it.err_q6);
-                eval_moe_3rung(tu, lid, it.err_q4, it.err_uniq4, it.err_q6);
+                it.bytes_q8    = bytes_of(tg, TensorType::Q8_0)        + bytes_of(tu, TensorType::Q8_0);
+                eval_moe_4rung(tg, lid, it.err_q4, it.err_uniq4, it.err_q6, it.err_q8);
+                eval_moe_4rung(tu, lid, it.err_q4, it.err_uniq4, it.err_q6, it.err_q8);
                 items.push_back(it);
                 item_names.push_back({ tg.name, tu.name });
             }
@@ -2108,27 +2132,30 @@ int main(int argc, char ** argv) {
                 it.bytes_q4    = bytes_of(td, TensorType::Q4_0_ROCMI4);
                 it.bytes_uniq4 = bytes_of(td, TensorType::Q4_16_UNIQ);
                 it.bytes_q6    = bytes_of(td, TensorType::Q6_0_ROCMFPX);
-                eval_moe_3rung(td, lid, it.err_q4, it.err_uniq4, it.err_q6);
+                it.bytes_q8    = bytes_of(td, TensorType::Q8_0);
+                eval_moe_4rung(td, lid, it.err_q4, it.err_uniq4, it.err_q6, it.err_q8);
                 items.push_back(it);
                 item_names.push_back({ td.name });
             }
         }
 
         const int64_t budget_bytes = (int64_t) (uniq_budget_gb * 1024.0 * 1024.0 * 1024.0);
-        const int64_t final_bytes  = uniq_api->solve_mckp_3rung(
+        const int64_t final_bytes  = uniq_api->solve_mckp_4rung(
             items.data(), (int32_t) items.size(), (int64_t) base_gpu_bytes, budget_bytes);
-        int n_q4 = 0, n_u4 = 0, n_q6 = 0;
+        int n_q4 = 0, n_u4 = 0, n_q6 = 0, n_q8 = 0;
         for (size_t gi = 0; gi < items.size(); ++gi) {
-            TensorType tt = (items[gi].out_rung == 2) ? TensorType::Q6_0_ROCMFPX
+            TensorType tt = (items[gi].out_rung == 3) ? TensorType::Q8_0
+                          : (items[gi].out_rung == 2) ? TensorType::Q6_0_ROCMFPX
                           : (items[gi].out_rung == 1) ? TensorType::Q4_16_UNIQ
                                                       : TensorType::Q4_0_ROCMI4;
-            if (items[gi].out_rung == 2) ++n_q6;
+            if (items[gi].out_rung == 3) ++n_q8;
+            else if (items[gi].out_rung == 2) ++n_q6;
             else if (items[gi].out_rung == 1) ++n_u4;
             else ++n_q4;
             for (const auto & tn : item_names[gi]) uniq_assigned_type[tn] = tt;
         }
-        std::fprintf(stderr, "[UNIQ-PLUGIN] 3-rung allocation: Q4_0=%d, Q4_16_UNIQ=%d, Q6_0=%d | est GPU=%.2f GiB / budget=%.2f GiB\n",
-                     n_q4, n_u4, n_q6,
+        std::fprintf(stderr, "[UNIQ-PLUGIN] 4-rung allocation: Q4_0=%d, Q4_16_UNIQ=%d, Q6_0=%d, Q8_0=%d | est GPU=%.2f GiB / budget=%.2f GiB\n",
+                     n_q4, n_u4, n_q6, n_q8,
                      (double) final_bytes / (1024.0 * 1024.0 * 1024.0), uniq_budget_gb);
     }
 
@@ -2496,7 +2523,7 @@ int main(int argc, char ** argv) {
                 if (uit != uniq_assigned_type.end()) {
                     tgt = uit->second;
                 } else {
-                    const int32_t cls = uniq_api->classify_core_tier(ti.name.c_str(), out_cfg.n_expert > 0 ? 1 : 0);
+                    const int32_t cls = uniq_api->classify_core_tier(ti.name.c_str(), out_cfg.n_expert > 0 ? 1 : 0, bf16_core ? 1 : 0);
                     if (cls == 0)      tgt = ti.type;
                     else if (cls == 1) tgt = TensorType::Q4_16_UNIQ;
                     else if (cls == 2) tgt = TensorType::Q6_0_ROCMFPX;
@@ -2514,7 +2541,7 @@ int main(int argc, char ** argv) {
                     tgt = TensorType::Q6_0_ROCMFPX;
                 }
             } else if (uniq_api && req_type == TensorType::Q4_16_UNIQ) {
-                const int32_t cls = uniq_api->classify_core_tier(ti.name.c_str(), out_cfg.n_expert > 0 ? 1 : 0);
+                const int32_t cls = uniq_api->classify_core_tier(ti.name.c_str(), out_cfg.n_expert > 0 ? 1 : 0, bf16_core ? 1 : 0);
                 if (cls == 0)      tgt = ti.type;
                 else if (cls == 1) tgt = TensorType::Q4_16_UNIQ;
                 else if (cls == 2) tgt = TensorType::Q6_0_ROCMFPX;
@@ -2522,7 +2549,7 @@ int main(int argc, char ** argv) {
             }
             if (ti.name == "output.weight" && lm_head_q4) {
                 tgt = (ti.ne[0] % 32 == 0) ? TensorType::Q4_0_ROCMI4 : ti.type;
-            } else if (ti.name == "token_embd.weight" || ti.name == "output.weight" ||
+            } else if (!(uniq_api && bf16_core) && (ti.name == "token_embd.weight" || ti.name == "output.weight" ||
                 ti.name.find("attn_kv_b.weight") != std::string::npos ||
                 ti.name.find("attn_q_a.weight") != std::string::npos ||
                 ti.name.find("attn_q_b.weight") != std::string::npos ||
@@ -2535,7 +2562,7 @@ int main(int argc, char ** argv) {
                 ti.name.find("nextn.embed_tokens.weight") != std::string::npos ||
                 ti.name.find("nextn.shared_head.weight") != std::string::npos ||
                 (out_cfg.n_expert > 0 && ti.name.rfind("blk.0.ffn_", 0) == 0 &&
-                 ti.name.find("_exps.") == std::string::npos)) {
+                 ti.name.find("_exps.") == std::string::npos))) {
                 // Keep embeddings, lm_head, attention projections on MoE models, MTP eh_proj, and MoE dense L0 at Q8_0!
                 tgt = (ti.ne[0] % 32 == 0) ? TensorType::Q8_0 : ti.type;
             }
@@ -2713,6 +2740,7 @@ int main(int argc, char ** argv) {
         if (uniq_api->format_str)     meta.set("uniq.format",    Json::make_str(uniq_api->format_str));
         if (uniq_api->license_str)    meta.set("uniq.license",   Json::make_str(uniq_api->license_str));
         meta.set("uniq.sinq_paired_perm", Json::make_str(uniq_opt ? "true" : "false"));
+        meta.set("uniq.bf16_core",        Json::make_str(bf16_core ? "true" : "false"));
     }
     hdr.set("__metadata__", std::move(meta));
 
