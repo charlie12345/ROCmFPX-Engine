@@ -1871,6 +1871,37 @@ void MemoryManager::preswizzle_tile16(const uint8_t * src, uint8_t * dst,
         return;
     }
 
+    // For Q4_16_UNIQ (18B = 16B split-half nibbles + 2B per-16 UE4M3 scales e[2]): 16 rows x 1 K-block = 288 bytes.
+    if (type == TensorType::Q4_16_UNIQ) {
+        const size_t tile_blk_bytes = 16 * 18;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            uint8_t * dt = dst + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                uint8_t *  db  = dt + (size_t) bk * tile_blk_bytes;
+                uint32_t * q32 = (uint32_t *) db;
+                uint16_t * e16 = (uint16_t *) (db + 256);
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        const uint8_t * sb = src + (size_t) rr * row_bytes + (size_t) bk * 18;
+                        uint32_t w[4]; uint16_t ev;
+                        std::memcpy(w,   sb,      16);
+                        std::memcpy(&ev, sb + 16,  2);
+                        q32[0 * 16 + r] = w[0];
+                        q32[1 * 16 + r] = w[1];
+                        q32[2 * 16 + r] = w[2];
+                        q32[3 * 16 + r] = w[3];
+                        e16[r] = ev;
+                    } else {
+                        q32[0 * 16 + r] = 0; q32[1 * 16 + r] = 0; q32[2 * 16 + r] = 0; q32[3 * 16 + r] = 0;
+                        e16[r] = 0;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     // For byte-packed 17B ROCmI4/ROCmFP4 blocks: group 16 rows per K-block (zero-padding tail rows if n_rows % 16 != 0).
     if (type == TensorType::Q4_0_ROCMI4 || type == TensorType::Q4_0_ROCMFP4_FAST) {
         const size_t tile_blk_bytes = 16 * 17;
@@ -2180,6 +2211,29 @@ void MemoryManager::unswizzle_tile16(const uint8_t * src, uint8_t * dst,
                         uint16_t ev = e16[r];
                         std::memcpy(db,      w,   24);
                         std::memcpy(db + 24, &ev,  2);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (type == TensorType::Q4_16_UNIQ) {
+        const size_t tile_blk_bytes = 16 * 18;
+        for (int64_t t = 0; t < n_tiles; ++t) {
+            const uint8_t * st = src + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+            for (int64_t bk = 0; bk < n_blocks_k; ++bk) {
+                const uint8_t *  sb  = st + (size_t) bk * tile_blk_bytes;
+                const uint32_t * q32 = (const uint32_t *) sb;
+                const uint16_t * e16 = (const uint16_t *) (sb + 256);
+                for (int r = 0; r < 16; ++r) {
+                    const int64_t rr = t * 16 + r;
+                    if (rr < n_rows) {
+                        uint8_t * db = dst + (size_t) rr * row_bytes + (size_t) bk * 18;
+                        uint32_t w[4] = { q32[0 * 16 + r], q32[1 * 16 + r], q32[2 * 16 + r], q32[3 * 16 + r] };
+                        uint16_t ev = e16[r];
+                        std::memcpy(db,      w,   16);
+                        std::memcpy(db + 16, &ev,  2);
                     }
                 }
             }
@@ -2551,7 +2605,7 @@ bool MemoryManager::load_tensor(const GgufFile & file,
          ti.type == TensorType::Q4_T_ROCMFPX || ti.type == TensorType::Q4_0_ROCMI4 ||
          ti.type == TensorType::Q4_0_ROCMFP4_FAST ||
          ti.type == TensorType::Q2_0_ROCME8 || ti.type == TensorType::Q2_0_ROCMFPX ||
-         ti.type == TensorType::Q6_0_ROCMFPX ||
+         ti.type == TensorType::Q6_0_ROCMFPX || ti.type == TensorType::Q4_16_UNIQ ||
          ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K || is_ggml_swiz_quant(ti.type)) &&
         ((ti.n_dims == 2 && ti.ne[1] >= 16) || (ti.n_dims == 3 && (ti.ne[1] % 16 == 0)));
 
@@ -2718,7 +2772,7 @@ bool MemoryManager::load_tensor(const GgufFile & file,
              ti.type == TensorType::Q4_T_ROCMFPX || ti.type == TensorType::Q4_0_ROCMI4 ||
              ti.type == TensorType::Q4_0_ROCMFP4_FAST ||
              ti.type == TensorType::Q2_0_ROCME8 || ti.type == TensorType::Q2_0_ROCMFPX ||
-             ti.type == TensorType::Q6_0_ROCMFPX ||
+             ti.type == TensorType::Q6_0_ROCMFPX || ti.type == TensorType::Q4_16_UNIQ ||
              ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K || is_ggml_swiz_quant(ti.type)) &&
             ((ti.n_dims == 2 && out.ne[1] >= 16) || (ti.n_dims == 3 && (out.ne[1] % 16 == 0)))) {
             const int64_t n_planes   = out.ne[2] * out.ne[3];
@@ -2903,7 +2957,7 @@ bool MemoryManager::load_tensor_ranges(const GgufFile & file,
          ti.type == TensorType::Q4_T_ROCMFPX || ti.type == TensorType::Q4_0_ROCMI4 ||
          ti.type == TensorType::Q4_0_ROCMFP4_FAST ||
          ti.type == TensorType::Q2_0_ROCME8 || ti.type == TensorType::Q2_0_ROCMFPX ||
-         ti.type == TensorType::Q6_0_ROCMFPX ||
+         ti.type == TensorType::Q6_0_ROCMFPX || ti.type == TensorType::Q4_16_UNIQ ||
          ti.type == TensorType::Q8_0 || ti.type == TensorType::Q6_K || is_ggml_swiz_quant(ti.type));
 
     // Zero-CPU-preswizzle range gather for pre-swizzled tensors on disk!

@@ -4,6 +4,7 @@
 #include "rocmfpx/json.hpp"
 #include "rocmfpx/memory.hpp"
 #include "rocmfpx/types.hpp"
+#include "rocmfpx/uniq_plugin.h"
 
 #include <algorithm>
 #include <array>
@@ -23,6 +24,9 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 using namespace rocmfpx;
 
@@ -771,6 +775,7 @@ bool should_preswizzle_tensor(const std::string & name, TensorType type, uint32_
     if (type != TensorType::Q1_5_ROCMFPX &&
         type != TensorType::Q2_T_ROCMFPX && type != TensorType::Q3_T_ROCMFPX &&
         type != TensorType::Q4_T_ROCMFPX && type != TensorType::Q4_0_ROCMI4 &&
+        type != TensorType::Q4_16_UNIQ &&
         type != TensorType::Q4_0_ROCMFP4_FAST &&
         type != TensorType::Q2_0_ROCME8 && type != TensorType::Q2_0_ROCMFPX &&
         type != TensorType::Q6_0_ROCMFPX &&
@@ -805,6 +810,7 @@ TensorType parse_quant_type(const std::string & s, bool & is_copy, int & hybrid_
     }
     if (u == "FPX-4" || u == "FPX_4" || u == "FPX4" ||
         u == "Q4_0_ROCMI4" || u == "ROCMI4" || u == "Q4_I4") return TensorType::Q4_0_ROCMI4;
+    if (u == "UNIQ-4" || u == "UNIQ4" || u == "Q4_16_UNIQ" || u == "SQ4_16" || u == "FPX-4.5") return TensorType::Q4_16_UNIQ;
     if (u == "FPX-4-HQ" || u == "FPX_4_HQ" || u == "FPX4-HQ" || u == "FPX4HQ" ||
         u == "Q4_T_ROCMFPX" || u == "Q4_T" || u == "TRELLIS4") return TensorType::Q4_T_ROCMFPX;
     if (u == "FPX-6" || u == "FPX_6" || u == "FPX6" ||
@@ -854,6 +860,7 @@ void print_usage() {
         "  FPX-2                   ~2.50 bpw | Large MoEs (E8-lattice Q2_0_ROCME8 MoE + Q4_0_ROCMI4 trunk + Q8_0 core)\n"
         "  FPX-3                   ~3.05 bpw | High-throughput balanced (Q2_0_ROCME8 gate/up + Q4_0_ROCMI4 down/trunk)\n"
         "  FPX-4                   ~4.25 bpw | Everyday sweet spot: max speed native AMD INT4 (Q4_0_ROCMI4 + Q8_0 core)\n"
+        "  UNIQ-4 (plugin)         ~4.50 bpw | External UniQ plugin via ROCMFPX_UNIQ_PLUGIN / libuniq_quant.so (Q4_16_UNIQ)\n"
         "  FPX-4-HQ                ~4.30 bpw | Near-lossless 4-bit ROCmTrellis codebook (Q4_T_ROCMFPX + Q8_0 core)\n"
         "  FPX-6                   ~6.25 bpw | High-precision branchless SWAR 6-bit (Q6_0_ROCMFPX + Q8_0 core)\n"
         "  FPX-8                   ~8.50 bpw | Near-lossless reference / drafters (Q8_0 pre-swizzled)\n"
@@ -867,6 +874,8 @@ void print_usage() {
         "  --skip-ple              Do not emit per_layer_token_embd.weight in output (reuse external --ple shard)\n"
         "  --imatrix <path>        Optional FPXI0001 calibration importance matrix for Hessian-weighted quant\n"
         "  --error-budget-gb <GB>  Rank every neuron/group by 512K-token error & promote top groups to Q6_0_ROCMFPX up to GB\n"
+        "  --uniq-opt              (External UniQ plugin) Enable per-expert transform via libuniq_quant.so\n"
+        "  --uniq-budget-gb <GB>   (External UniQ plugin) Budgeted 3-rung allocation via libuniq_quant.so (+ --uniq-opt)\n"
         "  --error-report <json>   Optional JSON output path for 512K-token per-neuron/group error ranking report\n"
         "  --gpu <id>              GPU device ID for accelerated Viterbi Trellis quantization (-1=CPU, default: GPU 1 if >=2 GPUs else 0)\n"
         "  --verify-gpu-viterbi    Run fast GPU Viterbi SQNR + preswizzle parity check on input model and exit\n"
@@ -879,6 +888,54 @@ void print_usage() {
     );
 }
 
+const RocmfpxUniqPluginAPI * load_uniq_plugin(const char * argv0, std::string & loaded_from) {
+    std::vector<std::string> candidates;
+    if (const char * env_p = std::getenv("ROCMFPX_UNIQ_PLUGIN"); env_p && *env_p) {
+        candidates.emplace_back(env_p);
+    }
+    if (argv0 && *argv0) {
+        std::filesystem::path self_dir = std::filesystem::path(argv0).parent_path();
+        if (!self_dir.empty()) {
+#ifdef _WIN32
+            candidates.push_back((self_dir / "uniq_quant.dll").string());
+#else
+            candidates.push_back((self_dir / "libuniq_quant.so").string());
+#endif
+        }
+    }
+#ifdef _WIN32
+    candidates.emplace_back("uniq_quant.dll");
+#else
+    candidates.emplace_back("libuniq_quant.so");
+#endif
+
+    for (const std::string & cand : candidates) {
+        if (cand.empty()) continue;
+#ifdef _WIN32
+        HMODULE h = ::LoadLibraryA(cand.c_str());
+        if (!h) continue;
+        auto fn = reinterpret_cast<RocmfpxUniqPluginGetApiFn>(::GetProcAddress(h, ROCMFPX_UNIQ_PLUGIN_ENTRY_SYMBOL));
+#else
+        void * h = ::dlopen(cand.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!h) continue;
+        auto fn = reinterpret_cast<RocmfpxUniqPluginGetApiFn>(::dlsym(h, ROCMFPX_UNIQ_PLUGIN_ENTRY_SYMBOL));
+#endif
+        if (!fn) continue;
+        const RocmfpxUniqPluginAPI * api = fn();
+        if (api &&
+            api->abi_version == ROCMFPX_UNIQ_PLUGIN_ABI_VERSION &&
+            api->quantize_row_uniq4_16 &&
+            api->compute_expert_transform &&
+            api->solve_mckp_3rung &&
+            api->plane_scale_grid &&
+            api->classify_core_tier) {
+            loaded_from = cand;
+            return api;
+        }
+    }
+    return nullptr;
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -888,6 +945,8 @@ int main(int argc, char ** argv) {
     std::string imatrix_path;
     std::string error_report_path;
     double error_budget_gb = 0.0;
+    double uniq_budget_gb  = 0.0;
+    bool   uniq_opt        = false;
     std::string type_str = "auto";
     int hadamard_blk = 0;
     int trellis_beam = 8;
@@ -910,6 +969,8 @@ int main(int argc, char ** argv) {
         else if (a == "--skip-ple")                          skip_ple = true;
         else if (a == "--imatrix" && need(1))                imatrix_path = argv[++i];
         else if (a == "--error-budget-gb" && need(1))        error_budget_gb = std::atof(argv[++i]);
+        else if (a == "--uniq-budget-gb" && need(1))         { uniq_budget_gb = std::atof(argv[++i]); uniq_opt = true; }
+        else if (a == "--uniq-opt")                          uniq_opt = true;
         else if (a == "--error-report" && need(1))           error_report_path = argv[++i];
         else if (a == "--gpu" && need(1))                    gpu_dev = std::atoi(argv[++i]);
         else if (a == "--verify-gpu-viterbi")                verify_gpu = true;
@@ -937,6 +998,25 @@ int main(int argc, char ** argv) {
     if (!verify_gpu && !copy_mode && req_type == TensorType::UNKNOWN) {
         std::fprintf(stderr, "rocmfpx-quantize: unknown target type '%s'\n", type_str.c_str());
         return 1;
+    }
+
+    const RocmfpxUniqPluginAPI * uniq_api = nullptr;
+    std::string uniq_plugin_path;
+    if (!verify_gpu && !copy_mode &&
+        (req_type == TensorType::Q4_16_UNIQ || uniq_opt || uniq_budget_gb > 0.0)) {
+        uniq_api = load_uniq_plugin(argc > 0 ? argv[0] : "", uniq_plugin_path);
+        if (!uniq_api) {
+            std::fprintf(
+                stderr,
+                "rocmfpx-quantize: UniQ runtime kernels (Q4_16_UNIQ) are built into rocmfpx-engine,\n"
+                "                  but UniQ quantization requires the external plugin library (`libuniq_quant.so`).\n"
+                "                  Set ROCMFPX_UNIQ_PLUGIN=/path/to/libuniq_quant.so or place it next to rocmfpx-quantize.\n");
+            return 2;
+        }
+        std::fprintf(stderr, "rocmfpx-quantize: loaded external plugin %s (%s) from %s\n",
+                     uniq_api->quantizer_name ? uniq_api->quantizer_name : "UniQ",
+                     uniq_api->license_str    ? uniq_api->license_str    : "unknown",
+                     uniq_plugin_path.c_str());
     }
 
     // Native Mistral 5 / NemoChonk-Nano-95B-A7B direct safetensors -> rocmfpx_v1 packer!
@@ -1735,6 +1815,323 @@ int main(int argc, char ** argv) {
         return nullptr;
     };
 
+    // External UniQ plugin host hooks (0.00% runtime overhead when plugin is not active).
+    struct UniqLayerXform {
+        int64_t               n_exp = 0;
+        int64_t               ff    = 0;
+        std::vector<uint16_t> perm;   // [n_exp * ff]: new_idx k -> orig_idx j
+        std::vector<float>    alpha;  // [n_exp * ff]: indexed by orig_idx j
+        std::vector<float>    h_dn;   // [n_exp * ff]: indexed by new_idx k
+    };
+    std::unordered_map<int, UniqLayerXform> uniq_xform_by_l;
+    if (uniq_api && uniq_opt && !copy_mode) {
+        std::unordered_map<int, const GgufTensorInfo *> ug_by_l, uu_by_l, ud_by_l;
+        for (const auto & ti : src.tensors()) {
+            const int lid = parse_blk_layer_idx(ti.name);
+            const bool is_f = (ti.type == TensorType::F32 || ti.type == TensorType::F16 || ti.type == TensorType::BF16);
+            if (lid >= 0 && is_f && ti.n_dims == 3 && (ti.ne[0] % 32 == 0)) {
+                if (ti.name.find("ffn_gate_exps.weight") != std::string::npos)      ug_by_l[lid] = &ti;
+                else if (ti.name.find("ffn_up_exps.weight") != std::string::npos)   uu_by_l[lid] = &ti;
+                else if (ti.name.find("ffn_down_exps.weight") != std::string::npos) ud_by_l[lid] = &ti;
+            }
+        }
+        std::vector<int> xlids;
+        for (const auto & kv : ud_by_l) {
+            if (ug_by_l.count(kv.first) && uu_by_l.count(kv.first)) xlids.push_back(kv.first);
+        }
+        std::sort(xlids.begin(), xlids.end());
+        const double t_u0 = (double) std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+        for (int lid : xlids) {
+            const GgufTensorInfo & tu = *uu_by_l[lid];
+            const GgufTensorInfo & td = *ud_by_l[lid];
+            const int64_t ff    = td.ne[0];
+            const int64_t d_mod = td.ne[1];
+            const int64_t n_exp = td.ne[2] * td.ne[3];
+            if (tu.ne[1] != ff || tu.ne[2] * tu.ne[3] != n_exp || ff > 65535) continue;
+
+            UniqLayerXform xf;
+            xf.n_exp = n_exp;
+            xf.ff    = ff;
+            xf.perm.resize((size_t) n_exp * (size_t) ff);
+            xf.alpha.resize((size_t) n_exp * (size_t) ff, 1.0f);
+            xf.h_dn.resize((size_t) n_exp * (size_t) ff, 1.0f);
+
+            const size_t u_rb = row_nbytes(tu.type, tu.ne[0]);
+            const size_t d_rb = row_nbytes(td.type, ff);
+            std::vector<uint8_t> u_buf, d_buf;
+            const uint8_t * u_raw = (const uint8_t *) src.mapped_ptr(tu);
+            if (!u_raw) { u_buf.resize(tu.nbytes); if (!src.read_tensor_slice(tu, 0, u_buf.data(), tu.nbytes)) continue; u_raw = u_buf.data(); }
+            const uint8_t * d_raw = (const uint8_t *) src.mapped_ptr(td);
+            if (!d_raw) { d_buf.resize(td.nbytes); if (!src.read_tensor_slice(td, 0, d_buf.data(), td.nbytes)) continue; d_raw = d_buf.data(); }
+
+            const int thr = (int) std::min<int64_t>(n_threads, std::max<int64_t>(1, n_exp));
+            std::vector<std::thread> ws;
+            ws.reserve((size_t) thr);
+            for (int tw = 0; tw < thr; ++tw) {
+                const int64_t e0 = n_exp * tw / thr;
+                const int64_t e1 = n_exp * (tw + 1) / thr;
+                ws.emplace_back([&, e0, e1]() {
+                    std::vector<float> urow((size_t) tu.ne[0]);
+                    std::vector<float> drow((size_t) ff);
+                    std::vector<float> w_dn_max((size_t) ff), w_up_max((size_t) ff);
+                    for (int64_t e = e0; e < e1; ++e) {
+                        std::fill(w_dn_max.begin(), w_dn_max.end(), 0.0f);
+                        for (int64_t m = 0; m < d_mod; ++m) {
+                            decode_row_to_f32(d_raw + (size_t) (e * d_mod + m) * d_rb, td.type, ff, drow.data());
+                            for (int64_t j = 0; j < ff; ++j) {
+                                float a = std::abs(drow[(size_t) j]);
+                                if (a > w_dn_max[(size_t) j]) w_dn_max[(size_t) j] = a;
+                            }
+                        }
+                        float up_amax = 0.0f;
+                        for (int64_t j = 0; j < ff; ++j) {
+                            decode_row_to_f32(u_raw + (size_t) (e * ff + j) * u_rb, tu.type, tu.ne[0], urow.data());
+                            float rm = 0.0f;
+                            for (int64_t c = 0; c < tu.ne[0]; ++c) rm = std::max(rm, std::abs(urow[(size_t) c]));
+                            w_up_max[(size_t) j] = rm;
+                            if (rm > up_amax) up_amax = rm;
+                        }
+                        const float * h_dn = resolve_imatrix_h(td.name, ff, n_exp, e);
+                        const size_t base = (size_t) e * (size_t) ff;
+                        uniq_api->compute_expert_transform(
+                            ff, w_dn_max.data(), w_up_max.data(), up_amax, h_dn,
+                            xf.perm.data() + base, xf.alpha.data() + base, xf.h_dn.data() + base);
+                    }
+                });
+            }
+            for (auto & th : ws) th.join();
+            uniq_xform_by_l[lid] = std::move(xf);
+        }
+        const double t_u1 = (double) std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (!uniq_xform_by_l.empty()) {
+            std::fprintf(stderr, "[UNIQ-PLUGIN] Prepared %zu MoE layer transforms in %.2fs\n",
+                         uniq_xform_by_l.size(), (t_u1 - t_u0) * 1e-3);
+        }
+    }
+
+    auto resolve_eff_imatrix_h = [&](const std::string & tname, int64_t K, int64_t n_planes, int64_t plane_idx) -> const float * {
+        if (!uniq_xform_by_l.empty() && tname.find("ffn_down_exps.weight") != std::string::npos) {
+            const int lid = parse_blk_layer_idx(tname);
+            auto it = uniq_xform_by_l.find(lid);
+            if (it != uniq_xform_by_l.end() && it->second.ff == K && it->second.n_exp == n_planes &&
+                plane_idx >= 0 && plane_idx < n_planes) {
+                return it->second.h_dn.data() + (size_t) plane_idx * (size_t) K;
+            }
+        }
+        return resolve_imatrix_h(tname, K, n_planes, plane_idx);
+    };
+
+    auto decode_uniq_row = [&](const std::string & tname, const uint8_t * raw_in, TensorType stype,
+                               int64_t K, int64_t M_plane, size_t in_rb,
+                               int64_t p_idx, int64_t m_idx, float * dst, std::vector<float> & tmp) {
+        if (!uniq_xform_by_l.empty()) {
+            const int lid = parse_blk_layer_idx(tname);
+            auto it = uniq_xform_by_l.find(lid);
+            if (it != uniq_xform_by_l.end() && p_idx >= 0 && p_idx < it->second.n_exp) {
+                const auto & xf = it->second;
+                const size_t base = (size_t) p_idx * (size_t) xf.ff;
+                if (tname.find("ffn_gate_exps.weight") != std::string::npos && M_plane == xf.ff) {
+                    const int64_t src_m = (int64_t) xf.perm[base + (size_t) m_idx];
+                    decode_row_to_f32(raw_in + (size_t) (p_idx * M_plane + src_m) * in_rb, stype, K, dst);
+                    return;
+                }
+                if (tname.find("ffn_up_exps.weight") != std::string::npos && M_plane == xf.ff) {
+                    const int64_t src_m = (int64_t) xf.perm[base + (size_t) m_idx];
+                    const float a = xf.alpha[base + (size_t) src_m];
+                    decode_row_to_f32(raw_in + (size_t) (p_idx * M_plane + src_m) * in_rb, stype, K, dst);
+                    for (int64_t c = 0; c < K; ++c) dst[c] *= a;
+                    return;
+                }
+                if (tname.find("ffn_down_exps.weight") != std::string::npos && K == xf.ff) {
+                    if ((int64_t) tmp.size() < K) tmp.resize((size_t) K);
+                    decode_row_to_f32(raw_in + (size_t) (p_idx * M_plane + m_idx) * in_rb, stype, K, tmp.data());
+                    for (int64_t k = 0; k < K; ++k) {
+                        const uint16_t j = xf.perm[base + (size_t) k];
+                        dst[k] = tmp[j] / xf.alpha[base + (size_t) j];
+                    }
+                    return;
+                }
+            }
+        }
+        decode_row_to_f32(raw_in + (size_t) (p_idx * M_plane + m_idx) * in_rb, stype, K, dst);
+    };
+
+    std::unordered_map<std::string, TensorType> uniq_assigned_type;
+    if (uniq_api && uniq_budget_gb > 0.0 && !copy_mode) {
+        std::fprintf(stderr, "\n[UNIQ-PLUGIN] Evaluating 3-rung MoE error across Q4_0 / Q4_16_UNIQ / Q6_0 (budget=%.2f GiB)...\n",
+                     uniq_budget_gb);
+        std::vector<double> exp_prob;
+        if (!im_dn_cnt.empty() && im_nl > 0 && im_ne > 0) {
+            exp_prob.assign((size_t) im_nl * im_ne, 1.0 / (double) im_ne);
+            for (uint32_t il = 0; il < im_nl; ++il) {
+                double sum = 0.0;
+                for (uint32_t e = 0; e < im_ne; ++e) sum += (double) im_dn_cnt[(size_t) il * im_ne + e];
+                if (sum > 0.0) {
+                    for (uint32_t e = 0; e < im_ne; ++e) {
+                        exp_prob[(size_t) il * im_ne + e] = (double) im_dn_cnt[(size_t) il * im_ne + e] / sum;
+                    }
+                }
+            }
+        }
+
+        size_t base_gpu_bytes = 0;
+        std::unordered_map<int, const GgufTensorInfo *> gate_by_l, up_by_l, down_by_l;
+        for (const auto & ti : src.tensors()) {
+            if (ti.name.rfind("__rocmfpx__.", 0) == 0) continue;
+            if (ti.name.find("per_layer_token_embd") != std::string::npos) continue;
+            const int lid = parse_blk_layer_idx(ti.name);
+            const bool is_float = (ti.type == TensorType::F32 || ti.type == TensorType::F16 || ti.type == TensorType::BF16);
+            if (is_float && ti.n_dims == 3 && (ti.ne[0] % 32 == 0)) {
+                if (ti.name.find("ffn_gate_exps.weight") != std::string::npos)      gate_by_l[lid] = &ti;
+                else if (ti.name.find("ffn_up_exps.weight") != std::string::npos)   up_by_l[lid]   = &ti;
+                else if (ti.name.find("ffn_down_exps.weight") != std::string::npos) down_by_l[lid] = &ti;
+            }
+            const bool is_moe_exp = (ti.n_dims == 3 &&
+                                     (ti.name.find("ffn_gate_exps.weight") != std::string::npos ||
+                                      ti.name.find("ffn_up_exps.weight")   != std::string::npos ||
+                                      ti.name.find("ffn_down_exps.weight") != std::string::npos));
+            TensorType bt = ti.type;
+            if (is_float && !is_sensitive_tensor(ti.name) && (ti.n_dims == 2 || ti.n_dims == 3) && ti.ne[1] >= 16 && (ti.ne[0] % 32 == 0)) {
+                if (is_moe_exp) bt = TensorType::Q4_0_ROCMI4;
+                else if (ti.name == "token_embd.weight" || ti.name == "output.weight" ||
+                         ti.name.find("attn_q") != std::string::npos || ti.name.find("attn_k") != std::string::npos ||
+                         ti.name.find("attn_v") != std::string::npos || ti.name.find("attn_output") != std::string::npos ||
+                         ti.name.find("nextn.") != std::string::npos) bt = TensorType::Q8_0;
+                else {
+                    const int32_t cls = uniq_api->classify_core_tier(ti.name.c_str(), 1);
+                    if (cls == 0) bt = ti.type;
+                    else if (cls == 2) bt = TensorType::Q6_0_ROCMFPX;
+                    else if (cls == 3) bt = TensorType::Q8_0;
+                    else bt = TensorType::Q4_16_UNIQ;
+                }
+            }
+            const int64_t np = ti.ne[2] * ti.ne[3];
+            const int64_t rp = (should_preswizzle_tensor(ti.name, bt, ti.n_dims, ti.ne) && do_preswizzle)
+                                   ? ((ti.ne[1] + 15) & ~15ll) : ti.ne[1];
+            base_gpu_bytes += (size_t) np * (size_t) rp * row_nbytes(bt, ti.ne[0]);
+        }
+
+        auto eval_moe_3rung = [&](const GgufTensorInfo & ti, int lid, double & s_q4, double & s_q416, double & s_q6) {
+            const int64_t K        = ti.ne[0];
+            const int64_t M_plane  = ti.ne[1];
+            const int64_t n_planes = ti.ne[2] * ti.ne[3];
+            const size_t  in_rb    = row_nbytes(ti.type, K);
+            std::vector<uint8_t> raw_buf;
+            const uint8_t * raw_in = (const uint8_t *) src.mapped_ptr(ti);
+            if (!raw_in) { raw_buf.resize(ti.nbytes); if (!src.read_tensor_slice(ti, 0, raw_buf.data(), ti.nbytes)) return; raw_in = raw_buf.data(); }
+            const int thr = (int) std::min<int64_t>(n_threads, std::max<int64_t>(1, n_planes));
+            std::vector<double> t4((size_t) thr, 0.0), t416((size_t) thr, 0.0), t6((size_t) thr, 0.0);
+            std::vector<std::thread> ws;
+            ws.reserve((size_t) thr);
+            for (int tw = 0; tw < thr; ++tw) {
+                const int64_t p0 = n_planes * tw / thr;
+                const int64_t p1 = n_planes * (tw + 1) / thr;
+                ws.emplace_back([&, tw, p0, p1]() {
+                    std::vector<float> frow((size_t) K), tmp((size_t) K), srow((size_t) K);
+                    double l4 = 0.0, l416 = 0.0, l6 = 0.0;
+                    for (int64_t p = p0; p < p1; ++p) {
+                        const float * hw = resolve_eff_imatrix_h(ti.name, K, n_planes, p);
+                        const double p_wt = (!exp_prob.empty() && lid >= 0 && (uint32_t) lid < im_nl && p < (int64_t) im_ne)
+                                                ? exp_prob[(size_t) lid * im_ne + (size_t) p]
+                                                : (1.0 / (double) std::max<int64_t>(1, n_planes));
+                        float am = 0.0f;
+                        for (int64_t m = 0; m < M_plane; ++m) {
+                            decode_uniq_row(ti.name, raw_in, ti.type, K, M_plane, in_rb, p, m, frow.data(), tmp);
+                            for (int64_t c = 0; c < K; ++c) am = std::max(am, std::abs(frow[(size_t) c]));
+                        }
+                        const float sc4 = (am > 0.0f) ? std::max(am / (7.5f  * 128.0f), 1e-7f) : 1.0f;
+                        const float sc6 = (am > 0.0f) ? std::max(am / (31.5f * 128.0f), 1e-7f) : 1.0f;
+                        const float inv4 = 1.0f / sc4;
+                        const float inv6 = 1.0f / sc6;
+                        const int64_t step_m = std::max<int64_t>(1, M_plane / 64);
+                        double e4 = 0.0, e416 = 0.0, e6 = 0.0;
+                        int64_t n_samp = 0;
+                        for (int64_t m = 0; m < M_plane; m += step_m) {
+                            decode_uniq_row(ti.name, raw_in, ti.type, K, M_plane, in_rb, p, m, frow.data(), tmp);
+                            for (int64_t c = 0; c < K; ++c) srow[(size_t) c] = frow[(size_t) c] * inv4;
+                            double r4 = 0.0, r416 = 0.0, r6 = 0.0;
+                            quantize_row_rocmi4_w(srow.data(), nullptr, K, hw, &r4);
+                            uniq_api->quantize_row_uniq4_16(srow.data(), nullptr, K, hw, &r416);
+                            for (int64_t c = 0; c < K; ++c) srow[(size_t) c] = frow[(size_t) c] * inv6;
+                            quantize_row_rocmfp6_w(srow.data(), nullptr, K, hw, &r6);
+                            e4   += r4   * (double) sc4 * (double) sc4;
+                            e416 += r416 * (double) sc4 * (double) sc4;
+                            e6   += r6   * (double) sc6 * (double) sc6;
+                            ++n_samp;
+                        }
+                        const double scale_m = (n_samp > 0) ? ((double) M_plane / (double) n_samp) : 1.0;
+                        l4   += p_wt * e4   * scale_m;
+                        l416 += p_wt * e416 * scale_m;
+                        l6   += p_wt * e6   * scale_m;
+                    }
+                    t4[(size_t) tw] = l4; t416[(size_t) tw] = l416; t6[(size_t) tw] = l6;
+                });
+            }
+            for (auto & th : ws) th.join();
+            for (int tw = 0; tw < thr; ++tw) { s_q4 += t4[(size_t) tw]; s_q416 += t416[(size_t) tw]; s_q6 += t6[(size_t) tw]; }
+        };
+
+        std::vector<int> lids;
+        for (const auto & kv : down_by_l) lids.push_back(kv.first);
+        std::sort(lids.begin(), lids.end());
+
+        std::vector<RocmfpxUniqMckpItem> items;
+        std::vector<std::vector<std::string>> item_names;
+        auto bytes_of = [&](const GgufTensorInfo & ti, TensorType tt) -> int64_t {
+            const int64_t np = ti.ne[2] * ti.ne[3];
+            const int64_t rp = (should_preswizzle_tensor(ti.name, tt, ti.n_dims, ti.ne) && do_preswizzle)
+                                   ? ((ti.ne[1] + 15) & ~15ll) : ti.ne[1];
+            return np * rp * (int64_t) row_nbytes(tt, ti.ne[0]);
+        };
+        for (int lid : lids) {
+            if (gate_by_l.count(lid) && up_by_l.count(lid)) {
+                const auto & tg = *gate_by_l[lid];
+                const auto & tu = *up_by_l[lid];
+                RocmfpxUniqMckpItem it{};
+                it.layer   = lid;
+                it.is_down = 0;
+                it.bytes_q4    = bytes_of(tg, TensorType::Q4_0_ROCMI4) + bytes_of(tu, TensorType::Q4_0_ROCMI4);
+                it.bytes_uniq4 = bytes_of(tg, TensorType::Q4_16_UNIQ)  + bytes_of(tu, TensorType::Q4_16_UNIQ);
+                it.bytes_q6    = bytes_of(tg, TensorType::Q6_0_ROCMFPX)+ bytes_of(tu, TensorType::Q6_0_ROCMFPX);
+                eval_moe_3rung(tg, lid, it.err_q4, it.err_uniq4, it.err_q6);
+                eval_moe_3rung(tu, lid, it.err_q4, it.err_uniq4, it.err_q6);
+                items.push_back(it);
+                item_names.push_back({ tg.name, tu.name });
+            }
+            if (down_by_l.count(lid)) {
+                const auto & td = *down_by_l[lid];
+                RocmfpxUniqMckpItem it{};
+                it.layer   = lid;
+                it.is_down = 1;
+                it.bytes_q4    = bytes_of(td, TensorType::Q4_0_ROCMI4);
+                it.bytes_uniq4 = bytes_of(td, TensorType::Q4_16_UNIQ);
+                it.bytes_q6    = bytes_of(td, TensorType::Q6_0_ROCMFPX);
+                eval_moe_3rung(td, lid, it.err_q4, it.err_uniq4, it.err_q6);
+                items.push_back(it);
+                item_names.push_back({ td.name });
+            }
+        }
+
+        const int64_t budget_bytes = (int64_t) (uniq_budget_gb * 1024.0 * 1024.0 * 1024.0);
+        const int64_t final_bytes  = uniq_api->solve_mckp_3rung(
+            items.data(), (int32_t) items.size(), (int64_t) base_gpu_bytes, budget_bytes);
+        int n_q4 = 0, n_u4 = 0, n_q6 = 0;
+        for (size_t gi = 0; gi < items.size(); ++gi) {
+            TensorType tt = (items[gi].out_rung == 2) ? TensorType::Q6_0_ROCMFPX
+                          : (items[gi].out_rung == 1) ? TensorType::Q4_16_UNIQ
+                                                      : TensorType::Q4_0_ROCMI4;
+            if (items[gi].out_rung == 2) ++n_q6;
+            else if (items[gi].out_rung == 1) ++n_u4;
+            else ++n_q4;
+            for (const auto & tn : item_names[gi]) uniq_assigned_type[tn] = tt;
+        }
+        std::fprintf(stderr, "[UNIQ-PLUGIN] 3-rung allocation: Q4_0=%d, Q4_16_UNIQ=%d, Q6_0=%d | est GPU=%.2f GiB / budget=%.2f GiB\n",
+                     n_q4, n_u4, n_q6,
+                     (double) final_bytes / (1024.0 * 1024.0 * 1024.0), uniq_budget_gb);
+    }
+
     // Phase 0: 512K-Token Exact Per-Neuron Error Ranking & Optimal Budgeted Promotion to Q6_0_ROCMFPX (per-16 scale)!
     std::unordered_set<std::string> error_promoted_q6;
     if (error_budget_gb > 0.0 && !copy_mode) {
@@ -2094,6 +2491,17 @@ int main(int argc, char ** argv) {
                                          ti.name.find("ffn_up_exps.weight") != std::string::npos ||
                                          ti.name.find("ffn_down_exps.weight") != std::string::npos);
                 tgt = is_moe_all ? TensorType::Q2_0_ROCME8 : TensorType::Q4_0_ROCMI4;
+            } else if (uniq_api && uniq_budget_gb > 0.0) {
+                auto uit = uniq_assigned_type.find(ti.name);
+                if (uit != uniq_assigned_type.end()) {
+                    tgt = uit->second;
+                } else {
+                    const int32_t cls = uniq_api->classify_core_tier(ti.name.c_str(), out_cfg.n_expert > 0 ? 1 : 0);
+                    if (cls == 0)      tgt = ti.type;
+                    else if (cls == 1) tgt = TensorType::Q4_16_UNIQ;
+                    else if (cls == 2) tgt = TensorType::Q6_0_ROCMFPX;
+                    else if (cls == 3) tgt = TensorType::Q8_0;
+                }
             } else if (error_budget_gb > 0.0) {
                 if (error_promoted_q6.count(ti.name)) {
                     tgt = TensorType::Q6_0_ROCMFPX;
@@ -2105,6 +2513,12 @@ int main(int argc, char ** argv) {
                     // Promote all non-MoE core projections (GDN ssm_*, HC hc_*, shared experts) to finer per-16 Q6_0_ROCMFPX!
                     tgt = TensorType::Q6_0_ROCMFPX;
                 }
+            } else if (uniq_api && req_type == TensorType::Q4_16_UNIQ) {
+                const int32_t cls = uniq_api->classify_core_tier(ti.name.c_str(), out_cfg.n_expert > 0 ? 1 : 0);
+                if (cls == 0)      tgt = ti.type;
+                else if (cls == 1) tgt = TensorType::Q4_16_UNIQ;
+                else if (cls == 2) tgt = TensorType::Q6_0_ROCMFPX;
+                else if (cls == 3) tgt = TensorType::Q8_0;
             }
             if (ti.name == "output.weight" && lm_head_q4) {
                 tgt = (ti.ne[0] % 32 == 0) ? TensorType::Q4_0_ROCMI4 : ti.type;
@@ -2164,6 +2578,7 @@ int main(int argc, char ** argv) {
         item.rel_end = out_nbytes; // temporary store size
         const bool need_scale = item.will_quantize &&
                                 (item.out_type == TensorType::Q4_0_ROCMI4 ||
+                                 item.out_type == TensorType::Q4_16_UNIQ  ||
                                  item.out_type == TensorType::Q6_0_ROCMFPX ||
                                  item.out_type == TensorType::Q2_0_ROCME8) &&
                                 item.name.size() > 7 &&
@@ -2292,6 +2707,13 @@ int main(int argc, char ** argv) {
     meta.set("rocmfpx.layout", Json::make_str(do_preswizzle ? "AMD_TILE16_SWIZ" : "GGUF_ROW_MAJOR"));
     meta.set("rocmfpx.config_json", Json::make_str(serialize_model_config_json(out_cfg, tok.is_byte_level)));
     meta.set("rocmfpx.tensor_meta", Json::make_str(json_dump(tm_obj)));
+    if (uniq_api) {
+        if (uniq_api->quantizer_name) meta.set("uniq.quantizer", Json::make_str(uniq_api->quantizer_name));
+        if (uniq_api->version_str)    meta.set("uniq.version",   Json::make_str(uniq_api->version_str));
+        if (uniq_api->format_str)     meta.set("uniq.format",    Json::make_str(uniq_api->format_str));
+        if (uniq_api->license_str)    meta.set("uniq.license",   Json::make_str(uniq_api->license_str));
+        meta.set("uniq.sinq_paired_perm", Json::make_str(uniq_opt ? "true" : "false"));
+    }
     hdr.set("__metadata__", std::move(meta));
 
     std::string hdr_str = json_dump(hdr);
@@ -2454,14 +2876,16 @@ int main(int argc, char ** argv) {
                             const int64_t r0 = n_rows * tw / sthr;
                             const int64_t r1 = n_rows * (tw + 1) / sthr;
                             sworkers.emplace_back([&, tw, r0, r1]() {
-                                std::vector<float> frow((size_t) K);
+                                std::vector<float> frow((size_t) K), tmp((size_t) K);
                                 auto & lam = local_amax[(size_t) tw];
                                 for (int64_t r = r0; r < r1; ++r) {
-                                    decode_row_to_f32(raw_in + (size_t) r * in_rb, ti.type, K, frow.data());
+                                    const int64_t p_idx = r / M_plane;
+                                    const int64_t m_idx = r % M_plane;
+                                    decode_uniq_row(item.name, raw_in, ti.type, K, M_plane, in_rb, p_idx, m_idx, frow.data(), tmp);
                                     if (signs) fwht256_row_inplace(frow.data(), signs, K);
                                     float rmax = 0.0f;
                                     for (int64_t c = 0; c < K; ++c) rmax = std::max(rmax, std::abs(frow[(size_t) c]));
-                                    const size_t p = (size_t) (r / M_plane);
+                                    const size_t p = (size_t) p_idx;
                                     if (rmax > lam[p]) lam[p] = rmax;
                                 }
                             });
@@ -2478,9 +2902,14 @@ int main(int argc, char ** argv) {
                             plane_scales[(size_t) p]     = sc;
                             plane_inv_scales[(size_t) p] = 1.0f / sc;
                         }
-                        // Continuous per-expert FP32 .scale grid refinement (8 sub-UE4M3 phases!) using 512K-token Hessian!
+                        // Continuous per-expert FP32 .scale grid refinement using 512K-token Hessian!
                         if (!im_gu_data.empty() &&
-                            (item.out_type == TensorType::Q4_0_ROCMI4 || item.out_type == TensorType::Q6_0_ROCMFPX)) {
+                            (item.out_type == TensorType::Q4_0_ROCMI4 ||
+                             item.out_type == TensorType::Q4_16_UNIQ  ||
+                             item.out_type == TensorType::Q6_0_ROCMFPX)) {
+                            int32_t kp_lo = -3, kp_hi = 4;
+                            float   pow_denom = 64.0f;
+                            if (uniq_api) uniq_api->plane_scale_grid(&kp_lo, &kp_hi, &pow_denom);
                             const int pthr = (int) std::min<int64_t>(n_threads, std::max<int64_t>(1, n_planes));
                             std::vector<std::thread> pworkers;
                             pworkers.reserve((size_t) pthr);
@@ -2488,30 +2917,30 @@ int main(int argc, char ** argv) {
                                 const int64_t p0 = n_planes * tw / pthr;
                                 const int64_t p1 = n_planes * (tw + 1) / pthr;
                                 pworkers.emplace_back([&, p0, p1]() {
-                                    std::vector<float> frow((size_t) K), scaled((size_t) K);
+                                    std::vector<float> frow((size_t) K), tmp((size_t) K), scaled((size_t) K);
                                     for (int64_t p = p0; p < p1; ++p) {
                                         const float base_sc = plane_scales[(size_t) p];
                                         if (base_sc <= 0.0f) continue;
-                                        const float * hw = resolve_imatrix_h(item.name, K, n_planes, p);
+                                        const float * hw = resolve_eff_imatrix_h(item.name, K, n_planes, p);
                                         if (!hw) continue;
                                         const int64_t step_m = std::max<int64_t>(1, M_plane / 64);
                                         float best_sc = base_sc;
                                         double best_e = 1e300;
-                                        for (int kp = -3; kp <= 4; ++kp) {
-                                            // Keep all weights within normal UE4M3 ceiling (< 128 * qmax): only shift up or slightly down if safe
-                                            const float mult = std::pow(2.0f, (float) kp / 64.0f);
+                                        for (int32_t kp = kp_lo; kp <= kp_hi; ++kp) {
+                                            const float mult = std::pow(2.0f, (float) kp / pow_denom);
                                             const float cand_sc = base_sc * mult;
                                             if (plane_amax[(size_t) p] / cand_sc > qmax * 126.0f) continue;
                                             const float cand_inv = 1.0f / cand_sc;
                                             double pe = 0.0;
                                             for (int64_t m = 0; m < M_plane; m += step_m) {
-                                                const int64_t r = p * M_plane + m;
-                                                decode_row_to_f32(raw_in + (size_t) r * in_rb, ti.type, K, frow.data());
+                                                decode_uniq_row(item.name, raw_in, ti.type, K, M_plane, in_rb, p, m, frow.data(), tmp);
                                                 if (signs) fwht256_row_inplace(frow.data(), signs, K);
                                                 for (int64_t c = 0; c < K; ++c) scaled[(size_t) c] = frow[(size_t) c] * cand_inv;
                                                 double re = 0.0;
                                                 if (item.out_type == TensorType::Q4_0_ROCMI4)
                                                     quantize_row_rocmi4_w(scaled.data(), nullptr, K, hw, &re);
+                                                else if (item.out_type == TensorType::Q4_16_UNIQ && uniq_api)
+                                                    uniq_api->quantize_row_uniq4_16(scaled.data(), nullptr, K, hw, &re);
                                                 else
                                                     quantize_row_rocmfp6_w(scaled.data(), nullptr, K, hw, &re);
                                                 pe += re * (double) cand_sc * (double) cand_sc;
@@ -2538,19 +2967,21 @@ int main(int argc, char ** argv) {
                         const int64_t r0 = n_rows * tw / use_thr;
                         const int64_t r1 = n_rows * (tw + 1) / use_thr;
                         workers.emplace_back([&, r0, r1]() {
-                            std::vector<float> frow((size_t) K);
+                            std::vector<float> frow((size_t) K), tmp((size_t) K);
                             for (int64_t r = r0; r < r1; ++r) {
-                                decode_row_to_f32(raw_in + (size_t) r * in_rb, ti.type, K, frow.data());
-                                if (signs) fwht256_row_inplace(frow.data(), signs, K);
                                 const int64_t p_idx = r / M_plane;
+                                const int64_t m_idx = r % M_plane;
+                                decode_uniq_row(item.name, raw_in, ti.type, K, M_plane, in_rb, p_idx, m_idx, frow.data(), tmp);
+                                if (signs) fwht256_row_inplace(frow.data(), signs, K);
                                 if (item.has_companion_scale) {
                                     const float inv_s = plane_inv_scales[(size_t) p_idx];
                                     for (int64_t c = 0; c < K; ++c) frow[(size_t) c] *= inv_s;
                                 }
-                                const float * hw = resolve_imatrix_h(item.name, K, n_planes, p_idx);
+                                const float * hw = resolve_eff_imatrix_h(item.name, K, n_planes, p_idx);
                                 uint8_t * dst_r = q_rowmajor.data() + (size_t) r * out_rb;
                                 switch (item.out_type) {
                                     case TensorType::Q4_0_ROCMI4:  quantize_row_rocmi4_w(frow.data(), dst_r, K, hw); break;
+                                    case TensorType::Q4_16_UNIQ:   if (uniq_api) uniq_api->quantize_row_uniq4_16(frow.data(), dst_r, K, hw, nullptr); break;
                                     case TensorType::Q2_0_ROCME8:  quantize_row_rocme8(frow.data(), dst_r, K); break;
                                     case TensorType::Q6_0_ROCMFPX: quantize_row_rocmfp6_w(frow.data(), dst_r, K, hw); break;
                                     case TensorType::Q8_0:         quantize_row_q8_0(frow.data(), dst_r, K); break;

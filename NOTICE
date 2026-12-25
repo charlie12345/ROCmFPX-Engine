@@ -1,0 +1,9 @@
+ROCmFPX-Engine — Runtime Support Notice
+
+ROCmFPX-Engine is licensed under the MIT License.
+
+This repository includes native AMD GPU runtime inference kernels (decode,
+batched verification, MoE, and prefill) and checkpoint loading support for the
+`Q4_16_UNIQ` (`TensorType::Q4_16_UNIQ = 119`) binary weight layout from the
+UniQ format specification (Apache License 2.0, authored by charlie12345).
+The UniQ quantizer itself is distributed separately.

@@ -1113,8 +1113,8 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             if (!ti_dn || !ti_in) return false;
             const TensorType tt = ti_dn->type;
             if (ti_in->type != tt) return false;
-            if (tt != TensorType::Q4_0_ROCMI4 && tt != TensorType::Q6_0_ROCMFPX &&
-                tt != TensorType::Q8_0 && tt != TensorType::Q2_0_ROCME8) return false;
+            if (tt != TensorType::Q4_0_ROCMI4 && tt != TensorType::Q4_16_UNIQ &&
+                tt != TensorType::Q6_0_ROCMFPX && tt != TensorType::Q8_0 && tt != TensorType::Q2_0_ROCME8) return false;
             if (ti_dn->n_dims != 2 || ti_in->n_dims != 2) return false;
             const int64_t K = ti_dn->ne[0], M_dn = ti_dn->ne[1], M_in = ti_in->ne[1];
             if (ti_in->ne[0] != K || (K % 32 != 0) || (M_dn % 16 != 0) || M_in <= 0 || M_in > 16) return false;
@@ -1170,7 +1170,8 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             if (!ti_b || !ti_a) return false;
             const TensorType tt = ti_b->type;
             if (ti_a->type != tt) return false;
-            if (tt != TensorType::Q4_0_ROCMI4 && tt != TensorType::Q6_0_ROCMFPX && tt != TensorType::Q8_0) return false;
+            if (tt != TensorType::Q4_0_ROCMI4 && tt != TensorType::Q4_16_UNIQ &&
+                tt != TensorType::Q6_0_ROCMFPX && tt != TensorType::Q8_0) return false;
             if (ti_b->n_dims != 2 || ti_a->n_dims != 2) return false;
             const int64_t K = ti_b->ne[0];
             if (ti_a->ne[0] != K || ti_b->ne[1] != ti_a->ne[1] || (K % 32 != 0)) return false;
@@ -2469,6 +2470,16 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             if (d_calib_attn_)   { (void) hipFree(d_calib_attn_);   d_calib_attn_   = nullptr; }
         }
     }
+    {
+        size_t n_uniq_tensors = 0;
+        for (const auto & ti : gguf_.tensors()) {
+            if (ti.type == TensorType::Q4_16_UNIQ) ++n_uniq_tensors;
+        }
+        if (n_uniq_tensors > 0) {
+            std::fprintf(stderr, "rocmfpx[uniq]: UniQ runtime kernels ACTIVE (%zu Q4_16_UNIQ tensors, AMD_TILE16_SWIZ)\n",
+                         n_uniq_tensors);
+        }
+    }
     load_time_ms_ = now_ms() - t0;
     return true;
 }
@@ -2691,6 +2702,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                  lw.w_gate_exps.type != TensorType::Q3_T_ROCMFPX &&
                  lw.w_gate_exps.type != TensorType::Q4_T_ROCMFPX &&
                  lw.w_gate_exps.type != TensorType::Q4_0_ROCMI4 &&
+                 lw.w_gate_exps.type != TensorType::Q4_16_UNIQ &&
                  lw.w_gate_exps.type != TensorType::Q6_0_ROCMFPX &&
                  lw.w_gate_exps.type != TensorType::Q2_0_ROCME8 &&
                  lw.w_gate_exps.type != TensorType::Q2_0_ROCMFPX) ||
@@ -2698,12 +2710,15 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                  lw.w_down_exps.type != TensorType::Q3_T_ROCMFPX &&
                  lw.w_down_exps.type != TensorType::Q4_T_ROCMFPX &&
                  lw.w_down_exps.type != TensorType::Q4_0_ROCMI4 &&
+                 lw.w_down_exps.type != TensorType::Q4_16_UNIQ &&
                  lw.w_down_exps.type != TensorType::Q6_0_ROCMFPX &&
                  lw.w_down_exps.type != TensorType::Q2_0_ROCME8 &&
                  lw.w_down_exps.type != TensorType::Q2_0_ROCMFPX) ||
                 (cfg.use_geglu_moe && ((lw.w_gate_exps.type != TensorType::Q4_0_ROCMI4 &&
+                                        lw.w_gate_exps.type != TensorType::Q4_16_UNIQ &&
                                         lw.w_gate_exps.type != TensorType::Q6_0_ROCMFPX) ||
                                        (lw.w_down_exps.type != TensorType::Q4_0_ROCMI4 &&
+                                        lw.w_down_exps.type != TensorType::Q4_16_UNIQ &&
                                         lw.w_down_exps.type != TensorType::Q6_0_ROCMFPX)))) {
                 moe_zero_sync_ok = false;
                 break;

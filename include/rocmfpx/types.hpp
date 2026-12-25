@@ -51,6 +51,7 @@ enum class TensorType : uint32_t {
     Q3_T_ROCMFPX      = 116,
     Q4_T_ROCMFPX      = 117,
     Q1_5_ROCMFPX      = 118, // 1.625 bpw 2D Vector Trellis (13 x u32 = 52B / 256 weights, AMD Tile-16 swizzlable!)
+    Q4_16_UNIQ        = 119, // 4.50 bpw Portable Fine-Scale INT4 (18B / 32 weights: 16B split-half nibbles + 2x UE4M3 per-16 scales, TILE16 swizzlable!)
     UNKNOWN           = 0xFFFFFFFFu,
 };
 
@@ -104,6 +105,7 @@ inline TypeTraits get_type_traits(TensorType t) {
         case TensorType::Q3_T_ROCMFPX:      return { "Q3_T_ROCMFPX",      256, 100, true,  true,  true  };
         case TensorType::Q4_T_ROCMFPX:      return { "Q4_T_ROCMFPX",      256, 132, true,  true,  true  };
         case TensorType::Q1_5_ROCMFPX:      return { "Q1_5_ROCMFPX",      256, 52,  true,  true,  true  };
+        case TensorType::Q4_16_UNIQ:        return { "Q4_16_UNIQ",        32,  18,  true,  false, true  };
         default:                            return { "UNKNOWN",           1,   1,   false, false, false };
     }
 }

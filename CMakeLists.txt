@@ -154,6 +154,9 @@ target_compile_options(rocmfpx-quantize PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:-O3 -ffast-math -Wno-unused-parameter>
 )
 target_link_libraries(rocmfpx-quantize PRIVATE rocmfpx_core)
+if(NOT WIN32)
+    target_link_libraries(rocmfpx-quantize PRIVATE ${CMAKE_DL_LIBS})
+endif()
 
 add_executable(test-rocmfpx-engine src/tests.cpp)
 target_link_libraries(test-rocmfpx-engine PRIVATE rocmfpx_core)
