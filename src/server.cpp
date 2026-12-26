@@ -1667,7 +1667,7 @@ public:
         return process_text(chunk);
     }
 
-    bool finish() {
+    bool finish(bool truncated = false) {
         if (!utf8_buf_.empty()) {
             std::string rem = std::move(utf8_buf_);
             utf8_buf_.clear();
@@ -1680,12 +1680,22 @@ public:
             if (!emit_content(pending_)) return false;
             pending_.clear();
         } else if (state_ == ST_TOOL_CALL && (!tool_buf_.empty() || tool_streamed_)) {
+            if (truncated) {
+                // Never synthetically close or commit an unclosed tool call cut off by max_tokens/loop-abort!
+                // Leaving it uncommitted and preserving finish_reason="length" prevents coding agents from
+                // writing truncated files or executing half-written shell commands with unmatched quotes.
+                has_truncated_tool_call_ = true;
+                reset_tool_state();
+                state_ = ST_CONTENT;
+                return true;
+            }
             if (!commit_tool_call()) return false;
         }
         return true;
     }
 
-    int tool_call_count() const { return tool_count_; }
+    int  tool_call_count() const { return tool_count_; }
+    bool had_truncated_tool_call() const { return has_truncated_tool_call_; }
 
 private:
     void reset_tool_state() {
@@ -2141,6 +2151,7 @@ private:
     std::string tool_buf_;
     bool strip_lead_nl_ = false;
     int tool_count_ = 0;
+    bool has_truncated_tool_call_ = false;
     ToolState tool_state_ = TS_DETECT;
     bool tool_streamed_ = false;
     int tool_param_count_ = 0;
@@ -3925,8 +3936,11 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                         return sock_ok;
                     });
                 if (gen_ok && sock_ok) {
-                    (void) parser.finish();
-                    const std::string fr = (parser.tool_call_count() > 0) ? "tool_calls" : m.finish_reason;
+                    const bool was_trunc = (m.finish_reason == "length");
+                    (void) parser.finish(was_trunc);
+                    const std::string fr = (was_trunc && parser.had_truncated_tool_call())
+                                               ? std::string("length")
+                                               : ((parser.tool_call_count() > 0) ? std::string("tool_calls") : m.finish_reason);
                     (void) send_str(cfd, make_sse_chunk(cmpl_id, created, req_model, "{}", fr.c_str()));
                     if (include_usage) {
                         Json ptd = Json::make_obj();
@@ -3980,8 +3994,11 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                                               "{\"error\":{\"message\":\"Inference failed\"}}");
                     return false;
                 }
-                (void) parser.finish();
-                const std::string fr = (!full_tools.empty()) ? "tool_calls" : m.finish_reason;
+                const bool was_trunc = (m.finish_reason == "length");
+                (void) parser.finish(was_trunc);
+                const std::string fr = (was_trunc && parser.had_truncated_tool_call())
+                                           ? std::string("length")
+                                           : ((!full_tools.empty()) ? std::string("tool_calls") : m.finish_reason);
 
                 Json msg = Json::make_obj();
                 msg.set("role", Json::make_str("assistant"));
@@ -4340,7 +4357,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                         return sock_ok;
                     });
                 if (gen_ok && sock_ok) {
-                    (void) parser.finish();
+                    (void) parser.finish(m.finish_reason == "length");
                     Json out_arr = Json::make_arr();
                     if (rsn_idx >= 0) {
                         Json rp = Json::make_obj();
@@ -4424,7 +4441,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                                               "{\"error\":{\"message\":\"Inference failed\"}}", cors_origin);
                     return false;
                 }
-                (void) parser.finish();
+                (void) parser.finish(m.finish_reason == "length");
                 Json out_arr = Json::make_arr();
                 if (!full_reasoning.empty()) {
                     Json rp = Json::make_obj();

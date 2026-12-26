@@ -12,10 +12,12 @@ void ThinkLoopGuard::init(const ThinkGuardConfig & cfg, int max_new_tokens) {
     max_new_tokens_    = std::max(0, max_new_tokens);
     in_thinking_       = cfg.in_thinking_initially;
     think_closed_once_ = false;
-    think_tokens_      = 0;
-    severe_loop_hits_  = 0;
-    clean_think_run_   = 0;
-    last_match_len_    = 0;
+    think_tokens_       = 0;
+    severe_loop_hits_   = 0;
+    clean_think_run_    = 0;
+    content_loop_hits_  = 0;
+    content_loop_abort_ = false;
+    last_match_len_     = 0;
     span_start_idx_    = 0;
     gen_tokens_.clear();
     forced_queue_.clear();
@@ -33,14 +35,17 @@ void ThinkLoopGuard::init(const ThinkGuardConfig & cfg, int max_new_tokens) {
     const char * ep = std::getenv("ROCMFPX_EXACT_PARITY");
     const bool exact_parity = (ep && std::atoi(ep) != 0);
     if (exact_parity) {
-        cfg_.dry_multiplier  = 0.0f;
-        cfg_.loop_break_hits = 0;
+        cfg_.dry_multiplier          = 0.0f;
+        cfg_.loop_break_hits         = 0;
+        cfg_.content_loop_guard      = false;
+        cfg_.content_loop_abort_hits = 0;
     }
 
     const bool has_dry    = (cfg_.dry_multiplier > 0.0f && cfg_.dry_base > 1.0f && cfg_.dry_allowed_length >= 1);
     const bool has_exit   = !cfg_.think_end_ids.empty() &&
                             (cfg_.loop_break_hits > 0 || cfg_.think_budget_tokens > 0 || cfg_.answer_tail_tokens > 0);
-    active_ = cfg_.enabled && (has_dry || has_exit);
+    const bool has_cloop  = cfg_.content_loop_guard && (cfg_.dry_multiplier > 0.0f || cfg_.content_loop_abort_hits > 0);
+    active_ = cfg_.enabled && (has_dry || has_exit || has_cloop);
 }
 
 bool ThinkLoopGuard::is_breaker(int32_t tok) const {
@@ -63,7 +68,14 @@ int ThinkLoopGuard::effective_tail_reserve() const {
 }
 
 bool ThinkLoopGuard::suppress_recall() const {
-    if (!active_ || !in_thinking_) return false;
+    if (!active_) return false;
+    if (!in_thinking_) {
+        if (content_loop_hits_ > 0 || content_loop_abort_) {
+            ++stats_.recall_brakes;
+            return true;
+        }
+        return false;
+    }
     if (has_forced_token()) return true;
     if (cfg_.dry_multiplier <= 0.0f && cfg_.loop_break_hits <= 0) return false;
     const int brake_len = std::max(3, std::min(4, cfg_.loop_min_span));
@@ -169,13 +181,64 @@ void ThinkLoopGuard::compute_dry_penalties(const int32_t * extra_toks,
         }
     }
 
-    if (cfg_.span_aware_think_only && !eff_in_think) return;
+    // High-threshold emergency loop guard inside content / <tool_call> spans (catches runaway
+    // degenerate repeats like `this\.this\.` or `:onFence?STONE` without touching normal code/JSON!).
+    if (!eff_in_think && cfg_.content_loop_guard && total_n > eff_span_start + 8) {
+        const size_t avail_c = total_n - eff_span_start;
+        for (size_t p = 1; p <= 32; ++p) {
+            const size_t min_reps = (p == 1) ? 14u : ((p == 2) ? 10u : ((p <= 6) ? 8u : 6u));
+            if (avail_c < p * min_reps) continue;
+            size_t match_toks = 0;
+            const size_t max_cmp = std::min<size_t>(avail_c - p, p * 24u);
+            while (match_toks < max_cmp &&
+                   tok_at(total_n - 1 - match_toks) == tok_at(total_n - 1 - p - match_toks)) {
+                ++match_toks;
+            }
+            const size_t reps = (match_toks / p) + 1u;
+            if (reps >= min_reps) {
+                const int32_t next_cyc = tok_at(total_n - p);
+                const float cpen = std::min(64.0f, 16.0f * (float) (reps - min_reps + 1u));
+                auto it = out_penalties.find(next_cyc);
+                if (it == out_penalties.end() || cpen > it->second) out_penalties[next_cyc] = cpen;
+            }
+        }
+        // Low-entropy degenerate chatter inside content (<=3 distinct token IDs across 48 consecutive tokens)
+        if (avail_c >= 48) {
+            int32_t uniq[4] = {};
+            int n_uniq = 0;
+            for (size_t k = 0; k < 48; ++k) {
+                const int32_t t = tok_at(total_n - 1 - k);
+                bool found = false;
+                for (int u = 0; u < n_uniq; ++u) {
+                    if (uniq[u] == t) { found = true; break; }
+                }
+                if (!found) {
+                    if (n_uniq >= 3) { n_uniq = 4; break; }
+                    uniq[n_uniq++] = t;
+                }
+            }
+            if (n_uniq <= 3) {
+                for (int u = 0; u < n_uniq; ++u) {
+                    auto it = out_penalties.find(uniq[u]);
+                    if (it == out_penalties.end() || 24.0f > it->second) out_penalties[uniq[u]] = 24.0f;
+                }
+            }
+        }
+    }
+
+    if (cfg_.span_aware_think_only && !eff_in_think) {
+        if (!out_penalties.empty()) {
+            ++stats_.dry_steps_applied;
+            stats_.dry_tokens_penalized += (uint64_t) out_penalties.size();
+        }
+        return;
+    }
 
     const int min_len = std::max(1, cfg_.dry_allowed_length);
     if (total_n <= eff_span_start + 2) return;
 
-    // Breaker-agnostic exact adjacent short-cycle detector inside <think> (catches e.g. "Let\n\nLet\n\nLet\n\n"
-    // that otherwise resets on newline/colon breaker tokens).
+    // Breaker-agnostic exact adjacent short-cycle + low-entropy chatter detector inside <think>
+    // (catches e.g. "Let\n\nLet\n\n" and `;""""""";""";` / ``=`.`.`=`.`` that otherwise reset on breakers).
     if (eff_in_think) {
         const size_t avail_cyc = total_n - eff_span_start;
         for (size_t p = 1; p <= 8; ++p) {
@@ -194,6 +257,29 @@ void ThinkLoopGuard::compute_dry_penalties(const int32_t * extra_toks,
                     const float cpen = std::min(64.0f, 8.0f * (float) (reps - min_reps + 1u));
                     auto it = out_penalties.find(next_cyc);
                     if (it == out_penalties.end() || cpen > it->second) out_penalties[next_cyc] = cpen;
+                }
+            }
+        }
+        // Low-entropy punctuation/quote chatter: <=4 distinct token IDs across 32 consecutive <think> tokens
+        if (avail_cyc >= 32) {
+            int32_t uniq[5] = {};
+            int n_uniq = 0;
+            for (size_t k = 0; k < 32; ++k) {
+                const int32_t t = tok_at(total_n - 1 - k);
+                bool found = false;
+                for (int u = 0; u < n_uniq; ++u) {
+                    if (uniq[u] == t) { found = true; break; }
+                }
+                if (!found) {
+                    if (n_uniq >= 4) { n_uniq = 5; break; }
+                    uniq[n_uniq++] = t;
+                }
+            }
+            if (n_uniq <= 4) {
+                for (int u = 0; u < n_uniq; ++u) {
+                    if (!cfg_.think_end_ids.empty() && uniq[u] == cfg_.think_end_ids[0]) continue;
+                    auto it = out_penalties.find(uniq[u]);
+                    if (it == out_penalties.end() || 24.0f > it->second) out_penalties[uniq[u]] = 24.0f;
                 }
             }
         }
@@ -314,12 +400,14 @@ void ThinkLoopGuard::observe_token(int32_t tok) {
     if (in_thinking_) {
         ++think_tokens_;
         if (suffix_matches(gen_tokens_, cfg_.think_end_ids)) {
-            in_thinking_       = false;
-            think_closed_once_ = true;
-            severe_loop_hits_  = 0;
-            clean_think_run_   = 0;
-            last_match_len_    = 0;
-            span_start_idx_    = gen_tokens_.size(); // Fresh span window for final answer!
+            in_thinking_        = false;
+            think_closed_once_  = true;
+            severe_loop_hits_   = 0;
+            clean_think_run_    = 0;
+            content_loop_hits_  = 0;
+            content_loop_abort_ = false;
+            last_match_len_     = 0;
+            span_start_idx_     = gen_tokens_.size(); // Fresh span window for final answer!
             return;
         }
         bool cyc_loop = false;
@@ -337,6 +425,22 @@ void ThinkLoopGuard::observe_token(int32_t tok) {
             }
             if (ok) cyc_loop = true;
         }
+        if (!cyc_loop && avail_cyc >= 32) {
+            int32_t uniq[5] = {};
+            int n_uniq = 0;
+            for (size_t k = 0; k < 32; ++k) {
+                const int32_t t = gen_tokens_[gn - 1 - k];
+                bool found = false;
+                for (int u = 0; u < n_uniq; ++u) {
+                    if (uniq[u] == t) { found = true; break; }
+                }
+                if (!found) {
+                    if (n_uniq >= 4) { n_uniq = 5; break; }
+                    uniq[n_uniq++] = t;
+                }
+            }
+            if (n_uniq <= 4) cyc_loop = true;
+        }
         const int sev_min = std::max(3, cfg_.loop_min_span);
         if (matched >= sev_min || cyc_loop) {
             ++severe_loop_hits_;
@@ -350,11 +454,54 @@ void ThinkLoopGuard::observe_token(int32_t tok) {
             }
         }
     } else if (!think_closed_once_ && suffix_matches(gen_tokens_, cfg_.think_start_ids)) {
-        in_thinking_      = true;
-        severe_loop_hits_ = 0;
-        clean_think_run_  = 0;
-        last_match_len_   = 0;
-        span_start_idx_   = gen_tokens_.size();
+        in_thinking_        = true;
+        severe_loop_hits_   = 0;
+        clean_think_run_    = 0;
+        content_loop_hits_  = 0;
+        content_loop_abort_ = false;
+        last_match_len_     = 0;
+        span_start_idx_     = gen_tokens_.size();
+    } else if (cfg_.content_loop_guard && cfg_.content_loop_abort_hits > 0) {
+        const size_t gn = gen_tokens_.size();
+        const size_t avail_c = (gn > span_start_idx_) ? (gn - span_start_idx_) : 0;
+        bool cloop = false;
+        for (size_t p = 1; p <= 32 && !cloop; ++p) {
+            const size_t min_reps = (p == 1) ? 14u : ((p == 2) ? 10u : ((p <= 6) ? 8u : 6u));
+            if (avail_c < p * min_reps) continue;
+            bool ok = true;
+            for (size_t k = 0; k < p * (min_reps - 1u); ++k) {
+                if (gen_tokens_[gn - 1 - k] != gen_tokens_[gn - 1 - p - k]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) cloop = true;
+        }
+        if (!cloop && avail_c >= 48) {
+            int32_t uniq[4] = {};
+            int n_uniq = 0;
+            for (size_t k = 0; k < 48; ++k) {
+                const int32_t t = gen_tokens_[gn - 1 - k];
+                bool found = false;
+                for (int u = 0; u < n_uniq; ++u) {
+                    if (uniq[u] == t) { found = true; break; }
+                }
+                if (!found) {
+                    if (n_uniq >= 3) { n_uniq = 4; break; }
+                    uniq[n_uniq++] = t;
+                }
+            }
+            if (n_uniq <= 3) cloop = true;
+        }
+        if (cloop) {
+            ++content_loop_hits_;
+            if (content_loop_hits_ >= cfg_.content_loop_abort_hits && !content_loop_abort_) {
+                content_loop_abort_ = true;
+                ++stats_.content_loop_aborts;
+            }
+        } else if (content_loop_hits_ > 0) {
+            content_loop_hits_ = std::max(0, content_loop_hits_ - 2);
+        }
     }
 }
 

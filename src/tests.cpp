@@ -7805,18 +7805,20 @@ bool test_k8v4_kv_and_uniq_fp8_prefill(int dev) {
         (void) hipFree(W.ptr); (void) hipFree(dx); (void) hipFree(dy);
     }
 
-    // 3. ThinkLoopGuard Breaker-Agnostic Short-Cycle Detector ("Let\n\nLet\n\nLet\n\n")
+    // 3. ThinkLoopGuard Breaker-Agnostic Short-Cycle, Low-Entropy Chatter, and Content/Tool-Call Loop Breaker
     {
         ThinkGuardConfig tgc{};
-        tgc.enabled               = true;
-        tgc.in_thinking_initially = true;
-        tgc.dry_multiplier        = 0.8f;
-        tgc.dry_base              = 1.75f;
-        tgc.dry_allowed_length    = 6;
-        tgc.loop_break_hits       = 12;
-        tgc.loop_min_span         = 12;
-        tgc.think_end_ids         = { 999 };
-        tgc.breaker_ids           = { 20 }; // "\n\n" breaker token
+        tgc.enabled                 = true;
+        tgc.in_thinking_initially   = true;
+        tgc.dry_multiplier          = 0.8f;
+        tgc.dry_base                = 1.75f;
+        tgc.dry_allowed_length      = 6;
+        tgc.loop_break_hits         = 6;
+        tgc.loop_min_span           = 12;
+        tgc.content_loop_guard      = true;
+        tgc.content_loop_abort_hits = 8;
+        tgc.think_end_ids           = { 999 };
+        tgc.breaker_ids             = { 20, 30 }; // "\n\n" and "\"" breaker tokens
         ThinkLoopGuard tg;
         tg.init(tgc, 4096);
         for (int i = 0; i < 3; ++i) {
@@ -7825,9 +7827,34 @@ bool test_k8v4_kv_and_uniq_fp8_prefill(int dev) {
         }
         std::unordered_map<int32_t, float> pens;
         tg.compute_dry_penalties(nullptr, 0, pens);
-        const bool pass = (pens.count(10) > 0 && pens[10] >= 8.0f);
-        std::printf("  ThinkLoopGuard Newline-Cycle Detector: pen(10)=%.1f | %s\n",
-                    pens.count(10) ? pens[10] : 0.0f, pass ? "PASS" : "FAIL");
+        const bool cyc_ok = (pens.count(10) > 0 && pens[10] >= 8.0f);
+
+        // Low-entropy quote/semicolon chatter inside <think>: `;""""""";""";...` across `"` breaker tokens
+        ThinkLoopGuard tg_chat;
+        tg_chat.init(tgc, 4096);
+        const int32_t chatter_pat[9] = { 31, 30, 30, 30, 31, 30, 31, 30, 30 };
+        for (int i = 0; i < 40; ++i) tg_chat.observe_token(chatter_pat[i % 9]);
+        tg_chat.compute_dry_penalties(nullptr, 0, pens);
+        const bool chat_ok = (pens.count(30) > 0 && pens[30] >= 20.0f &&
+                              pens.count(31) > 0 && pens[31] >= 20.0f &&
+                              tg_chat.check_and_arm_exit(40));
+
+        // High-threshold emergency content / <tool_call> loop breaker (`this\.` x 20 -> DRY escape + clean abort,
+        // while 4 normal repeats trigger ZERO penalty and ZERO abort!)
+        ThinkLoopGuard tg_cnt;
+        tg_cnt.init(tgc, 4096);
+        tg_cnt.observe_token(999); // close </think>
+        for (int i = 0; i < 4; ++i) { tg_cnt.observe_token(41); tg_cnt.observe_token(42); }
+        tg_cnt.compute_dry_penalties(nullptr, 0, pens);
+        const bool normal_clean = pens.empty() && !tg_cnt.should_abort_content_loop();
+        for (int i = 0; i < 16; ++i) { tg_cnt.observe_token(41); tg_cnt.observe_token(42); }
+        tg_cnt.compute_dry_penalties(nullptr, 0, pens);
+        const bool content_abort_ok = (pens.count(41) > 0 && pens[41] >= 16.0f && tg_cnt.should_abort_content_loop());
+
+        const bool pass = cyc_ok && chat_ok && normal_clean && content_abort_ok;
+        std::printf("  ThinkLoopGuard Cycle+Chatter+ContentAbort: cyc=%d chat=%d clean=%d cabort=%d | %s\n",
+                    cyc_ok ? 1 : 0, chat_ok ? 1 : 0, normal_clean ? 1 : 0, content_abort_ok ? 1 : 0,
+                    pass ? "PASS" : "FAIL");
         ok &= pass;
     }
 

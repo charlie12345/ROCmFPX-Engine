@@ -9247,6 +9247,7 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
     std::string acc_text;
     bool aborted = false;
     bool hit_stop = false;
+    bool hit_content_loop = false;
 
     auto emit_tok = [&](int32_t tok) -> bool {
         if (is_stop_id(tok)) {
@@ -9256,6 +9257,10 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
         out.generated_ids.push_back(tok);
         record_pen_tok(tok);
         think_guard.observe_token(tok);
+        if (think_guard.should_abort_content_loop()) {
+            hit_content_loop = true;
+            return false;
+        }
         const std::string piece = gguf_.tokenizer().decode_token(tok);
         acc_text += piece;
         if (!sp.stop_strings.empty()) {
@@ -9764,6 +9769,7 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
     out.think_guard      = think_guard.stats();
     out.generated_text   = acc_text;
     if (aborted)                                                 out.finish_reason = "stop";
+    else if (hit_content_loop)                                   out.finish_reason = "length";
     else if (hit_stop)                                           out.finish_reason = "stop";
     else if ((int) out.generated_ids.size() >= max_new_tokens)   out.finish_reason = "length";
     else if (cur_pos_ + 32 >= opts_.max_seq_len)                 out.finish_reason = "length";

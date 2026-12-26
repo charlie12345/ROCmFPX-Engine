@@ -36,6 +36,8 @@ struct ThinkGuardConfig {
     int   loop_min_span         = 6;     // Suffix match length counted as a severe <think> cycle hit
     int   think_budget_tokens   = 0;     // Optional hard limit on tokens emitted inside <think> (0 = unlimited)
     int   answer_tail_tokens    = 256;   // Reserve final N tokens of max_new_tokens for the final answer (0 = disabled)
+    bool  content_loop_guard    = true;  // High-threshold emergency loop guard inside content / <tool_call> spans
+    int   content_loop_abort_hits = 24;  // Consecutive severe content-loop tokens before clean early abort (0 = penalty only)
 
     std::vector<int32_t> think_start_ids;       // Exact token sequence entering <think> (e.g. <think>)
     std::vector<int32_t> think_end_ids;         // Exact token sequence closing <think> (e.g. </think>)
@@ -50,6 +52,7 @@ struct ThinkGuardStats {
     uint64_t loop_forced_exits    = 0;
     uint64_t budget_forced_exits  = 0;
     uint64_t tail_forced_exits    = 0;
+    uint64_t content_loop_aborts  = 0;
     int      max_match_len_seen   = 0;
 };
 
@@ -64,6 +67,7 @@ public:
     bool has_forced_token() const { return force_cursor_ < forced_queue_.size(); }
     int  think_tokens_emitted() const { return think_tokens_; }
     int  severe_loop_hits() const { return severe_loop_hits_; }
+    bool should_abort_content_loop() const { return active_ && !in_thinking_ && content_loop_abort_; }
     const ThinkGuardStats & stats() const { return stats_; }
 
     // True when Recall / N-gram speculative drafting should be suppressed so it cannot amplify a <think> loop.
@@ -108,6 +112,8 @@ private:
     int                          think_tokens_      = 0;
     int                          severe_loop_hits_  = 0;
     int                          clean_think_run_   = 0;
+    int                          content_loop_hits_ = 0;
+    bool                         content_loop_abort_ = false;
     int                          last_match_len_    = 0;
     size_t                       span_start_idx_    = 0;
     std::vector<int32_t>         gen_tokens_;
