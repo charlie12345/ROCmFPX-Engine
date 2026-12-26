@@ -8940,9 +8940,7 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
             const bool defer_am = (!is_greedy && can_gpu_topk(1));
             if (!forward_tokens(fbatch, prev_pos, nxt, false, 0, defer_am)) return false;
             cur_pos_ += (int) fbatch.size();
-            if (has_dflash2() && use_spec && opts_.spec.mode != SpecMode::NGRAM) {
-                if (!dflash2_inject_context(prev_pos, (int) fbatch.size())) return false;
-            }
+            // Note: forward_tokens(..., compute_all_logits=false) already invokes dflash2_inject_context(prev_pos, fbatch.size()).
             cur_tok = pick_next_from_last(nxt.back());
             keep_going = emit_tok(cur_tok);
             continue;

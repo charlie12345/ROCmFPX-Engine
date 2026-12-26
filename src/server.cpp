@@ -2825,8 +2825,8 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
         tg.dry_base              = std::max(1.01f, (float) req_body.num_or("dry_base", opts.dry_base));
         tg.dry_allowed_length    = std::max(1, (int) req_body.int_or("dry_allowed_length", opts.dry_allowed_length));
         tg.dry_penalty_last_n    = std::max(0, (int) req_body.int_or("dry_penalty_last_n", 2048));
-        tg.loop_break_hits       = std::max(0, (int) req_body.int_or("loop_break_hits", 4));
-        tg.loop_min_span         = std::max(3, (int) req_body.int_or("loop_min_span", 6));
+        tg.loop_break_hits       = std::max(0, (int) req_body.int_or("loop_break_hits", 12));
+        tg.loop_min_span         = std::max(3, (int) req_body.int_or("loop_min_span", 12));
         const int def_budget     = opts.think_budget_tokens;
         tg.think_budget_tokens   = std::max(0, (int) (req_body.get("think_budget")
                                                           ? req_body.int_or("think_budget", def_budget)
@@ -3800,7 +3800,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             const bool is_qwen38   = (engine.config().architecture == "qwen4exp");
             const bool is_gemma4   = (engine.config().architecture == "gemma4" || engine.config().architecture == "gemma4_text");
             const bool has_temp    = (body.get("temperature") && body.get("temperature")->is_num());
-            const double def_temp  = is_gemma4 ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 1.0 : 0.7) : 0.6);
+            const double def_temp  = is_gemma4 ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 0.6 : 0.7) : 0.6);
             const double req_temp  = body.num_or("temperature", def_temp);
             const bool   is_zero_t = (has_temp && req_temp <= 1e-6);
             // Official sampling defaults when client omits parameters; explicit temperature=0 runs exact greedy.
@@ -4175,7 +4175,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             const bool is_qwen38   = (engine.config().architecture == "qwen4exp");
             const bool is_gemma4   = (engine.config().architecture == "gemma4" || engine.config().architecture == "gemma4_text");
             const bool has_temp    = (body.get("temperature") && body.get("temperature")->is_num());
-            const double def_temp  = is_gemma4 ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 1.0 : 0.7) : 0.6);
+            const double def_temp  = is_gemma4 ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 0.6 : 0.7) : 0.6);
             const double req_temp  = body.num_or("temperature", def_temp);
             const bool   is_zero_t = (has_temp && req_temp <= 1e-6);
             sp.temperature        = (float) req_temp;

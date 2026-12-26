@@ -172,10 +172,49 @@ void ThinkLoopGuard::compute_dry_penalties(const int32_t * extra_toks,
     if (cfg_.span_aware_think_only && !eff_in_think) return;
 
     const int min_len = std::max(1, cfg_.dry_allowed_length);
-    if (total_n <= eff_span_start + (size_t) min_len) return;
+    if (total_n <= eff_span_start + 2) return;
+
+    // Breaker-agnostic exact adjacent short-cycle detector inside <think> (catches e.g. "Let\n\nLet\n\nLet\n\n"
+    // that otherwise resets on newline/colon breaker tokens).
+    if (eff_in_think) {
+        const size_t avail_cyc = total_n - eff_span_start;
+        for (size_t p = 1; p <= 8; ++p) {
+            const size_t min_reps = (p == 1) ? 4u : 3u;
+            if (avail_cyc < p * min_reps) continue;
+            size_t match_toks = 0;
+            const size_t max_cmp = std::min<size_t>(avail_cyc - p, p * 12u);
+            while (match_toks < max_cmp &&
+                   tok_at(total_n - 1 - match_toks) == tok_at(total_n - 1 - p - match_toks)) {
+                ++match_toks;
+            }
+            const size_t reps = (match_toks / p) + 1u;
+            if (reps >= min_reps) {
+                const int32_t next_cyc = tok_at(total_n - p);
+                if (cfg_.think_end_ids.empty() || next_cyc != cfg_.think_end_ids[0]) {
+                    const float cpen = std::min(64.0f, 8.0f * (float) (reps - min_reps + 1u));
+                    auto it = out_penalties.find(next_cyc);
+                    if (it == out_penalties.end() || cpen > it->second) out_penalties[next_cyc] = cpen;
+                }
+            }
+        }
+    }
+
+    if (total_n <= eff_span_start + (size_t) min_len) {
+        if (!out_penalties.empty()) {
+            ++stats_.dry_steps_applied;
+            stats_.dry_tokens_penalized += (uint64_t) out_penalties.size();
+        }
+        return;
+    }
 
     const int32_t last_tok = tok_at(total_n - 1);
-    if (is_breaker(last_tok)) return;
+    if (is_breaker(last_tok)) {
+        if (!out_penalties.empty()) {
+            ++stats_.dry_steps_applied;
+            stats_.dry_tokens_penalized += (uint64_t) out_penalties.size();
+        }
+        return;
+    }
 
     const size_t span_len = total_n - eff_span_start;
     const size_t win_len  = (cfg_.dry_penalty_last_n > 0)
@@ -212,7 +251,13 @@ void ThinkLoopGuard::compute_dry_penalties(const int32_t * extra_toks,
     }
 
     if (out_max_match) *out_max_match = max_seen;
-    if (best_len.empty()) return;
+    if (best_len.empty()) {
+        if (!out_penalties.empty()) {
+            ++stats_.dry_steps_applied;
+            stats_.dry_tokens_penalized += (uint64_t) out_penalties.size();
+        }
+        return;
+    }
 
     // Escalate gently when inside <think> and severe loop hits have already accumulated.
     const float loop_boost = (eff_in_think && severe_loop_hits_ > 0)
@@ -223,7 +268,8 @@ void ThinkLoopGuard::compute_dry_penalties(const int32_t * extra_toks,
         const float pen = std::min(64.0f, cfg_.dry_multiplier * loop_boost *
                                           std::pow(cfg_.dry_base, (float) exp_pow));
         if (pen > 0.0f) {
-            out_penalties[kv.first] = pen;
+            auto it = out_penalties.find(kv.first);
+            if (it == out_penalties.end() || pen > it->second) out_penalties[kv.first] = pen;
         }
     }
     if (!out_penalties.empty()) {
@@ -276,8 +322,23 @@ void ThinkLoopGuard::observe_token(int32_t tok) {
             span_start_idx_    = gen_tokens_.size(); // Fresh span window for final answer!
             return;
         }
+        bool cyc_loop = false;
+        const size_t gn = gen_tokens_.size();
+        const size_t avail_cyc = (gn > span_start_idx_) ? (gn - span_start_idx_) : 0;
+        for (size_t p = 1; p <= 8 && !cyc_loop; ++p) {
+            const size_t min_reps = (p == 1) ? 6u : 4u;
+            if (avail_cyc < p * min_reps) continue;
+            bool ok = true;
+            for (size_t k = 0; k < p * (min_reps - 1u); ++k) {
+                if (gen_tokens_[gn - 1 - k] != gen_tokens_[gn - 1 - p - k]) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) cyc_loop = true;
+        }
         const int sev_min = std::max(3, cfg_.loop_min_span);
-        if (matched >= sev_min) {
+        if (matched >= sev_min || cyc_loop) {
             ++severe_loop_hits_;
             clean_think_run_ = 0;
             if (matched > stats_.max_match_len_seen) stats_.max_match_len_seen = matched;
