@@ -248,9 +248,9 @@ public:
     bool open(const std::string & path, bool use_mmap = true, const std::string & extra_ple_path = "");
     bool attach_extra_gguf_shard(const std::string & path, bool use_mmap = true);
     void close();
-    // Release OS page cache (MADV_DONTNEED + POSIX_FADV_DONTNEED) for shards/ranges already copied to GPU VRAM,
-    // excluding optional mmap-active shard or byte range (e.g. embedded/external NVMe PLE/Engram table).
-    size_t release_os_pagecache(int exclude_shard_idx = -1, uint64_t exclude_off = 0, size_t exclude_len = 0) const;
+    // Release OS page cache (munmap non-PLE shards + MADV_DONTNEED + POSIX_FADV_DONTNEED) for shards/ranges
+    // already copied to GPU VRAM, excluding optional mmap-active shard or byte range (e.g. PLE/Engram table).
+    size_t release_os_pagecache(int exclude_shard_idx = -1, uint64_t exclude_off = 0, size_t exclude_len = 0);
 
     const ModelConfig &     config() const { return cfg_; }
     const SimpleTokenizer & tokenizer() const { return tok_; }

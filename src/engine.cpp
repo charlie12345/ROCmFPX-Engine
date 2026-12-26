@@ -900,42 +900,8 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                 ple_row_bytes_ = rb;
                 ple_n_rows_    = (size_t) ple_ti->ne[1];
                 has_ple_cache_ = true;
-#ifndef _WIN32
-                // Async sequential OS page-cache warmup for mmap'd PLE tables when ample system RAM is free!
-                // Eliminates synchronous 4-40ms random 4KB NVMe page-fault stalls during speculative decode.
-                if (!opts_.mem.ssd_direct_io && std::getenv("ROCMFPX_NO_PLE_WARM") == nullptr && ple_ti->nbytes > 0) {
-                    uint64_t avail_kb = 0;
-                    if (std::ifstream mi("/proc/meminfo"); mi.is_open()) {
-                        std::string k; uint64_t v = 0; std::string u;
-                        while (mi >> k >> v >> u) {
-                            if (k == "MemAvailable:") { avail_kb = v; break; }
-                        }
-                    }
-                    const size_t ple_nb = (size_t) ple_ti->nbytes;
-                    if (avail_kb * 1024ull >= (uint64_t) ple_nb + (8ull << 30)) {
-                        (void) madvise(const_cast<void *>(mp), ple_nb, MADV_WILLNEED);
-                        ple_warm_stop_.store(false, std::memory_order_relaxed);
-                        const int n_w = 4;
-                        const size_t stride = (ple_nb + (size_t) n_w - 1) / (size_t) n_w;
-                        for (int wi = 0; wi < n_w; ++wi) {
-                            const size_t b0 = (size_t) wi * stride;
-                            const size_t b1 = std::min(ple_nb, b0 + stride);
-                            if (b0 >= b1) continue;
-                            ple_warm_threads_.emplace_back([this, base = ple_mmap_base_, b0, b1]() {
-                                volatile uint8_t sink = 0;
-                                size_t off = b0;
-                                while (off < b1 && !ple_warm_stop_.load(std::memory_order_relaxed)) {
-                                    const size_t end_c = std::min<size_t>(b1, off + ((size_t) 16u << 20));
-                                    uint8_t acc = 0;
-                                    for (; off < end_c; off += 4096) acc ^= base[off];
-                                    sink ^= acc;
-                                }
-                                (void) sink;
-                            });
-                        }
-                    }
-                }
-#endif
+                // Note: async PLE page-cache warmup starts AFTER weight upload + release_os_pagecache()
+                // so weight loading doesn't evict PLE or contend on NVMe I/O!
             }
         }
         ple_table_type_  = ple_ti->type;
@@ -2511,6 +2477,45 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                          (double) dropped / (1024.0 * 1024.0 * 1024.0), ple_shard,
                          (double) ple_len / (1024.0 * 1024.0 * 1024.0));
         }
+#ifndef _WIN32
+        // Start async sequential PLE page-cache warmup AFTER dropping weight page-cache so 100% of
+        // external/embedded PLE fits in Host RAM with zero NVMe contention or cache eviction!
+        if (ple_mmap_base_ && ple_row_bytes_ > 0 && ple_n_rows_ > 0 &&
+            !opts_.mem.ssd_direct_io && std::getenv("ROCMFPX_NO_PLE_WARM") == nullptr) {
+            const size_t ple_nb = ple_row_bytes_ * ple_n_rows_;
+            uint64_t avail_kb = 0;
+            if (std::ifstream mi("/proc/meminfo"); mi.is_open()) {
+                std::string k; uint64_t v = 0; std::string u;
+                while (mi >> k >> v >> u) {
+                    if (k == "MemAvailable:") { avail_kb = v; break; }
+                }
+            }
+            if (avail_kb * 1024ull >= (uint64_t) ple_nb + (8ull << 30)) {
+                const uintptr_t p_raw = reinterpret_cast<uintptr_t>(ple_mmap_base_);
+                const uintptr_t p_lo  = p_raw & ~(uintptr_t) 4095u;
+                (void) madvise(reinterpret_cast<void *>(p_lo), ple_nb + (size_t) (p_raw - p_lo), MADV_WILLNEED);
+                ple_warm_stop_.store(false, std::memory_order_relaxed);
+                const int n_w = 4;
+                const size_t stride = (ple_nb + (size_t) n_w - 1) / (size_t) n_w;
+                for (int wi = 0; wi < n_w; ++wi) {
+                    const size_t b0 = (size_t) wi * stride;
+                    const size_t b1 = std::min(ple_nb, b0 + stride);
+                    if (b0 >= b1) continue;
+                    ple_warm_threads_.emplace_back([this, base = ple_mmap_base_, b0, b1]() {
+                        volatile uint8_t sink = 0;
+                        size_t off = b0;
+                        while (off < b1 && !ple_warm_stop_.load(std::memory_order_relaxed)) {
+                            const size_t end_c = std::min<size_t>(b1, off + ((size_t) 16u << 20));
+                            uint8_t acc = 0;
+                            for (; off < end_c; off += 4096) acc ^= base[off];
+                            sink ^= acc;
+                        }
+                        (void) sink;
+                    });
+                }
+            }
+        }
+#endif
     }
     if (opts_.kv_cache_dir.empty()) {
         if (const char * cdir = std::getenv("ROCMFPX_CKPT_DIR"); cdir && *cdir) {

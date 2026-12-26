@@ -802,25 +802,33 @@ void GgufFile::close() {
     tensor_index_.clear();
 }
 
-size_t GgufFile::release_os_pagecache(int exclude_shard_idx, uint64_t exclude_off, size_t exclude_len) const {
+size_t GgufFile::release_os_pagecache(int exclude_shard_idx, uint64_t exclude_off, size_t exclude_len) {
     size_t freed_bytes = 0;
 #ifndef _WIN32
     if (std::getenv("ROCMFPX_KEEP_PAGECACHE") != nullptr) return 0;
     const size_t ps = 4096;
-    auto drop_range = [&](const auto & s, size_t lo, size_t hi) {
+    auto drop_range = [&](ShardFile & s, size_t lo, size_t hi, bool unmap_whole) {
         if (hi > s.file_size) hi = s.file_size;
         const size_t a_lo = (lo == 0) ? 0 : ((lo + ps - 1) & ~(ps - 1));
         const size_t a_hi = (hi >= s.file_size) ? s.file_size : (hi & ~(ps - 1));
         if (a_hi <= a_lo) return;
         const size_t len = a_hi - a_lo;
         int rc_m = 0, rc_f = 0;
-        // Clear mmap PTEs first so Linux posix_fadvise(POSIX_FADV_DONTNEED) can immediately evict pages!
-        if (s.mmap_base && a_lo < s.map_len) {
+        if (unmap_whole && s.mmap_base && s.map_len > 0) {
+            // Unmapping weight-only shards guarantees Linux posix_fadvise immediately drops 100% of pages to 0 B
+            // (read_slice automatically falls back to pread on s.fd if ever called later).
+            fpx::unmap(s.mmap_base, s.map_len);
+            if (mmap_base_ == s.mmap_base) mmap_base_ = nullptr;
+            s.mmap_base = nullptr;
+            s.map_len   = 0;
+        } else if (s.mmap_base && a_lo < s.map_len) {
             const size_t mlen = std::min(len, s.map_len - a_lo);
             if (mlen > 0) rc_m = madvise(static_cast<uint8_t *>(s.mmap_base) + a_lo, mlen, MADV_DONTNEED);
         }
         if (s.fd >= 0) {
-            rc_f = posix_fadvise(s.fd, static_cast<off_t>(a_lo), static_cast<off_t>(len), POSIX_FADV_DONTNEED);
+            rc_f = posix_fadvise(s.fd, static_cast<off_t>(a_lo),
+                                 unmap_whole ? static_cast<off_t>(0) : static_cast<off_t>(len),
+                                 POSIX_FADV_DONTNEED);
         }
         if (rc_m != 0 || rc_f != 0) {
             std::fprintf(stderr, "rocmfpx[mem]: page-cache advise %s range=[%zu..%zu) madvise=%d fadvise=%d\n",
@@ -829,14 +837,14 @@ size_t GgufFile::release_os_pagecache(int exclude_shard_idx, uint64_t exclude_of
         freed_bytes += len;
     };
     for (size_t i = 0; i < shards_.size(); ++i) {
-        const auto & s = shards_[i];
+        auto & s = shards_[i];
         if ((int) i == exclude_shard_idx) {
             if (exclude_len == 0) continue;
-            if (exclude_off > 0) drop_range(s, 0, (size_t) exclude_off);
+            if (exclude_off > 0) drop_range(s, 0, (size_t) exclude_off, false);
             const size_t tail_off = (size_t) exclude_off + exclude_len;
-            if (tail_off < s.file_size) drop_range(s, tail_off, s.file_size);
+            if (tail_off < s.file_size) drop_range(s, tail_off, s.file_size, false);
         } else {
-            drop_range(s, 0, s.file_size);
+            drop_range(s, 0, s.file_size, true);
         }
     }
 #else
