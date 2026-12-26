@@ -43,6 +43,17 @@ bool gpu_quantize_trellis_rows(int device_id,
                                bool do_preswizzle,
                                const float * h_col_imp = nullptr,
                                int64_t imp_plane_rows = 0);
+bool gpu_quantize_rocme8_rows(int device_id,
+                              const uint8_t * h_src,
+                              TensorType src_type,
+                              uint8_t * h_dst,
+                              int64_t n_rows,
+                              int64_t K,
+                              bool do_preswizzle,
+                              const float * h_inv_scales = nullptr,
+                              int64_t plane_rows = 0,
+                              const float * h_col_imp = nullptr,
+                              int64_t imp_plane_rows = 0);
 } // namespace rocmfpx
 
 namespace {
@@ -272,58 +283,108 @@ void quantize_row_rocmi4(const float * x, uint8_t * dst, int64_t K) {
 
 // Quantize a single FP32 row (length K % 32 == 0) -> Q2_0_ROCME8 (9B per 32 weights, 2.25 bpw).
 // Exact globally optimal 8D spherical/E8 lattice search across all 256 codebook vectors x 5-point UE4M3 refinement!
-void quantize_row_rocme8(const float * x, uint8_t * dst, int64_t K) {
+void quantize_row_rocme8_w(const float * x, uint8_t * dst, int64_t K,
+                           const float * h_w = nullptr, double * out_werr = nullptr) {
     const auto & u_lut = ue4m3_lut();
     const auto & e8    = rocme8_lut();
     const int64_t nb   = K / 32;
     float dots[4][256];
+    float wnorm2[4][256];
+    double tot_err = 0.0;
     for (int64_t b = 0; b < nb; ++b) {
         const float * xb = x + b * 32;
-        uint8_t * out    = dst + (size_t) b * 9;
+        const float * hb = h_w ? (h_w + b * 32) : nullptr;
+        uint8_t * out    = dst ? (dst + (size_t) b * 9) : nullptr;
         uint8_t signs[4] = {};
         uint8_t init_idx[4] = {};
         float   num = 0.0f, den = 0.0f;
+        float   blk_wxx = 0.0f;
+        float blk_wh[32];
+        if (hb) {
+            float im_sum = 0.0f;
+            for (int i = 0; i < 32; ++i) im_sum += std::max(0.0f, hb[i]);
+            const float inv_m = (im_sum > 1e-12f) ? (32.0f / im_sum) : 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                if (inv_m > 0.0f) {
+                    const float hn = std::max(0.0f, hb[i]) * inv_m;
+                    blk_wh[i] = std::min(4.0f, std::max(0.25f, std::sqrt(hn)));
+                } else {
+                    blk_wh[i] = 1.0f;
+                }
+            }
+        } else {
+            for (int i = 0; i < 32; ++i) blk_wh[i] = 1.0f;
+        }
         for (int g = 0; g < 4; ++g) {
             const float * xg = xb + g * 8;
-            float ax[8];
+            const float * hg = hb ? (blk_wh + g * 8) : nullptr;
+            float ax[8], wh[8];
             uint8_t sb = 0;
             for (int i = 0; i < 8; ++i) {
+                const float wi = hg ? hg[i] : 1.0f;
+                wh[i] = wi;
                 if (xg[i] < 0.0f) {
                     sb |= (uint8_t) (1u << i);
                     ax[i] = -xg[i];
                 } else {
                     ax[i] = xg[i];
                 }
+                blk_wxx += wi * ax[i] * ax[i];
             }
             signs[g] = sb;
-            float best_cos = -1.0f;
-            int   best_j   = 0;
+            float best_score = -1.0f;
+            int   best_j     = 0;
             float * dg = dots[g];
-            for (int j = 0; j < 256; ++j) {
-                const float * m = e8.mag[j];
-                const float d = ax[0] * m[0] + ax[1] * m[1] + ax[2] * m[2] + ax[3] * m[3] +
-                                ax[4] * m[4] + ax[5] * m[5] + ax[6] * m[6] + ax[7] * m[7];
-                dg[j] = d;
-                const float cs = d * e8.inv_norm[j];
-                if (cs > best_cos) {
-                    best_cos = cs;
-                    best_j   = j;
+            float * ng = wnorm2[g];
+            if (hg) {
+                float wax[8];
+                for (int i = 0; i < 8; ++i) wax[i] = wh[i] * ax[i];
+                for (int j = 0; j < 256; ++j) {
+                    const float * m = e8.mag[j];
+                    const float d = wax[0] * m[0] + wax[1] * m[1] + wax[2] * m[2] + wax[3] * m[3] +
+                                    wax[4] * m[4] + wax[5] * m[5] + wax[6] * m[6] + wax[7] * m[7];
+                    const float n2 = wh[0] * m[0] * m[0] + wh[1] * m[1] * m[1] + wh[2] * m[2] * m[2] + wh[3] * m[3] * m[3] +
+                                     wh[4] * m[4] * m[4] + wh[5] * m[5] * m[5] + wh[6] * m[6] * m[6] + wh[7] * m[7] * m[7];
+                    dg[j] = d;
+                    ng[j] = n2;
+                    const float sc = (n2 > 0.0f) ? (d * d / n2) : 0.0f;
+                    if (sc > best_score) {
+                        best_score = sc;
+                        best_j     = j;
+                    }
                 }
+                num += dg[best_j];
+                den += ng[best_j];
+            } else {
+                for (int j = 0; j < 256; ++j) {
+                    const float * m = e8.mag[j];
+                    const float d = ax[0] * m[0] + ax[1] * m[1] + ax[2] * m[2] + ax[3] * m[3] +
+                                    ax[4] * m[4] + ax[5] * m[5] + ax[6] * m[6] + ax[7] * m[7];
+                    dg[j] = d;
+                    const float cs = d * e8.inv_norm[j];
+                    if (cs > best_score) {
+                        best_score = cs;
+                        best_j     = j;
+                    }
+                }
+                num += dg[best_j];
+                den += e8.norm2[best_j];
             }
             init_idx[g] = (uint8_t) best_j;
-            num += dg[best_j];
-            den += e8.norm2[best_j];
         }
         const float d_opt = (den > 0.0f) ? (num / den) : 0.0f;
         if (d_opt <= 0.0f) {
-            std::memset(out, 0, 9);
+            if (out) std::memset(out, 0, 9);
+            if (out_werr) tot_err += (double) blk_wxx;
             continue;
         }
         const uint8_t u0 = u_lut.encode(d_opt / ROCME8_SCALE_SHIFT);
         uint8_t best_u = u0;
         uint8_t best_idx[4] = { init_idx[0], init_idx[1], init_idx[2], init_idx[3] };
         float   best_obj = 1e30f;
-        for (int du = -2; du <= 2; ++du) {
+        const int du_lo = hb ? -4 : -2;
+        const int du_hi = hb ?  4 :  2;
+        for (int du = du_lo; du <= du_hi; ++du) {
             const int cand = (int) u0 + du;
             if (cand < 1 || cand > 126) continue;
             const float cd  = ue4m3_to_f32_host((uint8_t) cand) * ROCME8_SCALE_SHIFT;
@@ -333,10 +394,11 @@ void quantize_row_rocme8(const float * x, uint8_t * dst, int64_t K) {
             uint8_t cidx[4];
             for (int g = 0; g < 4; ++g) {
                 const float * dg = dots[g];
+                const float * ng = hb ? wnorm2[g] : e8.norm2;
                 float g_best = 1e30f;
                 int   g_j    = 0;
                 for (int j = 0; j < 256; ++j) {
-                    const float obj = cd2 * e8.norm2[j] - two_cd * dg[j];
+                    const float obj = cd2 * ng[j] - two_cd * dg[j];
                     if (obj < g_best) {
                         g_best = obj;
                         g_j    = j;
@@ -351,12 +413,20 @@ void quantize_row_rocme8(const float * x, uint8_t * dst, int64_t K) {
                 for (int g = 0; g < 4; ++g) best_idx[g] = cidx[g];
             }
         }
-        for (int g = 0; g < 4; ++g) {
-            out[g]     = signs[g];
-            out[4 + g] = best_idx[g];
+        if (out_werr) tot_err += std::max(0.0, (double) blk_wxx + (double) best_obj);
+        if (out) {
+            for (int g = 0; g < 4; ++g) {
+                out[g]     = signs[g];
+                out[4 + g] = best_idx[g];
+            }
+            out[8] = best_u;
         }
-        out[8] = best_u;
     }
+    if (out_werr) *out_werr = tot_err;
+}
+
+void quantize_row_rocme8(const float * x, uint8_t * dst, int64_t K) {
+    quantize_row_rocme8_w(x, dst, K, nullptr, nullptr);
 }
 
 // Quantize a single FP32 row (length K % 32 == 0) -> Q6_0_ROCMFPX (26B per 32 weights, per-16 UE4M3 scales)
@@ -2450,7 +2520,7 @@ int main(int argc, char ** argv) {
 
         const bool is_float_src = (ti.type == TensorType::F32 || ti.type == TensorType::F16 || ti.type == TensorType::BF16);
         const bool is_quantizable_src = out_cfg.is_nemochonk ? (ti.type == TensorType::MXFP4)
-                                                             : (is_float_src || (ti.type == TensorType::MXFP4));
+                                                             : (is_float_src || ti.type == TensorType::MXFP4 || ti.type == TensorType::Q8_0);
         const bool lm_q4_repack = (lm_head_q4 && ti.name == "output.weight" &&
                                    ti.type == TensorType::Q8_0 && !ti.is_preswizzled && ti.n_dims == 2 && ti.ne[1] >= 16);
         const bool can_quant_ple = (!copy_mode && is_float_src && is_ple_table && ti.n_dims == 2 && (ti.ne[0] % 32 == 0));
@@ -2462,28 +2532,78 @@ int main(int argc, char ** argv) {
             item.out_type      = TensorType::Q8_0;
             item.will_quantize = true;
         } else if (hybrid_mode == 3 && !copy_mode) {
-            // Wave 11D DS41_TRELLIS (ROCmFPX-T172, ~1.725 bpw MoE + Tile-16 Q6_0_ROCMFPX trunk):
-            // - Keep F32, compressor, indexer, mHC, norms, router, sinks, engram_gate in exact upstream precision!
-            // - token_embd.weight -> Q8_0 (row-major)
-            // - output.weight, attn_q_a/b, attn_kv, attn_output_a/b, engram_kv, ffn_*_shexp -> Q6_0_ROCMFPX (preswizzled)
-            // - Sensitive MoE (blk.0.*, blk.(N-1).*, blk.(N/2..N-1).ffn_down_exps) -> Q2_T_ROCMFPX (2.125 bpw, preswizzled)
-            // - Remaining MoE -> Q1_5_ROCMFPX (1.625 bpw, 2D vector trellis, preswizzled)
+            // Wave 11D FPX-1.8 Trellis (~1.725-1.85 bpw MoE + protected high-precision trunk):
+            // - DeepSeek-V4.1 (K % 256 == 0 on all MoE): Q1_5/Q2_T MoE + Q6_0_ROCMFPX trunk + Q8_0 token_embd
+            // - Qwen3.8-Flash-Next (qwen4exp, gate/up K=2560 % 256 == 0, down K=640 % 32 == 0):
+            //   gate/up -> Q1_5_ROCMFPX (sensitive L -> Q2_T_ROCMFPX), down -> Q2_0_ROCME8 (sensitive L -> Q4_0_ROCMI4),
+            //   lm_head & full-attn -> Q6_0_ROCMFPX, GDN/HC/shexp -> Q4_0_ROCMI4, token_embd/ssm_alpha/ssm_beta/inject -> Q8_0!
             TensorType tgt = ti.type;
+            const bool is_qwen4exp = (out_cfg.architecture == "qwen4exp");
             const bool is_moe_exp = (ti.n_dims == 3 &&
                                      (ti.name.find("ffn_gate_exps.weight") != std::string::npos ||
                                       ti.name.find("ffn_up_exps.weight")   != std::string::npos ||
                                       ti.name.find("ffn_down_exps.weight") != std::string::npos));
+            auto layer_in_env_list = [](const char * env_name, int L, bool & has_env) -> bool {
+                const char * v = std::getenv(env_name);
+                if (!v) { has_env = false; return false; }
+                has_env = true;
+                if (std::strcmp(v, "none") == 0 || std::strcmp(v, "NONE") == 0 || *v == '\0') return false;
+                const char * p = v;
+                while (*p) {
+                    while (*p == ',' || *p == ' ') ++p;
+                    if (!*p) break;
+                    char * endp = nullptr;
+                    long lv = std::strtol(p, &endp, 10);
+                    if (endp == p) break;
+                    if ((int) lv == L) return true;
+                    p = endp;
+                }
+                return false;
+            };
             if (is_moe_exp && is_quantizable_src) {
                 const int L = parse_blk_layer_idx(ti.name);
                 const int n_lay = (int) std::max<uint32_t>(1u, out_cfg.n_layer);
                 const bool is_down = (ti.name.find("ffn_down_exps.weight") != std::string::npos);
-                // Match sensitive MoE layers: first, last, high-sensitivity L30..34 gate/up/down, and L20..39 down_exps!
-                const bool sens_moe = (L == 0 || L == n_lay - 1 ||
-                                       (n_lay >= 40 && L >= 30 && L <= 34) ||
-                                       (is_down && L >= n_lay / 2));
-                tgt = sens_moe ? TensorType::Q2_T_ROCMFPX : TensorType::Q1_5_ROCMFPX;
+                if (is_qwen4exp && (ti.ne[0] % 256 != 0)) {
+                    // Qwen3.8 down_exps (K=640, divisible by 32): Hessian-weighted 8D E8 lattice (Q2_0_ROCME8), optional Q4_0_ROCMI4 override!
+                    bool has_q4_env = false;
+                    const bool prom_q4 = layer_in_env_list("ROCMFPX_FPX18_Q4_DOWN_LAYERS", L, has_q4_env);
+                    tgt = (has_q4_env && prom_q4) ? TensorType::Q4_0_ROCMI4 : TensorType::Q2_0_ROCME8;
+                } else if (is_qwen4exp) {
+                    // Qwen3.8 gate/up_exps (K=2560 = 10x256): 2D Vector Trellis Q1_5 + optional sensitive Q2_T layers!
+                    bool has_q2t_env = false;
+                    const bool env_q2t = layer_in_env_list("ROCMFPX_FPX18_Q2T_LAYERS", L, has_q2t_env);
+                    const bool sens_moe = has_q2t_env ? env_q2t : (L == 0 || L == n_lay - 1);
+                    tgt = sens_moe ? TensorType::Q2_T_ROCMFPX : TensorType::Q1_5_ROCMFPX;
+                } else {
+                    // DeepSeek-V4.1 sensitive MoE layers: first, last, high-sensitivity L30..34 gate/up/down, and L20..39 down_exps!
+                    const bool sens_moe = (L == 0 || L == n_lay - 1 ||
+                                           (n_lay >= 40 && L >= 30 && L <= 34) ||
+                                           (is_down && L >= n_lay / 2));
+                    tgt = sens_moe ? TensorType::Q2_T_ROCMFPX : TensorType::Q1_5_ROCMFPX;
+                }
             } else if (ti.name == "token_embd.weight" && is_float_src) {
                 tgt = TensorType::Q8_0;
+            } else if (is_qwen4exp && is_quantizable_src && ti.type != TensorType::F32 && ti.n_dims == 2 && ti.ne[1] >= 16 &&
+                       !is_sensitive_tensor(ti.name) &&
+                       ti.name != "token_embd.weight" &&
+                       ti.name.find("indexer.") == std::string::npos &&
+                       ti.name.find("ssm_alpha") == std::string::npos &&
+                       ti.name.find("ssm_beta.weight") == std::string::npos &&
+                       ti.name.find("_inject.weight") == std::string::npos) {
+                const bool q6_attn_on = (std::getenv("ROCMFPX_FPX18_Q6_ATTN") == nullptr ||
+                                         std::strcmp(std::getenv("ROCMFPX_FPX18_Q6_ATTN"), "0") != 0);
+                const bool is_full_attn = (ti.name.find("attn_q.weight")      != std::string::npos ||
+                                           ti.name.find("attn_k.weight")      != std::string::npos ||
+                                           ti.name.find("attn_v.weight")      != std::string::npos ||
+                                           ti.name.find("attn_output.weight") != std::string::npos);
+                if (ti.name == "output.weight") {
+                    tgt = lm_head_q4 ? TensorType::Q4_0_ROCMI4 : TensorType::Q6_0_ROCMFPX;
+                } else if (q6_attn_on && is_full_attn) {
+                    tgt = TensorType::Q6_0_ROCMFPX;
+                } else {
+                    tgt = TensorType::Q4_0_ROCMI4;
+                }
             } else if (is_float_src && ti.type != TensorType::F32 && ti.n_dims == 2 &&
                        (ti.name == "output.weight" ||
                         ti.name.find("attn_q_a.weight")       != std::string::npos ||
@@ -2838,7 +2958,7 @@ int main(int argc, char ** argv) {
                                          (item.out_type == TensorType::Q1_5_ROCMFPX ||
                                           item.out_type == TensorType::Q2_T_ROCMFPX ||
                                           item.out_type == TensorType::Q3_T_ROCMFPX) &&
-                                         (ti.type == TensorType::MXFP4 || ti.type == TensorType::BF16 || ti.type == TensorType::F32) &&
+                                         (ti.type == TensorType::MXFP4 || ti.type == TensorType::Q8_0 || ti.type == TensorType::BF16 || ti.type == TensorType::F32) &&
                                          (!item.will_preswizzle || (item.ne[1] % 16 == 0));
 
             if (use_gpu_trellis) {
@@ -2967,7 +3087,7 @@ int main(int argc, char ** argv) {
                         raw_in = unswiz_in_buf.data();
                     }
 
-                    std::vector<uint8_t> q_rowmajor((size_t) n_rows * out_rb);
+                    std::vector<uint8_t> q_rowmajor;
                     const int8_t * signs = nullptr;
                     if (item.will_hadamard) {
                         auto sit = out_cfg.hadamard_signs.find((uint32_t) K);
@@ -3021,6 +3141,7 @@ int main(int argc, char ** argv) {
                         if (!im_gu_data.empty() &&
                             (item.out_type == TensorType::Q4_0_ROCMI4 ||
                              item.out_type == TensorType::Q4_16_UNIQ  ||
+                             item.out_type == TensorType::Q2_0_ROCME8 ||
                              item.out_type == TensorType::Q6_0_ROCMFPX)) {
                             int32_t kp_lo = -3, kp_hi = 4;
                             float   pow_denom = 64.0f;
@@ -3038,7 +3159,9 @@ int main(int argc, char ** argv) {
                                         if (base_sc <= 0.0f) continue;
                                         const float * hw = resolve_eff_imatrix_h(item.name, K, n_planes, p);
                                         if (!hw) continue;
-                                        const int64_t step_m = std::max<int64_t>(1, M_plane / 64);
+                                        const int64_t step_m = (item.out_type == TensorType::Q2_0_ROCME8)
+                                                                   ? std::max<int64_t>(1, M_plane / 16)
+                                                                   : std::max<int64_t>(1, M_plane / 64);
                                         float best_sc = base_sc;
                                         double best_e = 1e300;
                                         for (int32_t kp = kp_lo; kp <= kp_hi; ++kp) {
@@ -3056,6 +3179,8 @@ int main(int argc, char ** argv) {
                                                     quantize_row_rocmi4_w(scaled.data(), nullptr, K, hw, &re);
                                                 else if (item.out_type == TensorType::Q4_16_UNIQ && uniq_api)
                                                     uniq_api->quantize_row_uniq4_16(scaled.data(), nullptr, K, hw, &re);
+                                                else if (item.out_type == TensorType::Q2_0_ROCME8)
+                                                    quantize_row_rocme8_w(scaled.data(), nullptr, K, hw, &re);
                                                 else
                                                     quantize_row_rocmfp6_w(scaled.data(), nullptr, K, hw, &re);
                                                 pe += re * (double) cand_sc * (double) cand_sc;
@@ -3075,6 +3200,37 @@ int main(int argc, char ** argv) {
                         }
                     }
 
+                    const bool use_gpu_e8 = (gpu_dev >= 0 && item.out_type == TensorType::Q2_0_ROCME8 &&
+                                             !item.will_hadamard &&
+                                             (ti.type == TensorType::MXFP4 || ti.type == TensorType::Q8_0 ||
+                                              ti.type == TensorType::BF16  || ti.type == TensorType::F32) &&
+                                             (!item.will_preswizzle || (M_plane % 16 == 0)) &&
+                                             (!uniq_api || !uniq_opt));
+                    if (use_gpu_e8) {
+                        work_buf.resize(out_sz);
+                        const int layer_id = parse_blk_layer_idx(item.name);
+                        const bool is_gu_im = (!im_gu_data.empty() && layer_id >= 0 && (uint32_t) layer_id < im_nl &&
+                                               (int64_t) im_D == K &&
+                                               (item.name.find("ffn_gate_exps.weight") != std::string::npos ||
+                                                item.name.find("ffn_up_exps.weight")   != std::string::npos));
+                        const bool is_dn_im = (!im_dn_data.empty() && layer_id >= 0 && (uint32_t) layer_id < im_nl &&
+                                               (int64_t) im_ff == K && (int64_t) im_ne == n_planes &&
+                                               item.name.find("ffn_down_exps.weight") != std::string::npos);
+                        const float * imp_ptr   = is_gu_im ? (im_gu_data.data() + (size_t) layer_id * im_D)
+                                                : (is_dn_im ? (im_dn_data.data() + (size_t) layer_id * im_ne * im_ff) : nullptr);
+                        const int64_t imp_prows = is_dn_im ? M_plane : 0;
+                        const float * inv_ptr   = item.has_companion_scale ? plane_inv_scales.data() : nullptr;
+                        if (!gpu_quantize_rocme8_rows(gpu_dev, raw_in, ti.type, work_buf.data(),
+                                                      n_rows, K, item.will_preswizzle,
+                                                      inv_ptr, M_plane, imp_ptr, imp_prows)) {
+                            std::fprintf(stderr, "\nrocmfpx-quantize: GPU ROCME8 failed on %s\n", item.name.c_str());
+                            std::fclose(fout);
+                            gpu_quantize_trellis_cleanup();
+                            return 1;
+                        }
+                        write_ptr = work_buf.data();
+                    } else {
+                    q_rowmajor.resize((size_t) n_rows * out_rb);
                     const int use_thr = (int) std::min<int64_t>(n_threads, std::max<int64_t>(1, n_rows / 16));
                     std::vector<std::thread> workers;
                     workers.reserve((size_t) use_thr);
@@ -3097,7 +3253,7 @@ int main(int argc, char ** argv) {
                                 switch (item.out_type) {
                                     case TensorType::Q4_0_ROCMI4:  quantize_row_rocmi4_w(frow.data(), dst_r, K, hw); break;
                                     case TensorType::Q4_16_UNIQ:   if (uniq_api) uniq_api->quantize_row_uniq4_16(frow.data(), dst_r, K, hw, nullptr); break;
-                                    case TensorType::Q2_0_ROCME8:  quantize_row_rocme8(frow.data(), dst_r, K); break;
+                                    case TensorType::Q2_0_ROCME8:  quantize_row_rocme8_w(frow.data(), dst_r, K, hw); break;
                                     case TensorType::Q6_0_ROCMFPX: quantize_row_rocmfp6_w(frow.data(), dst_r, K, hw); break;
                                     case TensorType::Q8_0:         quantize_row_q8_0(frow.data(), dst_r, K); break;
                                     case TensorType::Q1_5_ROCMFPX: quantize_row_trellis_q15(frow.data(), dst_r, K, trellis_beam); break;
@@ -3136,6 +3292,7 @@ int main(int argc, char ** argv) {
                     } else {
                         work_buf  = std::move(q_rowmajor);
                         write_ptr = work_buf.data();
+                    }
                     }
                 } else if (item.will_preswizzle && !ti.is_preswizzled) {
                     work_buf.resize(out_sz);

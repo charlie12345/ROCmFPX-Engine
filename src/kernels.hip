@@ -800,7 +800,7 @@ __global__ void k_dequant_experts_trellis_batch_to_bf16(const uint32_t * __restr
                                                         int64_t n_rows, int64_t n_cols,
                                                         size_t exp_u32_stride,
                                                         size_t dst_batch_stride) {
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     const int64_t n_blocks_k = n_cols / 256;
     const int b = (int) blockIdx.z;
     const int e = eids[b];
@@ -3578,7 +3578,7 @@ template <uint32_t k_bits>
 __device__ __forceinline__ float dev_trellis_dot128_swiz(const uint32_t * __restrict__ blk,
                                                          const float4 * __restrict__ xb4,
                                                          int half) {
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     float bsum = 0.0f;
     if constexpr (k_bits == 4u) {
         const uint32_t wbase = (uint32_t) (half * 16);
@@ -3603,13 +3603,16 @@ __device__ __forceinline__ float dev_trellis_dot128_swiz(const uint32_t * __rest
             w1 = w2;
         }
     } else {
-        const uint32_t p0_init = (32u - 14u + k_bits) + (uint32_t) (half * 128) * k_bits;
+        constexpr uint32_t step4 = (k_bits == 1u) ? 6u : (4u * k_bits);
+        const uint32_t p0_init = (k_bits == 1u)
+                                   ? (21u + (uint32_t) (half * 32) * 6u)
+                                   : ((32u - 14u + k_bits) + (uint32_t) (half * 128) * k_bits);
         uint32_t cur_wi = p0_init >> 5;
         uint32_t w0 = blk[cur_wi * 16u];
         uint32_t w1 = (cur_wi + 1u < nwords) ? blk[(cur_wi + 1u) * 16u] : 0u;
 #pragma unroll 4
         for (int q = 0; q < 32; ++q) {
-            const uint32_t p  = p0_init + (uint32_t) (q * 4) * k_bits;
+            const uint32_t p  = p0_init + (uint32_t) q * step4;
             const uint32_t wi = p >> 5;
             const uint32_t sh = p & 31u;
             if (wi != cur_wi) {
@@ -9237,7 +9240,7 @@ __global__ void k_moe_t1_gate_up_trellis_q8(const uint32_t * __restrict__ W_gate
                                             float sc_gate_scalar, float sc_up_scalar,
                                             float * __restrict__ out_inter,
                                             int64_t M, int64_t K, size_t exp_u32_stride) {
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     const int64_t n_blocks_k = K / 256;
     const int64_t tile  = blockIdx.x;
     const int     slot  = (int) blockIdx.y;
@@ -9295,7 +9298,7 @@ __global__ void k_moe_t1_down_trellis_q8(const uint32_t * __restrict__ W_down,
                                          float sc_down_scalar,
                                          float * __restrict__ Y_out,
                                          int64_t M, int64_t K, int n_expert_used, size_t exp_u32_stride) {
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     const int64_t n_blocks_k = K / 256;
     const int64_t tile  = blockIdx.x;
     const int     tok   = (int) blockIdx.z;
@@ -10967,7 +10970,7 @@ __device__ __forceinline__ void dev_trellis_dot128_q8_4tok(const uint32_t * __re
                                                            int64_t q_stride, int64_t d_stride,
                                                            int half, int cnt,
                                                            float acc_out[4]) {
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     if constexpr (k_bits == 4u) {
         const uint32_t wbase = (uint32_t) (half * 16);
         uint32_t w0 = blk[wbase * 16u];
@@ -10994,7 +10997,10 @@ __device__ __forceinline__ void dev_trellis_dot128_q8_4tok(const uint32_t * __re
             if (cnt > 3) acc_out[3] += (float) isum[3] * xd_base[3 * d_stride + sb];
         }
     } else {
-        const uint32_t p0_init = (32u - 14u + k_bits) + (uint32_t) (half * 128) * k_bits;
+        constexpr uint32_t step4 = (k_bits == 1u) ? 6u : (4u * k_bits);
+        const uint32_t p0_init = (k_bits == 1u)
+                                   ? (21u + (uint32_t) (half * 32) * 6u)
+                                   : ((32u - 14u + k_bits) + (uint32_t) (half * 128) * k_bits);
         uint32_t cur_wi = p0_init >> 5;
         uint32_t w0 = blk[cur_wi * 16u];
         uint32_t w1 = (cur_wi + 1u < nwords) ? blk[(cur_wi + 1u) * 16u] : 0u;
@@ -11003,7 +11009,7 @@ __device__ __forceinline__ void dev_trellis_dot128_q8_4tok(const uint32_t * __re
             int isum[4] = { 0, 0, 0, 0 };
 #pragma unroll
             for (int q = 0; q < 8; ++q) {
-                const uint32_t p  = p0_init + (uint32_t) ((sb * 8 + q) * 4) * k_bits;
+                const uint32_t p  = p0_init + (uint32_t) (sb * 8 + q) * step4;
                 const uint32_t wi = p >> 5;
                 const uint32_t sh = p & 31u;
                 if (wi != cur_wi) {
@@ -11038,7 +11044,7 @@ __global__ void k_moe_grouped_gate_up_trellis_q8(const uint32_t * __restrict__ W
                                                  float sc_gate_scalar, float sc_up_scalar,
                                                  float * __restrict__ out_inter,
                                                  int64_t M, int64_t K, size_t exp_u32_stride) {
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     const int64_t n_blocks_k = K / 256;
     const int64_t tile_m = blockIdx.x;
     const int     td     = (int) blockIdx.y;
@@ -11100,7 +11106,7 @@ __global__ void k_moe_grouped_down_trellis_q8(const uint32_t * __restrict__ W_do
                                               float sc_down_scalar,
                                               float * __restrict__ out_buf,
                                               int64_t M, int64_t K, size_t exp_u32_stride) {
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     const int64_t n_blocks_k = K / 256;
     const int64_t tile_m = blockIdx.x;
     const int     td     = (int) blockIdx.y;
@@ -16793,7 +16799,7 @@ __global__ void k_moe_compact_gu_q8_trellis(const uint32_t * __restrict__ W_gate
                                             int d_ff_exp, int d_model, int top_k,
                                             size_t exp_u32_stride) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     const int tile_id = (int) blockIdx.y;
     if (tile_id >= d_n_tiles[0]) return;
     const int eid       = tile_desc[tile_id * 3 + 0];
@@ -16926,7 +16932,7 @@ __global__ void k_moe_compact_down_q8_trellis(const uint32_t * __restrict__ W_do
                                               int d_model, int d_ff_exp,
                                               size_t exp_u32_stride) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     const int tile_id = (int) blockIdx.y;
     if (tile_id >= d_n_tiles[0]) return;
     const int eid       = tile_desc[tile_id * 3 + 0];
@@ -19435,7 +19441,7 @@ __global__ void k_wmma_i8_moe_gate_up_trellis(const uint32_t * __restrict__ W_ga
                                                                      float sc_gate_scalar, float sc_up_scalar,
                                                                      float * __restrict__ out_inter,
                                                                      int64_t M, int64_t K, int k_used, size_t exp_u32_stride) {
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     const int td = (int) blockIdx.y;
     if (d_n_tiles && td >= d_n_tiles[0]) return;
     const int e    = tile_desc[td * 3 + 0];
@@ -19554,7 +19560,7 @@ __global__ void k_wmma_i8_moe_down_trellis(const uint32_t * __restrict__ W_down,
                                                                   float sc_down_scalar,
                                                                   uint16_t * __restrict__ out_bf16,
                                                                   int64_t M, int64_t K, size_t exp_u32_stride) {
-    constexpr uint32_t nwords = 1u + 8u * k_bits;
+    constexpr uint32_t nwords = dev_trellis_nwords<k_bits>();
     const int td = (int) blockIdx.y;
     if (d_n_tiles && td >= d_n_tiles[0]) return;
     const int e    = tile_desc[td * 3 + 0];
@@ -25487,12 +25493,14 @@ bool launch_moe_ffn(KernelContext & kctx,
         (W_gate_exps.layout == WeightLayout::AMD_TILE16_SWIZ && W_up_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
          W_down_exps.layout == WeightLayout::AMD_TILE16_SWIZ) &&
         (W_gate_exps.type == W_up_exps.type) &&
-        (W_gate_exps.type == TensorType::Q2_T_ROCMFPX || W_gate_exps.type == TensorType::Q3_T_ROCMFPX ||
+        (W_gate_exps.type == TensorType::Q1_5_ROCMFPX || W_gate_exps.type == TensorType::Q2_T_ROCMFPX ||
+         W_gate_exps.type == TensorType::Q3_T_ROCMFPX ||
          W_gate_exps.type == TensorType::Q4_T_ROCMFPX || W_gate_exps.type == TensorType::Q4_0_ROCMI4 ||
          W_gate_exps.type == TensorType::Q4_16_UNIQ   || W_gate_exps.type == TensorType::Q6_0_ROCMFPX ||
          W_gate_exps.type == TensorType::Q2_0_ROCME8  || W_gate_exps.type == TensorType::Q2_0_ROCMFPX ||
          (n_tokens == 1 && W_gate_exps.type == TensorType::Q4_0_ROCMFP4_FAST)) &&
-        (W_down_exps.type == TensorType::Q2_T_ROCMFPX || W_down_exps.type == TensorType::Q3_T_ROCMFPX ||
+        (W_down_exps.type == TensorType::Q1_5_ROCMFPX || W_down_exps.type == TensorType::Q2_T_ROCMFPX ||
+         W_down_exps.type == TensorType::Q3_T_ROCMFPX ||
          W_down_exps.type == TensorType::Q4_T_ROCMFPX || W_down_exps.type == TensorType::Q4_0_ROCMI4 ||
          W_down_exps.type == TensorType::Q4_16_UNIQ   || W_down_exps.type == TensorType::Q6_0_ROCMFPX ||
          W_down_exps.type == TensorType::Q2_0_ROCME8  || W_down_exps.type == TensorType::Q2_0_ROCMFPX ||
@@ -25927,23 +25935,28 @@ bool launch_moe_ffn(KernelContext & kctx,
             return true;
         }
 
-        // Wave 5A: Grouped Compact 16-Token INT8-WMMA Trellis MoE (Q2_T / Q3_T / Q4_T_ROCMFPX)!
+        // Wave 5A: Grouped Compact 16-Token INT8-WMMA Trellis MoE (Q1_5 / Q2_T / Q3_T / Q4_T_ROCMFPX + mixed E8/I4 down)!
         // Reads each active Trellis expert ONCE per 16-token compact tile (0 B spills, 0-ULP bit-exact B = 1..64)!
         {
             static const bool no_trellis_compact_env = (std::getenv("ROCMFPX_NO_MOE_DEDUP") != nullptr);
-            const bool trellis_gu = (W_gate_exps.type == TensorType::Q2_T_ROCMFPX ||
+            const bool trellis_gu = (W_gate_exps.type == TensorType::Q1_5_ROCMFPX ||
+                                     W_gate_exps.type == TensorType::Q2_T_ROCMFPX ||
                                      W_gate_exps.type == TensorType::Q3_T_ROCMFPX ||
                                      W_gate_exps.type == TensorType::Q4_T_ROCMFPX);
-            const bool trellis_dn = (W_down_exps.type == TensorType::Q2_T_ROCMFPX ||
+            const bool trellis_dn = (W_down_exps.type == TensorType::Q1_5_ROCMFPX ||
+                                     W_down_exps.type == TensorType::Q2_T_ROCMFPX ||
                                      W_down_exps.type == TensorType::Q3_T_ROCMFPX ||
                                      W_down_exps.type == TensorType::Q4_T_ROCMFPX);
+            const bool mixed_e8i4_dn = (!trellis_dn && !W_down_exps.has_hadamard &&
+                                        (W_down_exps.type == TensorType::Q2_0_ROCME8 || W_down_exps.type == TensorType::Q4_0_ROCMI4));
             const size_t moe_ent_cap = (d_ff_exp > 0) ? (kctx.moe_inter_gate_elems / (size_t) d_ff_exp) : 0;
             const bool use_compact_trellis =
                 (kctx.is_gfx12 && !no_trellis_compact_env && !use_geglu &&
-                 trellis_gu && trellis_dn &&
+                 trellis_gu && (trellis_dn || mixed_e8i4_dn) &&
                  n_tokens >= (kctx.batch_invariant ? 1 : 2) && n_tokens <= (kctx.batch_invariant ? 512 : 64) &&
                  n_experts <= 512 && n_expert_used <= 16 &&
-                 (d_model % 256 == 0) && (d_ff_exp % 256 == 0) &&
+                 (d_model % 256 == 0) &&
+                 (trellis_dn ? (d_ff_exp % 256 == 0) : (d_ff_exp % 32 == 0)) &&
                  (size_t) n_entries <= moe_ent_cap &&
                  kctx.moe_tile_desc != nullptr && kctx.moe_sorted_idx != nullptr &&
                  kctx.moe_batch_meta_d != nullptr && kctx.moe_inter_gate != nullptr &&
@@ -25955,7 +25968,14 @@ bool launch_moe_ffn(KernelContext & kctx,
                                    (int) n_tokens, n_experts, n_expert_used, false);
                 const int max_tiles = std::min(n_entries, n_experts + (n_entries / 16));
                 const dim3 grid_gu_ct((uint32_t) (d_ff_exp / 16), (uint32_t) max_tiles);
-                if (W_gate_exps.type == TensorType::Q2_T_ROCMFPX) {
+                if (W_gate_exps.type == TensorType::Q1_5_ROCMFPX) {
+                    hipLaunchKernelGGL((k_moe_compact_gu_q8_trellis<1u>), grid_gu_ct, dim3(32, 4), 0, stream,
+                                       (const uint32_t *) W_gate_exps.ptr, (const uint32_t *) W_up_exps.ptr,
+                                       in_qs, in_d, kctx.moe_tile_desc, kctx.moe_sorted_idx, d_n_tiles,
+                                       W_gate_exps.expert_scales_dev, W_up_exps.expert_scales_dev,
+                                       W_gate_exps.tensor_scale, W_up_exps.tensor_scale,
+                                       kctx.moe_inter_gate, d_ff_exp, d_model, n_expert_used, gate_exp_bytes / 4);
+                } else if (W_gate_exps.type == TensorType::Q2_T_ROCMFPX) {
                     hipLaunchKernelGGL((k_moe_compact_gu_q8_trellis<2u>), grid_gu_ct, dim3(32, 4), 0, stream,
                                        (const uint32_t *) W_gate_exps.ptr, (const uint32_t *) W_up_exps.ptr,
                                        in_qs, in_d, kctx.moe_tile_desc, kctx.moe_sorted_idx, d_n_tiles,
@@ -25993,7 +26013,13 @@ bool launch_moe_ffn(KernelContext & kctx,
                 }
 
                 const dim3 grid_dn_ct((uint32_t) ((d_model + 31) / 32), (uint32_t) max_tiles);
-                if (W_down_exps.type == TensorType::Q2_T_ROCMFPX) {
+                if (W_down_exps.type == TensorType::Q1_5_ROCMFPX) {
+                    hipLaunchKernelGGL((k_moe_compact_down_q8_trellis<1u>), grid_dn_ct, dim3(32, 4), 0, stream,
+                                       (const uint32_t *) W_down_exps.ptr, th_qs, th_d,
+                                       kctx.moe_tile_desc, kctx.moe_sorted_idx, d_n_tiles,
+                                       W_down_exps.expert_scales_dev, W_down_exps.tensor_scale,
+                                       kctx.moe_inter_out, d_model, d_ff_exp, down_exp_bytes / 4);
+                } else if (W_down_exps.type == TensorType::Q2_T_ROCMFPX) {
                     hipLaunchKernelGGL((k_moe_compact_down_q8_trellis<2u>), grid_dn_ct, dim3(32, 4), 0, stream,
                                        (const uint32_t *) W_down_exps.ptr, th_qs, th_d,
                                        kctx.moe_tile_desc, kctx.moe_sorted_idx, d_n_tiles,
@@ -26005,12 +26031,24 @@ bool launch_moe_ffn(KernelContext & kctx,
                                        kctx.moe_tile_desc, kctx.moe_sorted_idx, d_n_tiles,
                                        W_down_exps.expert_scales_dev, W_down_exps.tensor_scale,
                                        kctx.moe_inter_out, d_model, d_ff_exp, down_exp_bytes / 4);
-                } else {
+                } else if (W_down_exps.type == TensorType::Q4_T_ROCMFPX) {
                     hipLaunchKernelGGL((k_moe_compact_down_q8_trellis<4u>), grid_dn_ct, dim3(32, 4), 0, stream,
                                        (const uint32_t *) W_down_exps.ptr, th_qs, th_d,
                                        kctx.moe_tile_desc, kctx.moe_sorted_idx, d_n_tiles,
                                        W_down_exps.expert_scales_dev, W_down_exps.tensor_scale,
                                        kctx.moe_inter_out, d_model, d_ff_exp, down_exp_bytes / 4);
+                } else if (W_down_exps.type == TensorType::Q2_0_ROCME8) {
+                    hipLaunchKernelGGL((k_moe_compact_down_q8_rocmi4<true, false>), grid_dn_ct, dim3(32, 4), 0, stream,
+                                       (const uint8_t *) W_down_exps.ptr, nullptr, th_qs, th_d,
+                                       kctx.moe_tile_desc, kctx.moe_sorted_idx, d_n_tiles,
+                                       W_down_exps.expert_scales_dev, W_down_exps.tensor_scale, 1.0f,
+                                       kctx.moe_inter_out, d_model, d_ff_exp, 0, d_ff_exp, down_exp_bytes);
+                } else {
+                    hipLaunchKernelGGL((k_moe_compact_down_q8_rocmi4<false, false>), grid_dn_ct, dim3(32, 4), 0, stream,
+                                       (const uint8_t *) W_down_exps.ptr, nullptr, th_qs, th_d,
+                                       kctx.moe_tile_desc, kctx.moe_sorted_idx, d_n_tiles,
+                                       W_down_exps.expert_scales_dev, W_down_exps.tensor_scale, 1.0f,
+                                       kctx.moe_inter_out, d_model, d_ff_exp, 0, d_ff_exp, down_exp_bytes);
                 }
                 hipLaunchKernelGGL(k_moe_weighted_reduce_b64,
                                    dim3((uint32_t) ((d_model + 255) / 256), (uint32_t) n_tokens), dim3(256), 0, stream,
@@ -26146,7 +26184,12 @@ bool launch_moe_ffn(KernelContext & kctx,
                     h_qs, h_d, d_ff_exp, d_model, gate_exp_bytes);
             }
         } else {
-            if (W_gate_exps.type == TensorType::Q2_T_ROCMFPX) {
+            if (W_gate_exps.type == TensorType::Q1_5_ROCMFPX) {
+                hipLaunchKernelGGL((k_moe_t1_gate_up_trellis_q8<1u>), grid_gu, blk_gu, 0, stream,
+                    (const uint32_t *) W_gate_exps.ptr, (const uint32_t *) W_up_exps.ptr, in_qs, in_d, kctx.moe_topk_ids,
+                    W_gate_exps.expert_scales_dev, W_up_exps.expert_scales_dev, W_gate_exps.tensor_scale, W_up_exps.tensor_scale,
+                    kctx.moe_inter_gate, d_ff_exp, d_model, gate_exp_bytes / 4);
+            } else if (W_gate_exps.type == TensorType::Q2_T_ROCMFPX) {
                 hipLaunchKernelGGL((k_moe_t1_gate_up_trellis_q8<2u>), grid_gu, blk_gu, 0, stream,
                     (const uint32_t *) W_gate_exps.ptr, (const uint32_t *) W_up_exps.ptr, in_qs, in_d, kctx.moe_topk_ids,
                     W_gate_exps.expert_scales_dev, W_up_exps.expert_scales_dev, W_gate_exps.tensor_scale, W_up_exps.tensor_scale,
@@ -26239,7 +26282,11 @@ bool launch_moe_ffn(KernelContext & kctx,
             // ZERO hipMemsetAsync, ZERO atomicAdd: 8 warps/block sum all active experts in LDS!
             dim3 grid_dn((uint32_t) (d_model / 16), 1u, (uint32_t) n_tokens);
             dim3 blk_dn(32, 8);
-            if (W_down_exps.type == TensorType::Q2_T_ROCMFPX) {
+            if (W_down_exps.type == TensorType::Q1_5_ROCMFPX) {
+                hipLaunchKernelGGL((k_moe_t1_down_trellis_q8<1u>), grid_dn, blk_dn, 0, stream,
+                    (const uint32_t *) W_down_exps.ptr, h_qs, h_d, kctx.moe_topk_ids, kctx.moe_topk_weights,
+                    W_down_exps.expert_scales_dev, W_down_exps.tensor_scale, Y_f32, d_model, d_ff_exp, n_expert_used, down_exp_bytes / 4);
+            } else if (W_down_exps.type == TensorType::Q2_T_ROCMFPX) {
                 hipLaunchKernelGGL((k_moe_t1_down_trellis_q8<2u>), grid_dn, blk_dn, 0, stream,
                     (const uint32_t *) W_down_exps.ptr, h_qs, h_d, kctx.moe_topk_ids, kctx.moe_topk_weights,
                     W_down_exps.expert_scales_dev, W_down_exps.tensor_scale, Y_f32, d_model, d_ff_exp, n_expert_used, down_exp_bytes / 4);
@@ -26278,10 +26325,12 @@ bool launch_moe_ffn(KernelContext & kctx,
 
     // TIER 4 FAST PATH: 100% GPU-Side Zero-Sync Native RDNA4 (gfx1201) W4xQ8 INT8-WMMA MoE!
     // ZERO hipStreamSynchronize, ZERO CPU sort, ZERO 64GB BF16 weight dequant, ZERO F32 intermediate DRAM!
-    const bool is_trellis_gu = (W_gate_exps.type == TensorType::Q2_T_ROCMFPX ||
+    const bool is_trellis_gu = (W_gate_exps.type == TensorType::Q1_5_ROCMFPX ||
+                                W_gate_exps.type == TensorType::Q2_T_ROCMFPX ||
                                 W_gate_exps.type == TensorType::Q3_T_ROCMFPX ||
                                 W_gate_exps.type == TensorType::Q4_T_ROCMFPX);
-    const bool is_trellis_dn = (W_down_exps.type == TensorType::Q2_T_ROCMFPX ||
+    const bool is_trellis_dn = (W_down_exps.type == TensorType::Q1_5_ROCMFPX ||
+                                W_down_exps.type == TensorType::Q2_T_ROCMFPX ||
                                 W_down_exps.type == TensorType::Q3_T_ROCMFPX ||
                                 W_down_exps.type == TensorType::Q4_T_ROCMFPX);
     const bool wmma_i8_moe_ok =
@@ -26562,6 +26611,13 @@ bool launch_moe_ffn(KernelContext & kctx,
                     W_gate_exps.tensor_scale, W_up_exps.tensor_scale,
                     kctx.moe_inter_gate, nullptr, nullptr, d_ff_exp, d_model, n_expert_used, gate_exp_bytes);
             }
+        } else if (W_gate_exps.type == TensorType::Q1_5_ROCMFPX) {
+            hipLaunchKernelGGL((k_wmma_i8_moe_gate_up_trellis<1u>), g_gu, blk, 0, stream,
+                (const uint32_t *) W_gate_exps.ptr, (const uint32_t *) W_up_exps.ptr,
+                kctx.q8_x_qs, kctx.q8_x_d, kctx.moe_sorted_idx, kctx.moe_tile_desc, d_n_tiles,
+                W_gate_exps.expert_scales_dev, W_up_exps.expert_scales_dev,
+                W_gate_exps.tensor_scale, W_up_exps.tensor_scale,
+                kctx.moe_inter_gate, d_ff_exp, d_model, n_expert_used, gate_exp_bytes / 4);
         } else if (W_gate_exps.type == TensorType::Q2_T_ROCMFPX) {
             hipLaunchKernelGGL((k_wmma_i8_moe_gate_up_trellis<2u>), g_gu, blk, 0, stream,
                 (const uint32_t *) W_gate_exps.ptr, (const uint32_t *) W_up_exps.ptr,
@@ -26633,6 +26689,11 @@ bool launch_moe_ffn(KernelContext & kctx,
                 (const uint8_t *) W_down_exps.ptr, h_qs_dn, h_d_dn, kctx.moe_tile_desc, d_n_tiles,
                 W_down_exps.expert_scales_dev, W_down_exps.tensor_scale,
                 moe_out_bf16, d_model, d_ff_exp, down_exp_bytes);
+        } else if (W_down_exps.type == TensorType::Q1_5_ROCMFPX) {
+            hipLaunchKernelGGL((k_wmma_i8_moe_down_trellis<1u>), g_dn, blk, 0, stream,
+                (const uint32_t *) W_down_exps.ptr, h_qs_dn, h_d_dn, kctx.moe_tile_desc, d_n_tiles,
+                W_down_exps.expert_scales_dev, W_down_exps.tensor_scale,
+                moe_out_bf16, d_model, d_ff_exp, down_exp_bytes / 4);
         } else if (W_down_exps.type == TensorType::Q2_T_ROCMFPX) {
             hipLaunchKernelGGL((k_wmma_i8_moe_down_trellis<2u>), g_dn, blk, 0, stream,
                 (const uint32_t *) W_down_exps.ptr, h_qs_dn, h_d_dn, kctx.moe_tile_desc, d_n_tiles,
@@ -26694,12 +26755,14 @@ bool launch_moe_ffn(KernelContext & kctx,
         (W_gate_exps.tier == MemoryTier::VRAM && W_up_exps.tier == MemoryTier::VRAM && W_down_exps.tier == MemoryTier::VRAM) &&
         ((size_t) n_entries * (size_t) d_model <= kctx.bf16_act_elems) &&
         ((size_t) n_entries * (size_t) d_ff_exp <= kctx.bf16_act_elems) &&
-        (W_gate_exps.type == TensorType::Q2_T_ROCMFPX || W_gate_exps.type == TensorType::Q3_T_ROCMFPX ||
+        (W_gate_exps.type == TensorType::Q1_5_ROCMFPX || W_gate_exps.type == TensorType::Q2_T_ROCMFPX ||
+         W_gate_exps.type == TensorType::Q3_T_ROCMFPX ||
          W_gate_exps.type == TensorType::Q4_T_ROCMFPX || W_gate_exps.type == TensorType::Q4_0_ROCMI4 ||
          W_gate_exps.type == TensorType::Q2_0_ROCME8  || W_gate_exps.type == TensorType::Q2_0_ROCMFPX ||
          W_gate_exps.type == TensorType::Q4_0_ROCMFP4_FAST) &&
         (W_up_exps.type == W_gate_exps.type) &&
-        (W_down_exps.type == TensorType::Q2_T_ROCMFPX || W_down_exps.type == TensorType::Q3_T_ROCMFPX ||
+        (W_down_exps.type == TensorType::Q1_5_ROCMFPX || W_down_exps.type == TensorType::Q2_T_ROCMFPX ||
+         W_down_exps.type == TensorType::Q3_T_ROCMFPX ||
          W_down_exps.type == TensorType::Q4_T_ROCMFPX || W_down_exps.type == TensorType::Q4_0_ROCMI4 ||
          W_down_exps.type == TensorType::Q2_0_ROCME8  || W_down_exps.type == TensorType::Q2_0_ROCMFPX ||
          W_down_exps.type == TensorType::Q4_0_ROCMFP4_FAST);
@@ -26708,16 +26771,18 @@ bool launch_moe_ffn(KernelContext & kctx,
         auto launch_batch_deq = [&](const DeviceTensor & W, const int32_t * eids_dev, int batch_n,
                                     uint16_t * dst_bf16, int64_t nr, int64_t nc, size_t exp_b, size_t dst_stride) {
             const bool sw = (W.layout == WeightLayout::AMD_TILE16_SWIZ);
-            if (W.type == TensorType::Q2_T_ROCMFPX || W.type == TensorType::Q3_T_ROCMFPX || W.type == TensorType::Q4_T_ROCMFPX) {
+            if (W.type == TensorType::Q1_5_ROCMFPX || W.type == TensorType::Q2_T_ROCMFPX || W.type == TensorType::Q3_T_ROCMFPX || W.type == TensorType::Q4_T_ROCMFPX) {
                 if (sw) {
                     dim3 g((uint32_t) (nc / 256), (uint32_t) (nr / 16), (uint32_t) batch_n);
                     dim3 b(16, 16);
-                    if (W.type == TensorType::Q2_T_ROCMFPX) hipLaunchKernelGGL((k_dequant_experts_trellis_batch_to_bf16<2u, true>), g, b, 0, stream, (const uint32_t *) W.ptr, eids_dev, W.expert_scales_dev, W.tensor_scale, dst_bf16, nr, nc, exp_b / 4, dst_stride);
+                    if (W.type == TensorType::Q1_5_ROCMFPX) hipLaunchKernelGGL((k_dequant_experts_trellis_batch_to_bf16<1u, true>), g, b, 0, stream, (const uint32_t *) W.ptr, eids_dev, W.expert_scales_dev, W.tensor_scale, dst_bf16, nr, nc, exp_b / 4, dst_stride);
+                    else if (W.type == TensorType::Q2_T_ROCMFPX) hipLaunchKernelGGL((k_dequant_experts_trellis_batch_to_bf16<2u, true>), g, b, 0, stream, (const uint32_t *) W.ptr, eids_dev, W.expert_scales_dev, W.tensor_scale, dst_bf16, nr, nc, exp_b / 4, dst_stride);
                     else if (W.type == TensorType::Q3_T_ROCMFPX) hipLaunchKernelGGL((k_dequant_experts_trellis_batch_to_bf16<3u, true>), g, b, 0, stream, (const uint32_t *) W.ptr, eids_dev, W.expert_scales_dev, W.tensor_scale, dst_bf16, nr, nc, exp_b / 4, dst_stride);
                     else hipLaunchKernelGGL((k_dequant_experts_trellis_batch_to_bf16<4u, true>), g, b, 0, stream, (const uint32_t *) W.ptr, eids_dev, W.expert_scales_dev, W.tensor_scale, dst_bf16, nr, nc, exp_b / 4, dst_stride);
                 } else {
                     dim3 g((uint32_t) (nc / 256), (uint32_t) nr, (uint32_t) batch_n);
-                    if (W.type == TensorType::Q2_T_ROCMFPX) hipLaunchKernelGGL((k_dequant_experts_trellis_batch_to_bf16<2u, false>), g, dim3(64), 0, stream, (const uint32_t *) W.ptr, eids_dev, W.expert_scales_dev, W.tensor_scale, dst_bf16, nr, nc, exp_b / 4, dst_stride);
+                    if (W.type == TensorType::Q1_5_ROCMFPX) hipLaunchKernelGGL((k_dequant_experts_trellis_batch_to_bf16<1u, false>), g, dim3(64), 0, stream, (const uint32_t *) W.ptr, eids_dev, W.expert_scales_dev, W.tensor_scale, dst_bf16, nr, nc, exp_b / 4, dst_stride);
+                    else if (W.type == TensorType::Q2_T_ROCMFPX) hipLaunchKernelGGL((k_dequant_experts_trellis_batch_to_bf16<2u, false>), g, dim3(64), 0, stream, (const uint32_t *) W.ptr, eids_dev, W.expert_scales_dev, W.tensor_scale, dst_bf16, nr, nc, exp_b / 4, dst_stride);
                     else if (W.type == TensorType::Q3_T_ROCMFPX) hipLaunchKernelGGL((k_dequant_experts_trellis_batch_to_bf16<3u, false>), g, dim3(64), 0, stream, (const uint32_t *) W.ptr, eids_dev, W.expert_scales_dev, W.tensor_scale, dst_bf16, nr, nc, exp_b / 4, dst_stride);
                     else hipLaunchKernelGGL((k_dequant_experts_trellis_batch_to_bf16<4u, false>), g, dim3(64), 0, stream, (const uint32_t *) W.ptr, eids_dev, W.expert_scales_dev, W.tensor_scale, dst_bf16, nr, nc, exp_b / 4, dst_stride);
                 }
@@ -26880,9 +26945,11 @@ bool launch_moe_ffn(KernelContext & kctx,
         (W_gate_exps.layout == WeightLayout::AMD_TILE16_SWIZ && W_up_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
          W_down_exps.layout == WeightLayout::AMD_TILE16_SWIZ) &&
         (W_gate_exps.type == W_up_exps.type) &&
-        (W_gate_exps.type == TensorType::Q2_T_ROCMFPX || W_gate_exps.type == TensorType::Q3_T_ROCMFPX ||
+        (W_gate_exps.type == TensorType::Q1_5_ROCMFPX || W_gate_exps.type == TensorType::Q2_T_ROCMFPX ||
+         W_gate_exps.type == TensorType::Q3_T_ROCMFPX ||
          W_gate_exps.type == TensorType::Q4_T_ROCMFPX || W_gate_exps.type == TensorType::Q4_0_ROCMI4) &&
-        (W_down_exps.type == TensorType::Q2_T_ROCMFPX || W_down_exps.type == TensorType::Q3_T_ROCMFPX ||
+        (W_down_exps.type == TensorType::Q1_5_ROCMFPX || W_down_exps.type == TensorType::Q2_T_ROCMFPX ||
+         W_down_exps.type == TensorType::Q3_T_ROCMFPX ||
          W_down_exps.type == TensorType::Q4_T_ROCMFPX || W_down_exps.type == TensorType::Q4_0_ROCMI4);
 
     if (grouped_q8_ok) {
@@ -26919,7 +26986,12 @@ bool launch_moe_ffn(KernelContext & kctx,
 
         dim3 grid_gu((uint32_t) (d_ff_exp / 16), (uint32_t) n_tiles);
         dim3 blk(32, 4);
-        if (W_gate_exps.type == TensorType::Q2_T_ROCMFPX) {
+        if (W_gate_exps.type == TensorType::Q1_5_ROCMFPX) {
+            hipLaunchKernelGGL((k_moe_grouped_gate_up_trellis_q8<1u>), grid_gu, blk, 0, stream,
+                (const uint32_t *) W_gate_exps.ptr, (const uint32_t *) W_up_exps.ptr, kctx.q8_x_qs, kctx.q8_x_d, kctx.moe_tile_desc,
+                W_gate_exps.expert_scales_dev, W_up_exps.expert_scales_dev, W_gate_exps.tensor_scale, W_up_exps.tensor_scale,
+                kctx.moe_inter_gate, d_ff_exp, d_model, gate_exp_bytes / 4);
+        } else if (W_gate_exps.type == TensorType::Q2_T_ROCMFPX) {
             hipLaunchKernelGGL((k_moe_grouped_gate_up_trellis_q8<2u>), grid_gu, blk, 0, stream,
                 (const uint32_t *) W_gate_exps.ptr, (const uint32_t *) W_up_exps.ptr, kctx.q8_x_qs, kctx.q8_x_d, kctx.moe_tile_desc,
                 W_gate_exps.expert_scales_dev, W_up_exps.expert_scales_dev, W_gate_exps.tensor_scale, W_up_exps.tensor_scale,
@@ -26952,7 +27024,11 @@ bool launch_moe_ffn(KernelContext & kctx,
                            h_down, kctx.q8_x_qs, kctx.q8_x_d, nblk_dn);
 
         dim3 grid_dn((uint32_t) (d_model / 16), (uint32_t) n_tiles);
-        if (W_down_exps.type == TensorType::Q2_T_ROCMFPX) {
+        if (W_down_exps.type == TensorType::Q1_5_ROCMFPX) {
+            hipLaunchKernelGGL((k_moe_grouped_down_trellis_q8<1u>), grid_dn, blk, 0, stream,
+                (const uint32_t *) W_down_exps.ptr, kctx.q8_x_qs, kctx.q8_x_d, kctx.moe_tile_desc,
+                W_down_exps.expert_scales_dev, W_down_exps.tensor_scale, kctx.moe_inter_out, d_model, d_ff_exp, down_exp_bytes / 4);
+        } else if (W_down_exps.type == TensorType::Q2_T_ROCMFPX) {
             hipLaunchKernelGGL((k_moe_grouped_down_trellis_q8<2u>), grid_dn, blk, 0, stream,
                 (const uint32_t *) W_down_exps.ptr, kctx.q8_x_qs, kctx.q8_x_d, kctx.moe_tile_desc,
                 W_down_exps.expert_scales_dev, W_down_exps.tensor_scale, kctx.moe_inter_out, d_model, d_ff_exp, down_exp_bytes / 4);

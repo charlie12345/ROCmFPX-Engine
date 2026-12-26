@@ -2698,7 +2698,8 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                 lw.w_up_exps.layout != WeightLayout::AMD_TILE16_SWIZ ||
                 lw.w_down_exps.layout != WeightLayout::AMD_TILE16_SWIZ ||
                 lw.w_gate_exps.type != lw.w_up_exps.type ||
-                (lw.w_gate_exps.type != TensorType::Q2_T_ROCMFPX &&
+                (lw.w_gate_exps.type != TensorType::Q1_5_ROCMFPX &&
+                 lw.w_gate_exps.type != TensorType::Q2_T_ROCMFPX &&
                  lw.w_gate_exps.type != TensorType::Q3_T_ROCMFPX &&
                  lw.w_gate_exps.type != TensorType::Q4_T_ROCMFPX &&
                  lw.w_gate_exps.type != TensorType::Q4_0_ROCMI4 &&
@@ -2706,7 +2707,8 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                  lw.w_gate_exps.type != TensorType::Q6_0_ROCMFPX &&
                  lw.w_gate_exps.type != TensorType::Q2_0_ROCME8 &&
                  lw.w_gate_exps.type != TensorType::Q2_0_ROCMFPX) ||
-                (lw.w_down_exps.type != TensorType::Q2_T_ROCMFPX &&
+                (lw.w_down_exps.type != TensorType::Q1_5_ROCMFPX &&
+                 lw.w_down_exps.type != TensorType::Q2_T_ROCMFPX &&
                  lw.w_down_exps.type != TensorType::Q3_T_ROCMFPX &&
                  lw.w_down_exps.type != TensorType::Q4_T_ROCMFPX &&
                  lw.w_down_exps.type != TensorType::Q4_0_ROCMI4 &&
@@ -2780,6 +2782,19 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                      h.size() > 0 ? h[0] : 0.f, h.size() > 1 ? h[1] : 0.f,
                      h.size() > 2 ? h[2] : 0.f, h.size() > 3 ? h[3] : 0.f);
     };
+
+    const char * layer_stats_out_env = std::getenv("ROCMFPX_LAYER_STATS_OUT");
+    const bool collect_layer_stats = (layer_stats_out_env != nullptr && *layer_stats_out_env != '\0');
+    struct LayerProbeStat {
+        uint32_t layer = 0;
+        double   rms = 0.0;
+        double   max_abs = 0.0;
+        int      nans = 0;
+        int      infs = 0;
+        float    fp[16] = {};
+    };
+    std::vector<LayerProbeStat> layer_probe_stats;
+    if (collect_layer_stats) layer_probe_stats.reserve(cfg.n_layer);
 
     double p_ple_io = 0, p_ple = 0, p_hc = 0, p_gdn_p = 0, p_gdn_s = 0, p_att_p = 0, p_att_fa = 0, p_moe = 0, p_sh = 0, p_ar = 0, p_head = 0;
     auto ptick = [&](double & acc, double & t_mark) {
@@ -2869,7 +2884,7 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
         if (const char * e = std::getenv("ROCMFPX_PAGED_GRAPH_MAX")) return std::max(0, std::min(64, std::atoi(e)));
         return 64;
     }();
-    const bool no_graphs_env    = (std::getenv("ROCMFPX_NO_GRAPHS") != nullptr);
+    const bool no_graphs_env    = (std::getenv("ROCMFPX_NO_GRAPHS") != nullptr) || collect_layer_stats;
     const int  spec_S           = (is_paged_decode && bctx && bctx->spec_group_len > 1) ? bctx->spec_group_len : 1;
     const int  spec_C           = (spec_S > 1) ? (n_tokens / spec_S) : n_tokens;
     const bool is_spec_paged    = (spec_S > 1 && spec_C >= 1 && spec_C * spec_S == n_tokens);
@@ -2996,6 +3011,28 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                                 const float d = fp16_to_f32_host(db);
                                 const int8_t * qs = (const int8_t *) (blk + 2);
                                 for (int j = 0; j < 32; ++j) dst[ib * 32 + j] = d * (float) qs[j];
+                            }
+                        } else if (ple_table_type_ == TensorType::Q5_1) {
+                            // Standard GGML block_q5_1: {fp16 d, fp16 m, uint32_t qh, uint8_t qs[16]} (24B / 32 weights)
+                            const int64_t nb = hdim / 32;
+                            for (int64_t ib = 0; ib < nb; ++ib) {
+                                const uint8_t * blk = raw + ib * 24;
+                                uint16_t db, mb;
+                                uint32_t qh;
+                                std::memcpy(&db, blk, 2);
+                                std::memcpy(&mb, blk + 2, 2);
+                                std::memcpy(&qh, blk + 4, 4);
+                                const float d = fp16_to_f32_host(db);
+                                const float m = fp16_to_f32_host(mb);
+                                const uint8_t * qs = blk + 8;
+                                for (int j = 0; j < 16; ++j) {
+                                    const uint32_t xh_0 = ((qh >> j) << 4) & 0x10u;
+                                    const uint32_t xh_1 = ((qh >> (j + 12))) & 0x10u;
+                                    const uint32_t x0 = (qs[j] & 0x0Fu) | xh_0;
+                                    const uint32_t x1 = (qs[j] >> 4)    | xh_1;
+                                    dst[ib * 32 + j]      = (float) x0 * d + m;
+                                    dst[ib * 32 + j + 16] = (float) x1 * d + m;
+                                }
                             }
                         } else if (ple_table_type_ == TensorType::F16) {
                             const uint16_t * p16 = (const uint16_t *) raw;
@@ -4901,7 +4938,8 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                             lw.w_gate_shexp.hadamard_signs_dev == lw.w_gate_exps.hadamard_signs_dev &&
                             n_tokens <= (rs.kctx.batch_invariant ? 512 : 32) && lw.w_gate_exps.tier == MemoryTier::VRAM &&
                             lw.w_gate_exps.layout == WeightLayout::AMD_TILE16_SWIZ &&
-                            (lw.w_gate_exps.type == TensorType::Q2_T_ROCMFPX || lw.w_gate_exps.type == TensorType::Q3_T_ROCMFPX ||
+                            (lw.w_gate_exps.type == TensorType::Q1_5_ROCMFPX || lw.w_gate_exps.type == TensorType::Q2_T_ROCMFPX ||
+                             lw.w_gate_exps.type == TensorType::Q3_T_ROCMFPX ||
                              lw.w_gate_exps.type == TensorType::Q4_T_ROCMFPX || lw.w_gate_exps.type == TensorType::Q4_0_ROCMI4 ||
                              lw.w_gate_exps.type == TensorType::Q2_0_ROCME8  || lw.w_gate_exps.type == TensorType::Q2_0_ROCMFPX))
                            || (q8_live && !lw.w_gate_shexp.has_hadamard && (n_tokens <= 128 || rs.kctx.batch_invariant)));
@@ -5067,6 +5105,53 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                     }
                 }
             });
+        }
+        // Clean-room per-layer activation drift probe (ROCMFPX_LAYER_STATS_OUT=<path.json>, 0 overhead when unset).
+        if (collect_layer_stats && !ranks_.empty()) {
+            RankState & rs0 = ranks_[0];
+            (void) hipSetDevice(rs0.device_id);
+            const size_t dim = (size_t) cfg.n_embd;
+            const size_t n_hc = (cfg.hc_count > 1) ? (size_t) cfg.hc_count : 1u;
+            const float * d_src = (cfg.hc_count > 1) ? rs0.d_res_hc : rs0.d_x;
+            const size_t tok_stride = dim * n_hc;
+            const float * d_last = d_src + (size_t) (n_tokens - 1) * tok_stride;
+            std::vector<float> h_raw(tok_stride, 0.0f);
+            (void) hipMemcpyAsync(h_raw.data(), d_last, tok_stride * sizeof(float), hipMemcpyDeviceToHost, streams[0]);
+            (void) hipStreamSynchronize(streams[0]);
+            LayerProbeStat st{};
+            st.layer = il;
+            double sq = 0.0;
+            const float inv_hc = 1.0f / (float) n_hc;
+            for (size_t i = 0; i < dim; ++i) {
+                float v = 0.0f;
+                for (size_t c = 0; c < n_hc; ++c) v += h_raw[c * dim + i];
+                v *= inv_hc;
+                if (std::isnan(v))      ++st.nans;
+                else if (std::isinf(v)) ++st.infs;
+                else {
+                    const double av = std::fabs((double) v);
+                    if (av > st.max_abs) st.max_abs = av;
+                    sq += av * av;
+                }
+                if (i < 16) st.fp[i] = std::isfinite(v) ? v : 0.0f;
+            }
+            st.rms = std::sqrt(sq / std::max<size_t>(1u, dim));
+            layer_probe_stats.push_back(st);
+            if (il + 1 == cfg.n_layer) {
+                if (FILE * fjs = std::fopen(layer_stats_out_env, "wb")) {
+                    std::fprintf(fjs, "{\"architecture\":\"%s\",\"n_layer\":%u,\"n_embd\":%u,\"n_tokens\":%lld,\"layers\":[\n",
+                                 cfg.architecture.c_str(), cfg.n_layer, cfg.n_embd, (long long) n_tokens);
+                    for (size_t li = 0; li < layer_probe_stats.size(); ++li) {
+                        const auto & s = layer_probe_stats[li];
+                        std::fprintf(fjs, "  {\"layer\":%u,\"rms\":%.6f,\"max_abs\":%.6f,\"nan_count\":%d,\"inf_count\":%d,\"fp16\":[",
+                                     s.layer, s.rms, s.max_abs, s.nans, s.infs);
+                        for (int k = 0; k < 16; ++k) std::fprintf(fjs, "%s%.6f", k ? "," : "", (double) s.fp[k]);
+                        std::fprintf(fjs, "]}%s\n", (li + 1 < layer_probe_stats.size()) ? "," : "");
+                    }
+                    std::fprintf(fjs, "]}\n");
+                    std::fclose(fjs);
+                }
+            }
         }
         // DFlash2 target feature capture AFTER completing zero-based target layer `il` (when capture_d_norm == false).
         if (ranks_[0].has_dflash2 && !skip_dflash2_chunk && !ranks_[0].dflash2.cfg.capture_d_norm &&

@@ -34,6 +34,31 @@ __device__ __forceinline__ float qg_fp16_to_f32(uint16_t h) {
     return __half2float(hh);
 }
 
+__device__ __constant__ uint64_t c_qg_e8_tbl[256] = ROCME8_TABLE_U64_INIT;
+
+__device__ __forceinline__ float qg_ue4m3_to_f32(uint8_t x) {
+    const uint32_t u = x < 0x7Fu ? (uint32_t) x : 0u;
+    const bool sub = (u < 8u);
+    const uint32_t bits = (u << 20) + ((sub ? 120u : 119u) << 23);
+    const float f = __uint_as_float(bits);
+    return sub ? (f - (1.0f / 128.0f)) : f;
+}
+
+__device__ __forceinline__ uint8_t qg_encode_ue4m3(float x) {
+    if (x <= 0.0f) return 0u;
+    if (x >= qg_ue4m3_to_f32(126u)) return 126u;
+    int lo = 0, hi = 126;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (qg_ue4m3_to_f32((uint8_t) mid) < x) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo > 0 && fabsf(qg_ue4m3_to_f32((uint8_t) (lo - 1)) - x) < fabsf(qg_ue4m3_to_f32((uint8_t) lo) - x)) {
+        return (uint8_t) (lo - 1);
+    }
+    return (uint8_t) lo;
+}
+
 template <int J>
 __device__ __forceinline__ uint32_t qg_shfl_xor_u32(uint32_t v) {
     if constexpr (J == 1) {
@@ -164,7 +189,7 @@ __global__ void k_gpu_viterbi_trellis(const void * __restrict__ src_weights,
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int idx = lane + i * 32;
-            s_im[idx] = (inv_mean > 0.0f) ? fminf(16.0f, fmaxf(0.10f, s_im[idx] * inv_mean)) : 1.0f;
+            s_im[idx] = (inv_mean > 0.0f) ? fminf(5.0f, fmaxf(0.20f, sqrtf(s_im[idx] * inv_mean))) : 1.0f;
         }
     } else {
 #pragma unroll
@@ -428,6 +453,20 @@ __global__ void k_gpu_viterbi_trellis(const void * __restrict__ src_weights,
     }
 }
 
+__global__ void k_qg_q8_0_to_bf16(const uint8_t * __restrict__ src,
+                                  uint16_t * __restrict__ dst_bf16,
+                                  int64_t n_blocks32) {
+    const int64_t b = (int64_t) blockIdx.x * 4 + (int64_t) threadIdx.y;
+    if (b >= n_blocks32) return;
+    const int lane = (int) threadIdx.x; // 0..31
+    const uint8_t * blk = src + (size_t) b * 34u;
+    const uint16_t dh = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+    const float d = qg_fp16_to_f32(dh);
+    const float v = d * (float) (int8_t) blk[2 + lane];
+    const uint32_t u = __float_as_uint(v);
+    dst_bf16[(size_t) b * 32u + (size_t) lane] = (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
 __global__ void k_gpu_preswizzle_trellis(const uint32_t * __restrict__ src,
                                          uint32_t * __restrict__ dst,
                                          int64_t n_rows, int64_t n_blocks_k, uint32_t n_words) {
@@ -513,7 +552,7 @@ bool gpu_quantize_trellis_rows(int device_id,
                                const float * h_col_imp,
                                int64_t imp_plane_rows) {
     if (dst_type != TensorType::Q1_5_ROCMFPX && dst_type != TensorType::Q2_T_ROCMFPX && dst_type != TensorType::Q3_T_ROCMFPX) return false;
-    if (src_type != TensorType::MXFP4 && src_type != TensorType::BF16 && src_type != TensorType::F32) return false;
+    if (src_type != TensorType::MXFP4 && src_type != TensorType::Q8_0 && src_type != TensorType::BF16 && src_type != TensorType::F32) return false;
     if (n_rows <= 0 || K <= 0 || (K % 256 != 0)) return false;
     if (do_preswizzle && (n_rows % 16 != 0)) return false;
 
@@ -525,7 +564,7 @@ bool gpu_quantize_trellis_rows(int device_id,
 
     const int64_t chunk_rows = std::min<int64_t>(n_rows, 16384);
     const size_t  max_in_b   = (size_t) chunk_rows * in_rb;
-    const size_t  max_bf16_b = (src_type == TensorType::MXFP4) ? ((size_t) chunk_rows * (size_t) K * sizeof(uint16_t)) : 0;
+    const size_t  max_bf16_b = (src_type == TensorType::MXFP4 || src_type == TensorType::Q8_0) ? ((size_t) chunk_rows * (size_t) K * sizeof(uint16_t)) : 0;
     const size_t  max_out_b  = (size_t) chunk_rows * out_rb;
     const size_t  max_swiz_b = do_preswizzle ? max_out_b : 0;
     const int64_t n_imp_planes = (h_col_imp && imp_plane_rows > 0) ? ((n_rows + imp_plane_rows - 1) / imp_plane_rows) : (h_col_imp ? 1 : 0);
@@ -556,6 +595,12 @@ bool gpu_quantize_trellis_rows(int device_id,
             launch_ggml_dequant_to_bf16(g_ws.d_in, g_ws.d_bf16, TensorType::MXFP4, WeightLayout::GGUF_ROW_MAJOR, rc, K, g_ws.st);
             viterbi_src = (const void *) g_ws.d_bf16;
             is_bf16     = true;
+        } else if (src_type == TensorType::Q8_0) {
+            const int64_t n_b32 = (rc * K) / 32;
+            hipLaunchKernelGGL(k_qg_q8_0_to_bf16, dim3((uint32_t) ((n_b32 + 3) / 4)), dim3(32, 4), 0, g_ws.st,
+                               g_ws.d_in, g_ws.d_bf16, n_b32);
+            viterbi_src = (const void *) g_ws.d_bf16;
+            is_bf16     = true;
         }
 
         const int64_t n_blks = rc * nb_k;
@@ -584,6 +629,314 @@ bool gpu_quantize_trellis_rows(int device_id,
         }
     }
 
+    return true;
+}
+
+// =============================================================================
+// GPU Hessian-Weighted 8D E8 Lattice Quantizer (Q2_0_ROCME8, 9B / 32 weights)
+// 1 Warp (32 lanes) = 1 Block of 32 weights (each lane tests 8 of 256 E8 codewords!)
+// =============================================================================
+template <bool SRC_IS_BF16, bool USE_IM>
+__global__ void k_gpu_quantize_rocme8(const void * __restrict__ src_weights,
+                                      uint8_t * __restrict__ dst_blocks,
+                                      const float * __restrict__ d_inv_scales,
+                                      const float * __restrict__ d_im,
+                                      int64_t n_blocks_total,
+                                      int64_t nb_k,
+                                      int64_t row_base,
+                                      int64_t plane_rows,
+                                      int64_t imp_plane_rows) {
+    const int64_t blk_id = (int64_t) blockIdx.x * (int64_t) blockDim.y + (int64_t) threadIdx.y;
+    if (blk_id >= n_blocks_total) return;
+    const int lane = (int) threadIdx.x; // 0..31
+    const int warp = (int) threadIdx.y; // 0..3
+
+    const int64_t row_loc  = blk_id / nb_k;
+    const int64_t bk       = blk_id - row_loc * nb_k;
+    const int64_t plane_id = (plane_rows > 0) ? ((row_base + row_loc) / plane_rows) : 0;
+    const float   inv_sc   = d_inv_scales ? d_inv_scales[plane_id] : 1.0f;
+
+    float xv;
+    if constexpr (SRC_IS_BF16) {
+        xv = qg_bf16_to_f32(((const uint16_t *) src_weights)[(size_t) blk_id * 32u + (size_t) lane]) * inv_sc;
+    } else {
+        xv = ((const float *) src_weights)[(size_t) blk_id * 32u + (size_t) lane] * inv_sc;
+    }
+
+    const uint32_t sign_mask = (uint32_t) __ballot(xv < 0.0f);
+    const float axv = fabsf(xv);
+    float whv = 1.0f;
+    if constexpr (USE_IM) {
+        const int64_t ip = (imp_plane_rows > 0) ? ((row_base + row_loc) / imp_plane_rows) : 0;
+        const float raw_h = fmaxf(0.0f, d_im[((size_t) ip * (size_t) nb_k + (size_t) bk) * 32u + (size_t) lane]);
+        const float im_sum = qg_warp_sum(raw_h);
+        if (im_sum > 1e-12f) {
+            const float h_norm = raw_h * (32.0f / im_sum);
+            whv = fminf(4.0f, fmaxf(0.25f, sqrtf(h_norm)));
+        }
+    }
+
+    __shared__ float s_ax[4][32];
+    __shared__ float s_wh[4][32];
+    s_ax[warp][lane] = axv;
+    if constexpr (USE_IM) s_wh[warp][lane] = whv;
+    __builtin_amdgcn_wave_barrier();
+
+    float r_dot[4][8];
+    float r_n2[USE_IM ? 4 : 1][8];
+    float num = 0.0f, den = 0.0f;
+    uint8_t init_idx[4];
+
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const float a0 = s_ax[warp][g * 8 + 0], a1 = s_ax[warp][g * 8 + 1];
+        const float a2 = s_ax[warp][g * 8 + 2], a3 = s_ax[warp][g * 8 + 3];
+        const float a4 = s_ax[warp][g * 8 + 4], a5 = s_ax[warp][g * 8 + 5];
+        const float a6 = s_ax[warp][g * 8 + 6], a7 = s_ax[warp][g * 8 + 7];
+        float h0 = 1.0f, h1 = 1.0f, h2 = 1.0f, h3 = 1.0f, h4 = 1.0f, h5 = 1.0f, h6 = 1.0f, h7 = 1.0f;
+        if constexpr (USE_IM) {
+            h0 = s_wh[warp][g * 8 + 0]; h1 = s_wh[warp][g * 8 + 1];
+            h2 = s_wh[warp][g * 8 + 2]; h3 = s_wh[warp][g * 8 + 3];
+            h4 = s_wh[warp][g * 8 + 4]; h5 = s_wh[warp][g * 8 + 5];
+            h6 = s_wh[warp][g * 8 + 6]; h7 = s_wh[warp][g * 8 + 7];
+        }
+        const float wa0 = h0 * a0, wa1 = h1 * a1, wa2 = h2 * a2, wa3 = h3 * a3;
+        const float wa4 = h4 * a4, wa5 = h5 * a5, wa6 = h6 * a6, wa7 = h7 * a7;
+
+        float best_sc = -1.0f, best_d = 0.0f, best_n2 = 1.0f;
+        uint32_t best_j = 0u;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t j = (uint32_t) (k * 32 + lane);
+            const uint64_t m8 = c_qg_e8_tbl[j];
+            const uint32_t lo = (uint32_t) m8;
+            const uint32_t hi = (uint32_t) (m8 >> 32);
+            const float m0 = (float) (lo & 0xFFu),         m1 = (float) ((lo >> 8) & 0xFFu);
+            const float m2 = (float) ((lo >> 16) & 0xFFu), m3 = (float) ((lo >> 24) & 0xFFu);
+            const float m4 = (float) (hi & 0xFFu),         m5 = (float) ((hi >> 8) & 0xFFu);
+            const float m6 = (float) ((hi >> 16) & 0xFFu), m7 = (float) ((hi >> 24) & 0xFFu);
+            const float d  = wa0 * m0 + wa1 * m1 + wa2 * m2 + wa3 * m3 + wa4 * m4 + wa5 * m5 + wa6 * m6 + wa7 * m7;
+            float n2;
+            if constexpr (USE_IM) {
+                n2 = h0 * m0 * m0 + h1 * m1 * m1 + h2 * m2 * m2 + h3 * m3 * m3
+                   + h4 * m4 * m4 + h5 * m5 * m5 + h6 * m6 * m6 + h7 * m7 * m7;
+                r_n2[g][k] = n2;
+            } else {
+                if (g == 0) {
+                    n2 = m0 * m0 + m1 * m1 + m2 * m2 + m3 * m3 + m4 * m4 + m5 * m5 + m6 * m6 + m7 * m7;
+                    r_n2[0][k] = n2;
+                } else {
+                    n2 = r_n2[0][k];
+                }
+            }
+            r_dot[g][k] = d;
+            const float sc = (n2 > 0.0f) ? (d * d / n2) : 0.0f;
+            if (sc > best_sc) { best_sc = sc; best_d = d; best_n2 = n2; best_j = j; }
+        }
+        // Warp-reduce max best_sc across 32 lanes
+        auto red_max = [&](int off) {
+            const float osc = __shfl_xor(best_sc, off, WAVE);
+            const float od  = __shfl_xor(best_d,  off, WAVE);
+            const float on2 = __shfl_xor(best_n2, off, WAVE);
+            const uint32_t oj = __shfl_xor(best_j, off, WAVE);
+            if (osc > best_sc || (osc == best_sc && oj < best_j)) {
+                best_sc = osc; best_d = od; best_n2 = on2; best_j = oj;
+            }
+        };
+        red_max(16); red_max(8); red_max(4); red_max(2); red_max(1);
+        num += best_d;
+        den += best_n2;
+        init_idx[g] = (uint8_t) best_j;
+    }
+
+    uint8_t * out = dst_blocks + (size_t) blk_id * 9u;
+    const float d_opt = (den > 0.0f) ? (num / den) : 0.0f;
+    if (!(d_opt > 0.0f)) {
+        if (lane < 9) out[lane] = 0u;
+        return;
+    }
+
+    const uint8_t u0 = qg_encode_ue4m3(d_opt / ROCME8_SCALE_SHIFT);
+    uint8_t best_u = u0;
+    uint8_t best_idx[4] = { init_idx[0], init_idx[1], init_idx[2], init_idx[3] };
+    float   best_obj = 1e30f;
+    constexpr int DU_LO = USE_IM ? -4 : -2;
+    constexpr int DU_HI = USE_IM ?  4 :  2;
+    for (int du = DU_LO; du <= DU_HI; ++du) {
+        const int cand = (int) u0 + du;
+        if (cand < 1 || cand > 126) continue;
+        const float cd     = qg_ue4m3_to_f32((uint8_t) cand) * ROCME8_SCALE_SHIFT;
+        const float cd2    = cd * cd;
+        const float two_cd = 2.0f * cd;
+        float tot_obj = 0.0f;
+        uint8_t cidx[4];
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            float g_best = 1e30f;
+            uint32_t g_j = 0u;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float n2  = USE_IM ? r_n2[g][k] : r_n2[0][k];
+                const float obj = cd2 * n2 - two_cd * r_dot[g][k];
+                const uint32_t j = (uint32_t) (k * 32 + lane);
+                if (obj < g_best) { g_best = obj; g_j = j; }
+            }
+            auto red_min = [&](int off) {
+                const float    oo = __shfl_xor(g_best, off, WAVE);
+                const uint32_t oj = __shfl_xor(g_j,    off, WAVE);
+                if (oo < g_best || (oo == g_best && oj < g_j)) { g_best = oo; g_j = oj; }
+            };
+            red_min(16); red_min(8); red_min(4); red_min(2); red_min(1);
+            cidx[g] = (uint8_t) g_j;
+            tot_obj += g_best;
+        }
+        if (tot_obj < best_obj) {
+            best_obj = tot_obj;
+            best_u   = (uint8_t) cand;
+            best_idx[0] = cidx[0]; best_idx[1] = cidx[1]; best_idx[2] = cidx[2]; best_idx[3] = cidx[3];
+        }
+    }
+
+    if (lane == 0) {
+        out[0] = (uint8_t) (sign_mask & 0xFFu);
+        out[1] = (uint8_t) ((sign_mask >> 8) & 0xFFu);
+        out[2] = (uint8_t) ((sign_mask >> 16) & 0xFFu);
+        out[3] = (uint8_t) ((sign_mask >> 24) & 0xFFu);
+        out[4] = best_idx[0];
+        out[5] = best_idx[1];
+        out[6] = best_idx[2];
+        out[7] = best_idx[3];
+        out[8] = best_u;
+    }
+}
+
+__global__ void k_gpu_preswizzle_rocme8(const uint8_t * __restrict__ src,
+                                        uint8_t * __restrict__ dst,
+                                        int64_t n_rows, int64_t n_blocks_k) {
+    const int64_t tile = (int64_t) blockIdx.y;
+    const int64_t bk   = (int64_t) blockIdx.x;
+    const int r = (int) threadIdx.x; // 0..15
+    const int64_t rr = tile * 16 + r;
+    const size_t row_bytes = (size_t) n_blocks_k * 9u;
+    uint8_t *  db  = dst + ((size_t) tile * (size_t) n_blocks_k + (size_t) bk) * 144u;
+    uint32_t * s32 = (uint32_t *) db;
+    uint32_t * i32 = (uint32_t *) (db + 64);
+    uint8_t *  sc  = db + 128;
+    if (rr < n_rows) {
+        const uint8_t * sb = src + (size_t) rr * row_bytes + (size_t) bk * 9u;
+        uint32_t sv = (uint32_t) sb[0] | ((uint32_t) sb[1] << 8) | ((uint32_t) sb[2] << 16) | ((uint32_t) sb[3] << 24);
+        uint32_t iv = (uint32_t) sb[4] | ((uint32_t) sb[5] << 8) | ((uint32_t) sb[6] << 16) | ((uint32_t) sb[7] << 24);
+        s32[r] = sv;
+        i32[r] = iv;
+        sc[r]  = sb[8];
+    } else {
+        s32[r] = 0u;
+        i32[r] = 0u;
+        sc[r]  = 0u;
+    }
+}
+
+bool gpu_quantize_rocme8_rows(int device_id,
+                              const uint8_t * h_src,
+                              TensorType src_type,
+                              uint8_t * h_dst,
+                              int64_t n_rows,
+                              int64_t K,
+                              bool do_preswizzle,
+                              const float * h_inv_scales,
+                              int64_t plane_rows,
+                              const float * h_col_imp,
+                              int64_t imp_plane_rows) {
+    if (src_type != TensorType::MXFP4 && src_type != TensorType::Q8_0 && src_type != TensorType::BF16 && src_type != TensorType::F32) return false;
+    if (n_rows <= 0 || K <= 0 || (K % 32 != 0)) return false;
+    if (do_preswizzle && (n_rows % 16 != 0)) return false;
+
+    const int64_t nb_k   = K / 32;
+    const size_t  in_rb  = row_nbytes(src_type, K);
+    const size_t  out_rb = row_nbytes(TensorType::Q2_0_ROCME8, K);
+
+    const int64_t chunk_rows = std::min<int64_t>(n_rows, 16384);
+    const size_t  max_in_b   = (size_t) chunk_rows * in_rb;
+    const size_t  max_bf16_b = (src_type == TensorType::MXFP4 || src_type == TensorType::Q8_0)
+                                   ? ((size_t) chunk_rows * (size_t) K * sizeof(uint16_t)) : 0;
+    const size_t  max_out_b  = (size_t) chunk_rows * out_rb;
+    const size_t  max_swiz_b = do_preswizzle ? max_out_b : 0;
+    const int64_t n_planes   = (plane_rows > 0) ? ((n_rows + plane_rows - 1) / plane_rows) : 1;
+    const int64_t n_imp_p    = (h_col_imp && imp_plane_rows > 0) ? ((n_rows + imp_plane_rows - 1) / imp_plane_rows) : (h_col_imp ? 1 : 0);
+    const size_t  im_b       = (size_t) n_imp_p * (size_t) K * sizeof(float);
+    const size_t  sc_b       = h_inv_scales ? ((size_t) n_planes * sizeof(float)) : 0;
+    // Pack [inv_scales | imatrix] into g_ws.d_im cleanly!
+    const size_t  sc_aligned = (sc_b + 63u) & ~size_t(63u);
+
+    if (!g_ws.ensure(device_id, max_in_b, max_bf16_b, max_out_b, max_swiz_b, sc_aligned + im_b)) {
+        g_ws.reset();
+        return false;
+    }
+
+    const float * d_sc_ptr = nullptr;
+    const float * d_im_ptr = nullptr;
+    if (h_inv_scales && sc_b > 0) {
+        if (hipMemcpyAsync(g_ws.d_im, h_inv_scales, sc_b, hipMemcpyHostToDevice, g_ws.st) != hipSuccess) return false;
+        d_sc_ptr = g_ws.d_im;
+    }
+    if (h_col_imp && im_b > 0) {
+        float * dst_im = (float *) ((uint8_t *) g_ws.d_im + sc_aligned);
+        if (hipMemcpyAsync(dst_im, h_col_imp, im_b, hipMemcpyHostToDevice, g_ws.st) != hipSuccess) return false;
+        d_im_ptr = dst_im;
+    }
+
+    for (int64_t r0 = 0; r0 < n_rows; r0 += chunk_rows) {
+        const int64_t rc    = std::min(chunk_rows, n_rows - r0);
+        const size_t  in_b  = (size_t) rc * in_rb;
+        const size_t  out_b = (size_t) rc * out_rb;
+        if (hipMemcpyAsync(g_ws.d_in, h_src + (size_t) r0 * in_rb, in_b, hipMemcpyHostToDevice, g_ws.st) != hipSuccess) {
+            return false;
+        }
+
+        const void * q_src = (const void *) g_ws.d_in;
+        bool is_bf16 = (src_type == TensorType::BF16);
+        if (src_type == TensorType::MXFP4) {
+            launch_ggml_dequant_to_bf16(g_ws.d_in, g_ws.d_bf16, TensorType::MXFP4, WeightLayout::GGUF_ROW_MAJOR, rc, K, g_ws.st);
+            q_src   = (const void *) g_ws.d_bf16;
+            is_bf16 = true;
+        } else if (src_type == TensorType::Q8_0) {
+            const int64_t n_b32 = (rc * K) / 32;
+            hipLaunchKernelGGL(k_qg_q8_0_to_bf16, dim3((uint32_t) ((n_b32 + 3) / 4)), dim3(32, 4), 0, g_ws.st,
+                               g_ws.d_in, g_ws.d_bf16, n_b32);
+            q_src   = (const void *) g_ws.d_bf16;
+            is_bf16 = true;
+        }
+
+        const int64_t n_blks = rc * nb_k;
+        const dim3 grid_e8((uint32_t) ((n_blks + 3) / 4));
+        const dim3 blk_e8(32, 4);
+        if (is_bf16 && d_im_ptr) {
+            hipLaunchKernelGGL((k_gpu_quantize_rocme8<true, true>),   grid_e8, blk_e8, 0, g_ws.st,
+                               q_src, (uint8_t *) g_ws.d_raw, d_sc_ptr, d_im_ptr, n_blks, nb_k, r0, plane_rows, imp_plane_rows);
+        } else if (is_bf16) {
+            hipLaunchKernelGGL((k_gpu_quantize_rocme8<true, false>),  grid_e8, blk_e8, 0, g_ws.st,
+                               q_src, (uint8_t *) g_ws.d_raw, d_sc_ptr, nullptr, n_blks, nb_k, r0, plane_rows, imp_plane_rows);
+        } else if (d_im_ptr) {
+            hipLaunchKernelGGL((k_gpu_quantize_rocme8<false, true>),  grid_e8, blk_e8, 0, g_ws.st,
+                               q_src, (uint8_t *) g_ws.d_raw, d_sc_ptr, d_im_ptr, n_blks, nb_k, r0, plane_rows, imp_plane_rows);
+        } else {
+            hipLaunchKernelGGL((k_gpu_quantize_rocme8<false, false>), grid_e8, blk_e8, 0, g_ws.st,
+                               q_src, (uint8_t *) g_ws.d_raw, d_sc_ptr, nullptr, n_blks, nb_k, r0, plane_rows, imp_plane_rows);
+        }
+
+        const void * copy_src = (const void *) g_ws.d_raw;
+        if (do_preswizzle) {
+            const uint32_t n_tiles = (uint32_t) ((rc + 15) / 16);
+            hipLaunchKernelGGL(k_gpu_preswizzle_rocme8, dim3((uint32_t) nb_k, n_tiles), dim3(16), 0, g_ws.st,
+                               (const uint8_t *) g_ws.d_raw, (uint8_t *) g_ws.d_swiz, rc, nb_k);
+            copy_src = (const void *) g_ws.d_swiz;
+        }
+
+        if (hipMemcpyAsync(h_dst + (size_t) r0 * out_rb, copy_src, out_b, hipMemcpyDeviceToHost, g_ws.st) != hipSuccess ||
+            hipStreamSynchronize(g_ws.st) != hipSuccess) {
+            return false;
+        }
+    }
     return true;
 }
 
