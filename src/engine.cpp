@@ -319,7 +319,7 @@ LiveBatchMetrics InferenceEngine::batch_metrics() const {
         LiveBatchMetrics m;
         m.parallel_slots = 0;
         m.spec_mode      = spec_mode_name(opts_.spec.mode);
-        m.kv_type        = (opts_.kv_type == KvCacheType::Q8_0) ? "q8_0" : "f16";
+        m.kv_type        = kv_type_name(opts_.kv_type);
         m.device_ids     = opts_.mem.device_ids;
         double sum_stream = 0.0;
         int    active_reps = 0;
@@ -354,7 +354,7 @@ LiveBatchMetrics InferenceEngine::batch_metrics() const {
     }
     m.parallel_slots = opts_.parallel_slots;
     m.spec_mode      = spec_mode_name(opts_.spec.mode);
-    m.kv_type        = (opts_.kv_type == KvCacheType::Q8_0) ? "q8_0" : "f16";
+    m.kv_type        = kv_type_name(opts_.kv_type);
     m.device_ids     = opts_.mem.device_ids;
     if (!ranks_.empty()) {
         const RankState & rs0 = ranks_[0];
@@ -637,8 +637,10 @@ bool InferenceEngine::load(const EngineOptions & opts) {
     if (opts_.kv_type_auto) {
         opts_.kv_type = (q8_kv_supported && (opts_.max_seq_len >= 262144 || opts_.parallel_slots >= 16))
                             ? KvCacheType::Q8_0 : KvCacheType::F16;
-    } else if (opts_.kv_type == KvCacheType::Q8_0 && !q8_kv_supported) {
+    } else if (kv_is_quantized(opts_.kv_type) && !q8_kv_supported) {
         opts_.kv_type = KvCacheType::F16;
+    } else if (opts_.kv_type == KvCacheType::K8V4 && opts_.parallel_slots > 1) {
+        opts_.kv_type = KvCacheType::Q8_0;
     }
 
     if (is_dist) {
@@ -649,12 +651,14 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             std::fprintf(stderr, "rocmfpx: distributed model mismatch between rank 0 and rank 1!\n");
             return false;
         }
-        const uint64_t cfg_pack = ((uint64_t) (uint32_t) opts_.max_seq_len << 8) | (uint64_t) (opts_.kv_type == KvCacheType::Q8_0 ? 1 : 0);
+        const uint64_t kv_code = (opts_.kv_type == KvCacheType::K8V4) ? 2ull : (opts_.kv_type == KvCacheType::Q8_0 ? 1ull : 0ull);
+        const uint64_t cfg_pack = ((uint64_t) (uint32_t) opts_.max_seq_len << 8) | kv_code;
         uint64_t peer_cfg = 0;
         if (!comm_.ctrl().exchange_u64(cfg_pack, peer_cfg)) return false;
         if (opts_.dist.rank == 1) {
             opts_.max_seq_len = (int) (peer_cfg >> 8);
-            opts_.kv_type     = ((peer_cfg & 1ull) != 0) ? KvCacheType::Q8_0 : KvCacheType::F16;
+            const uint64_t kc = (peer_cfg & 0xFFull);
+            opts_.kv_type     = (kc == 2ull) ? KvCacheType::K8V4 : ((kc == 1ull) ? KvCacheType::Q8_0 : KvCacheType::F16);
         }
     } else {
         if (!mem_.init(opts_.mem)) return false;
@@ -778,7 +782,8 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                     if (il < cfg.is_recurrent.size() && cfg.is_recurrent[il] != 0) ++n_recr_l;
                     else ++n_full_l;
                 }
-                const double kv_bpe = (opts_.kv_type == KvCacheType::Q8_0) ? 1.0625 : 2.0;
+                const double kv_bpe = (opts_.kv_type == KvCacheType::K8V4) ? 0.8125
+                                    : ((opts_.kv_type == KvCacheType::Q8_0) ? 1.0625 : 2.0);
                 const double kv_per_rank_b = 2.0 * (double) n_full_l *
                     (double) (tp_attn_ok ? cfg.n_head_kv / W : cfg.n_head_kv) *
                     (double) opts_.max_seq_len * (double) cfg.head_dim_k * kv_bpe;
@@ -1037,7 +1042,7 @@ bool InferenceEngine::load(const EngineOptions & opts) {
              cfg.head_dim_v != cfg.head_dim_k || cfg.global_head_dim > 0 || cfg.attention_k_eq_v ||
              cfg.use_v_norm || cfg.rope_scaling_type != RopeScalingType::NONE ||
              cfg.rope_interleaved || cfg.rms_weight_plus1 || cfg.rope_local_freq_base > 0.0f);
-        if (need_fp16_general_kv && opts_.kv_type == KvCacheType::Q8_0) {
+        if (need_fp16_general_kv && kv_is_quantized(opts_.kv_type)) {
             opts_.kv_type = KvCacheType::F16;
         }
 
@@ -1386,16 +1391,18 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                     lw.kv_is_ring = false;
                 }
 
-                // Allocate FP16 or Q8_0 per-32 KV cache for full-attention layer (zero-memset startup!).
+                // Allocate FP16, Q8_0, or asymmetric K8V4 per-32 KV cache for full-attention layer (zero-memset startup!).
                 if (opts_.parallel_slots <= 1) {
-                    if (opts_.kv_type == KvCacheType::Q8_0) {
-                        const size_t q_bytes = (size_t) lw.n_head_kv_loc * (size_t) lw.kv_cap *
-                                               (size_t) lw.head_dim_k * sizeof(int8_t);
-                        const size_t s_bytes = (size_t) lw.n_head_kv_loc * (size_t) lw.kv_cap *
-                                               (size_t) (lw.head_dim_k / 32) * sizeof(uint16_t);
-                        rs.kv_k_q[il] = (int8_t *)   mem_.alloc_vram(rs.device_id, q_bytes);
+                    if (kv_is_quantized(opts_.kv_type)) {
+                        const size_t kq_bytes = (size_t) lw.n_head_kv_loc * (size_t) lw.kv_cap *
+                                                (size_t) lw.head_dim_k * sizeof(int8_t);
+                        const size_t vq_bytes = (size_t) lw.n_head_kv_loc * (size_t) lw.kv_cap *
+                                                (size_t) (kv_is_v4(opts_.kv_type) ? (lw.head_dim_k / 2) : lw.head_dim_k) * sizeof(int8_t);
+                        const size_t s_bytes  = (size_t) lw.n_head_kv_loc * (size_t) lw.kv_cap *
+                                                (size_t) (lw.head_dim_k / 32) * sizeof(uint16_t);
+                        rs.kv_k_q[il] = (int8_t *)   mem_.alloc_vram(rs.device_id, kq_bytes);
                         rs.kv_k_s[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, s_bytes);
-                        rs.kv_v_q[il] = (int8_t *)   mem_.alloc_vram(rs.device_id, q_bytes);
+                        rs.kv_v_q[il] = (int8_t *)   mem_.alloc_vram(rs.device_id, vq_bytes);
                         rs.kv_v_s[il] = (uint16_t *) mem_.alloc_vram(rs.device_id, s_bytes);
                         if (!rs.kv_k_q[il] || !rs.kv_k_s[il] || !rs.kv_v_q[il] || !rs.kv_v_s[il]) return false;
                     } else {
@@ -2041,14 +2048,16 @@ bool InferenceEngine::load(const EngineOptions & opts) {
                                                     (size_t) (cfg.kv_lora_rank + cfg.qk_rope_head_dim) * sizeof(uint16_t);
                         rs.mtp_kv_mla = (uint16_t *) mem_.alloc_vram(rs.device_id, mla_kv_bytes);
                         mtp_kv_ok = (rs.mtp_kv_mla != nullptr);
-                    } else if (opts_.kv_type == KvCacheType::Q8_0) {
-                        const size_t q_bytes = (size_t) cfg.n_head_kv * (size_t) opts_.max_seq_len *
-                                               (size_t) cfg.head_dim_k * sizeof(int8_t);
-                        const size_t s_bytes = (size_t) cfg.n_head_kv * (size_t) opts_.max_seq_len *
-                                               (size_t) (cfg.head_dim_k / 32) * sizeof(uint16_t);
-                        rs.mtp_kv_k_q = (int8_t *)   mem_.alloc_vram(rs.device_id, q_bytes);
+                    } else if (kv_is_quantized(opts_.kv_type)) {
+                        const size_t kq_bytes = (size_t) cfg.n_head_kv * (size_t) opts_.max_seq_len *
+                                                (size_t) cfg.head_dim_k * sizeof(int8_t);
+                        const size_t vq_bytes = (size_t) cfg.n_head_kv * (size_t) opts_.max_seq_len *
+                                                (size_t) (kv_is_v4(opts_.kv_type) ? (cfg.head_dim_k / 2) : cfg.head_dim_k) * sizeof(int8_t);
+                        const size_t s_bytes  = (size_t) cfg.n_head_kv * (size_t) opts_.max_seq_len *
+                                                (size_t) (cfg.head_dim_k / 32) * sizeof(uint16_t);
+                        rs.mtp_kv_k_q = (int8_t *)   mem_.alloc_vram(rs.device_id, kq_bytes);
                         rs.mtp_kv_k_s = (uint16_t *) mem_.alloc_vram(rs.device_id, s_bytes);
-                        rs.mtp_kv_v_q = (int8_t *)   mem_.alloc_vram(rs.device_id, q_bytes);
+                        rs.mtp_kv_v_q = (int8_t *)   mem_.alloc_vram(rs.device_id, vq_bytes);
                         rs.mtp_kv_v_s = (uint16_t *) mem_.alloc_vram(rs.device_id, s_bytes);
                         mtp_kv_ok = (rs.mtp_kv_k_q && rs.mtp_kv_k_s && rs.mtp_kv_v_q && rs.mtp_kv_v_s);
                     } else {
@@ -2479,6 +2488,38 @@ bool InferenceEngine::load(const EngineOptions & opts) {
             std::fprintf(stderr, "rocmfpx[uniq]: UniQ runtime kernels ACTIVE (%zu Q4_16_UNIQ tensors, AMD_TILE16_SWIZ)\n",
                          n_uniq_tensors);
         }
+    }
+    {
+        // Drop OS page cache for weight shards already uploaded to VRAM/pinned-RAM so Host RAM stays free
+        // for KV prefix checkpoints and external PLE/Engram tables (eliminates NVMe page-fault stalls!).
+        int ple_shard = -1;
+        uint64_t ple_off = 0;
+        size_t   ple_len = 0;
+        if (const auto * ple_ti = gguf_.find_tensor("per_layer_token_embd.weight")) {
+            ple_shard = ple_ti->shard_idx;
+            ple_off   = ple_ti->abs_offset;
+            ple_len   = ple_ti->nbytes;
+        }
+        // Sync all GPU upload/DMA streams before dropping OS page cache so no DMA read is still in flight.
+        for (const auto & rs : ranks_) {
+            (void) hipSetDevice(rs.device_id);
+            (void) hipDeviceSynchronize();
+        }
+        const size_t dropped = gguf_.release_os_pagecache(ple_shard, ple_off, ple_len);
+        if (dropped > 0) {
+            std::fprintf(stderr, "rocmfpx[mem]: Released %.2f GiB OS weight page-cache after VRAM upload (keep_ple_shard=%d, keep_ple=%.2f GiB)\n",
+                         (double) dropped / (1024.0 * 1024.0 * 1024.0), ple_shard,
+                         (double) ple_len / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
+    if (opts_.kv_cache_dir.empty()) {
+        if (const char * cdir = std::getenv("ROCMFPX_CKPT_DIR"); cdir && *cdir) {
+            opts_.kv_cache_dir = cdir;
+        }
+    }
+    if (!opts_.kv_cache_dir.empty()) {
+        disk_ckpt_sig_ = compute_model_ckpt_sig();
+        disk_ckpt_scan_index();
     }
     load_time_ms_ = now_ms() - t0;
     return true;
@@ -4191,21 +4232,22 @@ bool InferenceEngine::forward_chunk(const int32_t * token_ids, int n_tokens, int
                                                  l_attn_scale, swa_win, cfg.attn_logit_softcap,
                                                  (const float *) lw.attn_sink.ptr, streams[r], pos_dev_ptr,
                                                  lw.kv_is_ring, &rs.kctx);
-                } else if (opts_.kv_type == KvCacheType::Q8_0) {
+                } else if (kv_is_quantized(opts_.kv_type)) {
+                    const bool v4 = kv_is_v4(opts_.kv_type);
                     launch_rope_and_kv_store_q8(rs.d_q, rs.d_k, v_src_ptr,
                                                 rs.kv_k_q[il], rs.kv_k_s[il], rs.kv_v_q[il], rs.kv_v_s[il],
                                                 n_tokens, pos, rs.n_head_local, l_nkv,
                                                 l_hdk, l_rope_dim, cfg.rope_freq_base, l_kv_cap,
                                                 streams[r], pos_dev_ptr,
                                                 (const float *) lw.q_norm.ptr, (const float *) lw.k_norm.ptr, cfg.rms_eps,
-                                                qg_fused_ptr);
+                                                qg_fused_ptr, v4);
                     launch_flash_attention_q8(rs.d_q,
                                               rs.kv_k_q[il], rs.kv_k_s[il], rs.kv_v_q[il], rs.kv_v_s[il],
                                               rs.d_attn_out, n_tokens, pos, rs.n_head_local, l_nkv,
                                               l_hdk, l_kv_cap, l_attn_scale, streams[r],
                                               pos_dev_ptr, &rs.kctx,
                                               fa_gate_ptr, fa_gate_stride, want_attn_q8,
-                                              &attn_out_q8_ready, &attn_gate_applied);
+                                              &attn_out_q8_ready, &attn_gate_applied, v4);
                 } else {
                     launch_rope_and_kv_store(rs.d_q, rs.d_k, v_src_ptr, rs.kv_k[il], rs.kv_v[il],
                                              n_tokens, pos, rs.n_head_local, l_nkv,
@@ -6682,12 +6724,13 @@ bool InferenceEngine::mtp_forward_batch(const int32_t * token_ids, const float *
     };
     launch_linear(rs.kctx, ml.w_k, rs.d_norm, rs.d_k, n_tokens, s_in, st, false, mtp_reuse_x(ml.w_q, ml.w_k));
     launch_linear(rs.kctx, ml.w_v, rs.d_norm, rs.d_v, n_tokens, s_in, st, false, mtp_reuse_x(ml.w_q, ml.w_v));
-    if (opts_.kv_type == KvCacheType::Q8_0) {
+    if (kv_is_quantized(opts_.kv_type)) {
         launch_rope_and_kv_store_q8(rs.d_q, rs.d_k, rs.d_v,
                                     rs.mtp_kv_k_q, rs.mtp_kv_k_s, rs.mtp_kv_v_q, rs.mtp_kv_v_s,
                                     n_tokens, pos, cfg.n_head, cfg.n_head_kv,
                                     cfg.head_dim_k, cfg.rope_dim, cfg.rope_freq_base, opts_.max_seq_len, st, mtp_pos_dev,
-                                    (const float *) ml.q_norm.ptr, (const float *) ml.k_norm.ptr, cfg.rms_eps);
+                                    (const float *) ml.q_norm.ptr, (const float *) ml.k_norm.ptr, cfg.rms_eps,
+                                    nullptr, kv_is_v4(opts_.kv_type));
     } else {
         launch_rope_and_kv_store(rs.d_q, rs.d_k, rs.d_v, rs.mtp_kv_k, rs.mtp_kv_v,
                                  n_tokens, pos, cfg.n_head, cfg.n_head_kv,
@@ -6699,10 +6742,11 @@ bool InferenceEngine::mtp_forward_batch(const int32_t * token_ids, const float *
         return true;
     }
 
-    if (opts_.kv_type == KvCacheType::Q8_0) {
+    if (kv_is_quantized(opts_.kv_type)) {
         launch_flash_attention_q8(rs.d_q, rs.mtp_kv_k_q, rs.mtp_kv_k_s, rs.mtp_kv_v_q, rs.mtp_kv_v_s,
                                   rs.d_attn_out, n_tokens, pos, cfg.n_head, cfg.n_head_kv,
-                                  cfg.head_dim_k, opts_.max_seq_len, attn_scale, st, mtp_pos_dev, &rs.kctx);
+                                  cfg.head_dim_k, opts_.max_seq_len, attn_scale, st, mtp_pos_dev, &rs.kctx,
+                                  nullptr, 0, false, nullptr, nullptr, kv_is_v4(opts_.kv_type));
     } else {
         launch_flash_attention(rs.d_q, rs.mtp_kv_k, rs.mtp_kv_v, rs.d_attn_out,
                                n_tokens, pos, cfg.n_head, cfg.n_head_kv,
@@ -7695,8 +7739,10 @@ bool InferenceEngine::draft_tree(const std::vector<int32_t> & history, int32_t l
 }
 
 bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, RunMetrics & out) {
-    if (!dp_replicas_.empty()) {
+    if (!dp_replicas_.empty() || !opts_.kv_cache_dir.empty()) {
         SamplingParams sp;
+        sp.temperature  = 0.0f;
+        sp.cache_prompt = true;
         return generate_tokens(tokenizer().encode(prompt, config().add_bos), max_new_tokens, sp, out, nullptr);
     }
     if (opts_.parallel_slots > 1) {
@@ -8064,7 +8110,7 @@ void InferenceEngine::save_prefix_checkpoint(int slot, const std::vector<int32_t
     }
     const ModelConfig & cfg = gguf_.config();
     const int plen = (int) prefix_tokens.size();
-    bool do_kv = save_kv && !comm_.is_usb4_distributed() && (!has_mtp() || cfg.use_mla) && plen > 0 && plen <= 32768;
+    bool do_kv = save_kv && !comm_.is_usb4_distributed() && plen > 0 && plen <= 65536;
     if (do_kv && !ranks_.empty()) {
         int n_full = 0;
         for (uint32_t il = 0; il < cfg.n_layer; ++il) {
@@ -8074,11 +8120,12 @@ void InferenceEngine::save_prefix_checkpoint(int slot, const std::vector<int32_t
         if (cfg.use_mla) {
             est_kv_b = (double) n_full * (double) plen * (double) (cfg.kv_lora_rank + cfg.qk_rope_head_dim) * 2.0;
         } else {
-            const double bpe = (opts_.kv_type == KvCacheType::Q8_0) ? 1.0625 : 2.0;
+            const double bpe = (opts_.kv_type == KvCacheType::K8V4) ? 0.8125
+                             : ((opts_.kv_type == KvCacheType::Q8_0) ? 1.0625 : 2.0);
             est_kv_b = 2.0 * (double) n_full * (double) ranks_[0].n_head_kv_local *
                        (double) plen * (double) cfg.head_dim_k * bpe;
         }
-        const double kv_cap_b = cfg.use_mla ? (512.0 * 1048576.0) : (256.0 * 1048576.0);
+        const double kv_cap_b = (!opts_.kv_cache_dir.empty() || cfg.use_mla) ? (1024.0 * 1048576.0) : (512.0 * 1048576.0);
         if (est_kv_b > kv_cap_b) do_kv = false;
     }
 
@@ -8126,19 +8173,21 @@ void InferenceEngine::save_prefix_checkpoint(int slot, const std::vector<int32_t
                     const size_t mla_b = (size_t) plen * (size_t) (cfg.kv_lora_rank + cfg.qk_rope_head_dim) * sizeof(uint16_t);
                     ck.kv_k_raw[il].resize(mla_b);
                     (void) hipMemcpyAsync(ck.kv_k_raw[il].data(), rs.kv_mla[il], mla_b, hipMemcpyDeviceToHost, st);
-                } else if (opts_.kv_type == KvCacheType::Q8_0) {
+                } else if (kv_is_quantized(opts_.kv_type)) {
                     if (!rs.kv_k_q[il] || !rs.kv_v_q[il]) continue;
-                    const size_t row_q = l_cnt * l_hdk;
-                    const size_t row_s = l_cnt * (l_hdk / 32) * sizeof(uint16_t);
-                    ck.kv_k_raw[il].resize(l_hkv * row_q);
-                    ck.kv_v_raw[il].resize(l_hkv * row_q);
+                    const size_t v_dim_b = kv_is_v4(opts_.kv_type) ? (l_hdk / 2) : l_hdk;
+                    const size_t row_kq  = l_cnt * l_hdk;
+                    const size_t row_vq  = l_cnt * v_dim_b;
+                    const size_t row_s   = l_cnt * (l_hdk / 32) * sizeof(uint16_t);
+                    ck.kv_k_raw[il].resize(l_hkv * row_kq);
+                    ck.kv_v_raw[il].resize(l_hkv * row_vq);
                     ck.kv_k_s_raw[il].resize(l_hkv * row_s);
                     ck.kv_v_s_raw[il].resize(l_hkv * row_s);
                     for (size_t h = 0; h < l_hkv; ++h) {
-                        (void) hipMemcpyAsync(ck.kv_k_raw[il].data()   + h * row_q, rs.kv_k_q[il] + h * l_cap * l_hdk,        row_q, hipMemcpyDeviceToHost, st);
-                        (void) hipMemcpyAsync(ck.kv_v_raw[il].data()   + h * row_q, rs.kv_v_q[il] + h * l_cap * l_hdk,        row_q, hipMemcpyDeviceToHost, st);
-                        (void) hipMemcpyAsync(ck.kv_k_s_raw[il].data() + h * row_s, rs.kv_k_s[il] + h * l_cap * (l_hdk / 32), row_s, hipMemcpyDeviceToHost, st);
-                        (void) hipMemcpyAsync(ck.kv_v_s_raw[il].data() + h * row_s, rs.kv_v_s[il] + h * l_cap * (l_hdk / 32), row_s, hipMemcpyDeviceToHost, st);
+                        (void) hipMemcpyAsync(ck.kv_k_raw[il].data()   + h * row_kq, rs.kv_k_q[il] + h * l_cap * l_hdk,        row_kq, hipMemcpyDeviceToHost, st);
+                        (void) hipMemcpyAsync(ck.kv_v_raw[il].data()   + h * row_vq, rs.kv_v_q[il] + h * l_cap * v_dim_b,      row_vq, hipMemcpyDeviceToHost, st);
+                        (void) hipMemcpyAsync(ck.kv_k_s_raw[il].data() + h * row_s,  rs.kv_k_s[il] + h * l_cap * (l_hdk / 32), row_s,  hipMemcpyDeviceToHost, st);
+                        (void) hipMemcpyAsync(ck.kv_v_s_raw[il].data() + h * row_s,  rs.kv_v_s[il] + h * l_cap * (l_hdk / 32), row_s,  hipMemcpyDeviceToHost, st);
                     }
                 } else {
                     if (!rs.kv_k[il] || !rs.kv_v[il]) continue;
@@ -8156,6 +8205,40 @@ void InferenceEngine::save_prefix_checkpoint(int slot, const std::vector<int32_t
                 const size_t mla_b = (size_t) plen * (size_t) (cfg.kv_lora_rank + cfg.qk_rope_head_dim) * sizeof(uint16_t);
                 ck.mtp_kv_mla_raw.resize(mla_b);
                 (void) hipMemcpyAsync(ck.mtp_kv_mla_raw.data(), rs.mtp_kv_mla, mla_b, hipMemcpyDeviceToHost, st);
+            } else if (!cfg.use_mla && rs.global_rank == 0 && rs.has_mtp) {
+                const size_t m_hkv = (size_t) cfg.n_head_kv;
+                const size_t m_hdk = (size_t) cfg.head_dim_k;
+                const size_t m_cap = (size_t) opts_.max_seq_len;
+                const size_t m_cnt = (size_t) std::min<int>(rs.mtp_kv_pos, plen);
+                if (m_cnt > 0 && kv_is_quantized(opts_.kv_type) && rs.mtp_kv_k_q && rs.mtp_kv_v_q) {
+                    const size_t v_dim_b = kv_is_v4(opts_.kv_type) ? (m_hdk / 2) : m_hdk;
+                    const size_t row_kq  = m_cnt * m_hdk;
+                    const size_t row_vq  = m_cnt * v_dim_b;
+                    const size_t row_s   = m_cnt * (m_hdk / 32) * sizeof(uint16_t);
+                    ck.mtp_kv_k_raw.resize(m_hkv * row_kq);
+                    ck.mtp_kv_v_raw.resize(m_hkv * row_vq);
+                    ck.mtp_kv_k_s_raw.resize(m_hkv * row_s);
+                    ck.mtp_kv_v_s_raw.resize(m_hkv * row_s);
+                    for (size_t h = 0; h < m_hkv; ++h) {
+                        (void) hipMemcpyAsync(ck.mtp_kv_k_raw.data()   + h * row_kq, rs.mtp_kv_k_q + h * m_cap * m_hdk,        row_kq, hipMemcpyDeviceToHost, st);
+                        (void) hipMemcpyAsync(ck.mtp_kv_v_raw.data()   + h * row_vq, rs.mtp_kv_v_q + h * m_cap * v_dim_b,      row_vq, hipMemcpyDeviceToHost, st);
+                        (void) hipMemcpyAsync(ck.mtp_kv_k_s_raw.data() + h * row_s,  rs.mtp_kv_k_s + h * m_cap * (m_hdk / 32), row_s,  hipMemcpyDeviceToHost, st);
+                        (void) hipMemcpyAsync(ck.mtp_kv_v_s_raw.data() + h * row_s,  rs.mtp_kv_v_s + h * m_cap * (m_hdk / 32), row_s,  hipMemcpyDeviceToHost, st);
+                    }
+                } else if (m_cnt > 0 && rs.mtp_kv_k && rs.mtp_kv_v) {
+                    const size_t row_b = m_cnt * m_hdk * sizeof(uint16_t);
+                    ck.mtp_kv_k_raw.resize(m_hkv * row_b);
+                    ck.mtp_kv_v_raw.resize(m_hkv * row_b);
+                    ck.mtp_kv_k_s_raw.clear();
+                    ck.mtp_kv_v_s_raw.clear();
+                    for (size_t h = 0; h < m_hkv; ++h) {
+                        (void) hipMemcpyAsync(ck.mtp_kv_k_raw.data() + h * row_b, rs.mtp_kv_k + h * m_cap * m_hdk, row_b, hipMemcpyDeviceToHost, st);
+                        (void) hipMemcpyAsync(ck.mtp_kv_v_raw.data() + h * row_b, rs.mtp_kv_v + h * m_cap * m_hdk, row_b, hipMemcpyDeviceToHost, st);
+                    }
+                } else {
+                    ck.mtp_kv_k_raw.clear(); ck.mtp_kv_v_raw.clear();
+                    ck.mtp_kv_k_s_raw.clear(); ck.mtp_kv_v_s_raw.clear();
+                }
             }
         } else {
             ck.kv_k_raw.clear();
@@ -8163,6 +8246,10 @@ void InferenceEngine::save_prefix_checkpoint(int slot, const std::vector<int32_t
             ck.kv_k_s_raw.clear();
             ck.kv_v_s_raw.clear();
             ck.mtp_kv_mla_raw.clear();
+            ck.mtp_kv_k_raw.clear();
+            ck.mtp_kv_v_raw.clear();
+            ck.mtp_kv_k_s_raw.clear();
+            ck.mtp_kv_v_s_raw.clear();
         }
     }
     for (auto & rs : ranks_) {
@@ -8174,6 +8261,9 @@ void InferenceEngine::save_prefix_checkpoint(int slot, const std::vector<int32_t
     ckpt_mtp_kv_pos_[slot]      = ranks_[0].has_mtp ? ranks_[0].mtp_kv_pos : 0;
     ckpt_dflash2_ctx_len_[slot] = ranks_[0].has_dflash2 ? ranks_[0].dflash2.ctx_len : 0;
     ckpt_last_used_[slot]       = ++ckpt_lru_clock_;
+    if (do_kv && !opts_.kv_cache_dir.empty()) {
+        disk_ckpt_save(slot);
+    }
 }
 
 bool InferenceEngine::restore_prefix_checkpoint(int slot) {
@@ -8238,15 +8328,17 @@ bool InferenceEngine::restore_prefix_checkpoint(int slot) {
                     const size_t mla_b = plen * (size_t) (cfg.kv_lora_rank + cfg.qk_rope_head_dim) * sizeof(uint16_t);
                     if (ck.kv_k_raw[il].size() != mla_b) return false;
                     (void) hipMemcpyAsync(rs.kv_mla[il], ck.kv_k_raw[il].data(), mla_b, hipMemcpyHostToDevice, st);
-                } else if (opts_.kv_type == KvCacheType::Q8_0) {
+                } else if (kv_is_quantized(opts_.kv_type)) {
                     if (!rs.kv_k_q[il] || !rs.kv_v_q[il]) continue;
-                    const size_t row_q = l_cnt * l_hdk;
-                    const size_t row_s = l_cnt * (l_hdk / 32) * sizeof(uint16_t);
+                    const size_t v_dim_b = kv_is_v4(opts_.kv_type) ? (l_hdk / 2) : l_hdk;
+                    const size_t row_kq  = l_cnt * l_hdk;
+                    const size_t row_vq  = l_cnt * v_dim_b;
+                    const size_t row_s   = l_cnt * (l_hdk / 32) * sizeof(uint16_t);
                     for (size_t h = 0; h < l_hkv; ++h) {
-                        (void) hipMemcpyAsync(rs.kv_k_q[il] + h * l_cap * l_hdk,        ck.kv_k_raw[il].data()   + h * row_q, row_q, hipMemcpyHostToDevice, st);
-                        (void) hipMemcpyAsync(rs.kv_v_q[il] + h * l_cap * l_hdk,        ck.kv_v_raw[il].data()   + h * row_q, row_q, hipMemcpyHostToDevice, st);
-                        (void) hipMemcpyAsync(rs.kv_k_s[il] + h * l_cap * (l_hdk / 32), ck.kv_k_s_raw[il].data() + h * row_s, row_s, hipMemcpyHostToDevice, st);
-                        (void) hipMemcpyAsync(rs.kv_v_s[il] + h * l_cap * (l_hdk / 32), ck.kv_v_s_raw[il].data() + h * row_s, row_s, hipMemcpyHostToDevice, st);
+                        (void) hipMemcpyAsync(rs.kv_k_q[il] + h * l_cap * l_hdk,        ck.kv_k_raw[il].data()   + h * row_kq, row_kq, hipMemcpyHostToDevice, st);
+                        (void) hipMemcpyAsync(rs.kv_v_q[il] + h * l_cap * v_dim_b,      ck.kv_v_raw[il].data()   + h * row_vq, row_vq, hipMemcpyHostToDevice, st);
+                        (void) hipMemcpyAsync(rs.kv_k_s[il] + h * l_cap * (l_hdk / 32), ck.kv_k_s_raw[il].data() + h * row_s,  row_s,  hipMemcpyHostToDevice, st);
+                        (void) hipMemcpyAsync(rs.kv_v_s[il] + h * l_cap * (l_hdk / 32), ck.kv_v_s_raw[il].data() + h * row_s,  row_s,  hipMemcpyHostToDevice, st);
                     }
                 } else {
                     if (!rs.kv_k[il] || !rs.kv_v[il]) continue;
@@ -8262,6 +8354,38 @@ bool InferenceEngine::restore_prefix_checkpoint(int slot) {
                 const size_t mla_b = plen * (size_t) (cfg.kv_lora_rank + cfg.qk_rope_head_dim) * sizeof(uint16_t);
                 if (ck.mtp_kv_mla_raw.size() != mla_b) return false;
                 (void) hipMemcpyAsync(rs.mtp_kv_mla, ck.mtp_kv_mla_raw.data(), mla_b, hipMemcpyHostToDevice, st);
+            } else if (!cfg.use_mla && rs.global_rank == 0 && rs.has_mtp && !ck.mtp_kv_k_raw.empty()) {
+                const size_t m_hkv = (size_t) cfg.n_head_kv;
+                const size_t m_hdk = (size_t) cfg.head_dim_k;
+                const size_t m_cap = (size_t) opts_.max_seq_len;
+                const size_t m_cnt = (size_t) std::min<int>(ckpt_mtp_kv_pos_[slot], (int) plen);
+                if (m_cnt > 0 && kv_is_quantized(opts_.kv_type) && rs.mtp_kv_k_q && rs.mtp_kv_v_q) {
+                    const size_t v_dim_b = kv_is_v4(opts_.kv_type) ? (m_hdk / 2) : m_hdk;
+                    const size_t row_kq  = m_cnt * m_hdk;
+                    const size_t row_vq  = m_cnt * v_dim_b;
+                    const size_t row_s   = m_cnt * (m_hdk / 32) * sizeof(uint16_t);
+                    if (ck.mtp_kv_k_raw.size() == m_hkv * row_kq && ck.mtp_kv_v_raw.size() == m_hkv * row_vq &&
+                        ck.mtp_kv_k_s_raw.size() == m_hkv * row_s && ck.mtp_kv_v_s_raw.size() == m_hkv * row_s) {
+                        for (size_t h = 0; h < m_hkv; ++h) {
+                            (void) hipMemcpyAsync(rs.mtp_kv_k_q + h * m_cap * m_hdk,        ck.mtp_kv_k_raw.data()   + h * row_kq, row_kq, hipMemcpyHostToDevice, st);
+                            (void) hipMemcpyAsync(rs.mtp_kv_v_q + h * m_cap * v_dim_b,      ck.mtp_kv_v_raw.data()   + h * row_vq, row_vq, hipMemcpyHostToDevice, st);
+                            (void) hipMemcpyAsync(rs.mtp_kv_k_s + h * m_cap * (m_hdk / 32), ck.mtp_kv_k_s_raw.data() + h * row_s,  row_s,  hipMemcpyHostToDevice, st);
+                            (void) hipMemcpyAsync(rs.mtp_kv_v_s + h * m_cap * (m_hdk / 32), ck.mtp_kv_v_s_raw.data() + h * row_s,  row_s,  hipMemcpyHostToDevice, st);
+                        }
+                    } else {
+                        rs.mtp_kv_pos = 0;
+                    }
+                } else if (m_cnt > 0 && rs.mtp_kv_k && rs.mtp_kv_v) {
+                    const size_t row_b = m_cnt * m_hdk * sizeof(uint16_t);
+                    if (ck.mtp_kv_k_raw.size() == m_hkv * row_b && ck.mtp_kv_v_raw.size() == m_hkv * row_b) {
+                        for (size_t h = 0; h < m_hkv; ++h) {
+                            (void) hipMemcpyAsync(rs.mtp_kv_k + h * m_cap * m_hdk, ck.mtp_kv_k_raw.data() + h * row_b, row_b, hipMemcpyHostToDevice, st);
+                            (void) hipMemcpyAsync(rs.mtp_kv_v + h * m_cap * m_hdk, ck.mtp_kv_v_raw.data() + h * row_b, row_b, hipMemcpyHostToDevice, st);
+                        }
+                    } else {
+                        rs.mtp_kv_pos = 0;
+                    }
+                }
             }
         }
         if (rs.global_rank == 0 && rs.has_dflash2) {
@@ -8287,6 +8411,265 @@ bool InferenceEngine::restore_prefix_checkpoint(int slot) {
     ple_tok_history_ = ckpt_tokens_[slot];
     cached_tokens_   = ckpt_tokens_[slot];
     cur_pos_         = (int) plen;
+    return true;
+}
+
+uint64_t InferenceEngine::compute_model_ckpt_sig() const {
+    const ModelConfig & cfg = gguf_.config();
+    uint64_t h = 14695981039346656037ull;
+    auto mix_bytes = [&](const void * p, size_t n) {
+        const uint8_t * b = (const uint8_t *) p;
+        for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+    };
+    auto mix_u64 = [&](uint64_t v) { mix_bytes(&v, sizeof(v)); };
+    mix_bytes(cfg.architecture.data(), cfg.architecture.size());
+    mix_u64(cfg.n_layer);
+    mix_u64(cfg.n_embd);
+    mix_u64(cfg.n_head);
+    mix_u64(cfg.n_head_kv);
+    mix_u64(cfg.head_dim_k);
+    mix_u64(cfg.head_dim_v);
+    mix_u64(cfg.n_vocab);
+    mix_u64((uint64_t) opts_.kv_type);
+    mix_u64((uint64_t) ranks_.size());
+    mix_u64((uint64_t) gguf_.file_size());
+    const std::string fname = std::filesystem::path(opts_.model_path).filename().string();
+    mix_bytes(fname.data(), fname.size());
+    return h;
+}
+
+void InferenceEngine::disk_ckpt_scan_index() {
+    disk_ckpts_.clear();
+    if (opts_.kv_cache_dir.empty() || ds41_ || nc_ || comm_.is_usb4_distributed()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(opts_.kv_cache_dir, ec);
+    if (ec) return;
+    for (const auto & ent : std::filesystem::directory_iterator(opts_.kv_cache_dir, ec)) {
+        if (!ent.is_regular_file()) continue;
+        if (ent.path().extension() != ".rfpxckpt") continue;
+        FILE * fp = std::fopen(ent.path().string().c_str(), "rb");
+        if (!fp) continue;
+        char magic[8] = {};
+        uint32_t ver = 0, n_ranks = 0, n_toks = 0;
+        uint64_t sig = 0;
+        bool ok = (std::fread(magic, 1, 8, fp) == 8 && std::memcmp(magic, "RFPXCKPT", 8) == 0 &&
+                   std::fread(&ver, 4, 1, fp) == 1 && ver == 1u &&
+                   std::fread(&sig, 8, 1, fp) == 1 && sig == disk_ckpt_sig_ &&
+                   std::fread(&n_ranks, 4, 1, fp) == 1 && n_ranks == (uint32_t) ranks_.size() &&
+                   std::fread(&n_toks, 4, 1, fp) == 1 && n_toks > 0 && n_toks <= (uint32_t) opts_.max_seq_len);
+        DiskCkptEntry de;
+        if (ok) {
+            de.path = ent.path().string();
+            de.tokens.resize(n_toks);
+            ok = (std::fread(de.tokens.data(), sizeof(int32_t), n_toks, fp) == n_toks);
+            de.file_bytes = (uint64_t) ent.file_size(ec);
+            de.mtime_ns   = (uint64_t) ent.last_write_time(ec).time_since_epoch().count();
+        }
+        std::fclose(fp);
+        if (ok) disk_ckpts_.push_back(std::move(de));
+    }
+    if (!disk_ckpts_.empty()) {
+        std::fprintf(stderr, "rocmfpx[ckpt]: Indexed %zu persistent NVMe session checkpoint(s) in %s\n",
+                     disk_ckpts_.size(), opts_.kv_cache_dir.c_str());
+    }
+}
+
+void InferenceEngine::disk_ckpt_prune_lru() {
+    if (opts_.kv_cache_dir.empty() || disk_ckpts_.empty()) return;
+    uint64_t max_gb = 16;
+    if (const char * e = std::getenv("ROCMFPX_CKPT_MAX_GB"); e && *e) {
+        max_gb = (uint64_t) std::max(1, std::atoi(e));
+    }
+    const uint64_t max_bytes = max_gb << 30;
+    uint64_t total = 0;
+    for (const auto & e : disk_ckpts_) total += e.file_bytes;
+    if (total <= max_bytes) return;
+    std::sort(disk_ckpts_.begin(), disk_ckpts_.end(),
+              [](const DiskCkptEntry & a, const DiskCkptEntry & b) { return a.mtime_ns < b.mtime_ns; });
+    size_t rm = 0;
+    std::error_code ec;
+    while (rm < disk_ckpts_.size() && total > max_bytes) {
+        std::filesystem::remove(disk_ckpts_[rm].path, ec);
+        total = (total > disk_ckpts_[rm].file_bytes) ? (total - disk_ckpts_[rm].file_bytes) : 0;
+        ++rm;
+    }
+    if (rm > 0) disk_ckpts_.erase(disk_ckpts_.begin(), disk_ckpts_.begin() + (ptrdiff_t) rm);
+}
+
+void InferenceEngine::disk_ckpt_save(int slot) {
+    if (opts_.kv_cache_dir.empty() || ds41_ || nc_ || comm_.is_usb4_distributed()) return;
+    if (slot < 0 || slot >= RankState::MAX_PREFIX_CKPTS || !ckpt_has_kv_[slot] || ckpt_tokens_[slot].size() < 256) return;
+    const auto & toks = ckpt_tokens_[slot];
+    uint64_t th = 14695981039346656037ull;
+    for (int32_t t : toks) { th ^= (uint32_t) t; th *= 1099511628211ull; }
+    char fname[128];
+    std::snprintf(fname, sizeof(fname), "ckpt_%016llx_%016llx_%zu.rfpxckpt",
+                  (unsigned long long) disk_ckpt_sig_, (unsigned long long) th, toks.size());
+    std::error_code ec;
+    std::filesystem::create_directories(opts_.kv_cache_dir, ec);
+    const std::string final_path = (std::filesystem::path(opts_.kv_cache_dir) / fname).string();
+    const std::string tmp_path   = final_path + ".tmp";
+    FILE * fp = std::fopen(tmp_path.c_str(), "wb");
+    if (!fp) return;
+    auto wr_u32 = [&](uint32_t v) -> bool { return std::fwrite(&v, 4, 1, fp) == 1; };
+    auto wr_u64 = [&](uint64_t v) -> bool { return std::fwrite(&v, 8, 1, fp) == 1; };
+    auto wr_fvec = [&](const std::vector<float> & v) -> bool {
+        uint64_t n = v.size();
+        return wr_u64(n) && (n == 0 || std::fwrite(v.data(), sizeof(float), (size_t) n, fp) == (size_t) n);
+    };
+    auto wr_bvec = [&](const std::vector<uint8_t> & v) -> bool {
+        uint64_t n = v.size();
+        return wr_u64(n) && (n == 0 || std::fwrite(v.data(), 1, (size_t) n, fp) == (size_t) n);
+    };
+    bool ok = (std::fwrite("RFPXCKPT", 1, 8, fp) == 8 &&
+               wr_u32(1u) && wr_u64(disk_ckpt_sig_) &&
+               wr_u32((uint32_t) ranks_.size()) &&
+               wr_u32((uint32_t) toks.size()) &&
+               std::fwrite(toks.data(), sizeof(int32_t), toks.size(), fp) == toks.size() &&
+               wr_u32((uint32_t) ckpt_mtp_kv_pos_[slot]) &&
+               wr_u32((uint32_t) ckpt_dflash2_ctx_len_[slot]));
+    for (size_t r = 0; ok && r < ranks_.size(); ++r) {
+        const auto & ck = ranks_[r].prefix_ckpts[slot];
+        ok = wr_u32((uint32_t) ck.kv_len) &&
+             wr_fvec(ck.ple_conv) &&
+             wr_fvec(ck.d_h_pending) &&
+             wr_bvec(ck.mtp_kv_mla_raw) &&
+             wr_bvec(ck.mtp_kv_k_raw) &&
+             wr_bvec(ck.mtp_kv_k_s_raw) &&
+             wr_bvec(ck.mtp_kv_v_raw) &&
+             wr_bvec(ck.mtp_kv_v_s_raw);
+        auto wr_f2d = [&](const std::vector<std::vector<float>> & vv) -> bool {
+            if (!wr_u32((uint32_t) vv.size())) return false;
+            for (const auto & row : vv) if (!wr_fvec(row)) return false;
+            return true;
+        };
+        auto wr_b2d = [&](const std::vector<std::vector<uint8_t>> & vv) -> bool {
+            if (!wr_u32((uint32_t) vv.size())) return false;
+            for (const auto & row : vv) if (!wr_bvec(row)) return false;
+            return true;
+        };
+        ok = ok && wr_f2d(ck.ssm_conv) && wr_f2d(ck.ssm_state) &&
+             wr_b2d(ck.kv_k_raw) && wr_b2d(ck.kv_k_s_raw) &&
+             wr_b2d(ck.kv_v_raw) && wr_b2d(ck.kv_v_s_raw);
+    }
+    std::fclose(fp);
+    if (!ok) {
+        std::filesystem::remove(tmp_path, ec);
+        return;
+    }
+    std::filesystem::rename(tmp_path, final_path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_path, ec);
+        return;
+    }
+    const uint64_t fsz = (uint64_t) std::filesystem::file_size(final_path, ec);
+    const uint64_t now_ns = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+    bool updated = false;
+    for (auto & e : disk_ckpts_) {
+        if (e.path == final_path) { e.file_bytes = fsz; e.mtime_ns = now_ns; updated = true; break; }
+    }
+    if (!updated) disk_ckpts_.push_back({ final_path, toks, fsz, now_ns });
+    disk_ckpt_prune_lru();
+}
+
+bool InferenceEngine::disk_ckpt_try_restore(const std::vector<int32_t> & prompt_ids, int & out_slot) {
+    out_slot = -1;
+    if (opts_.kv_cache_dir.empty() || disk_ckpts_.empty() || ds41_ || nc_ || comm_.is_usb4_distributed()) return false;
+    int best_idx = -1;
+    size_t best_len = 0;
+    for (size_t i = 0; i < disk_ckpts_.size(); ++i) {
+        const auto & ct = disk_ckpts_[i].tokens;
+        if (ct.empty() || ct.size() >= prompt_ids.size() || ct.size() <= best_len) continue;
+        if (std::equal(ct.begin(), ct.end(), prompt_ids.begin())) {
+            best_len = ct.size();
+            best_idx = (int) i;
+        }
+    }
+    if (best_idx < 0) return false;
+    const auto & de = disk_ckpts_[(size_t) best_idx];
+    FILE * fp = std::fopen(de.path.c_str(), "rb");
+    if (!fp) return false;
+
+    // Pick an LRU session slot (0..NUM_SESSION_KV_SLOTS-1) to hydrate from NVMe
+    int slot = 0;
+    uint64_t best_lru = UINT64_MAX;
+    for (int s = 0; s < RankState::NUM_SESSION_KV_SLOTS; ++s) {
+        if (ckpt_tokens_[s].empty()) { slot = s; break; }
+        if (ckpt_last_used_[s] < best_lru) { best_lru = ckpt_last_used_[s]; slot = s; }
+    }
+
+    auto rd_u32 = [&](uint32_t & v) -> bool { return std::fread(&v, 4, 1, fp) == 1; };
+    auto rd_u64 = [&](uint64_t & v) -> bool { return std::fread(&v, 8, 1, fp) == 1; };
+    auto rd_fvec = [&](std::vector<float> & v) -> bool {
+        uint64_t n = 0;
+        if (!rd_u64(n) || n > (1ull << 29)) return false;
+        v.resize((size_t) n);
+        return n == 0 || std::fread(v.data(), sizeof(float), (size_t) n, fp) == (size_t) n;
+    };
+    auto rd_bvec = [&](std::vector<uint8_t> & v) -> bool {
+        uint64_t n = 0;
+        if (!rd_u64(n) || n > (1ull << 31)) return false;
+        v.resize((size_t) n);
+        return n == 0 || std::fread(v.data(), 1, (size_t) n, fp) == (size_t) n;
+    };
+    const double t_rd0 = now_ms();
+    char magic[8] = {};
+    uint32_t ver = 0, n_ranks = 0, n_toks = 0, mtp_pos = 0, df2_len = 0;
+    uint64_t sig = 0;
+    std::vector<int32_t> toks;
+    bool ok = (std::fread(magic, 1, 8, fp) == 8 && std::memcmp(magic, "RFPXCKPT", 8) == 0 &&
+               rd_u32(ver) && ver == 1u &&
+               rd_u64(sig) && sig == disk_ckpt_sig_ &&
+               rd_u32(n_ranks) && n_ranks == (uint32_t) ranks_.size() &&
+               rd_u32(n_toks) && n_toks == (uint32_t) de.tokens.size());
+    if (ok) {
+        toks.resize(n_toks);
+        ok = (std::fread(toks.data(), sizeof(int32_t), n_toks, fp) == n_toks &&
+              rd_u32(mtp_pos) && rd_u32(df2_len));
+    }
+    for (size_t r = 0; ok && r < ranks_.size(); ++r) {
+        auto & ck = ranks_[r].prefix_ckpts[slot];
+        uint32_t kv_len_u = 0;
+        ok = rd_u32(kv_len_u) &&
+             rd_fvec(ck.ple_conv) &&
+             rd_fvec(ck.d_h_pending) &&
+             rd_bvec(ck.mtp_kv_mla_raw) &&
+             rd_bvec(ck.mtp_kv_k_raw) &&
+             rd_bvec(ck.mtp_kv_k_s_raw) &&
+             rd_bvec(ck.mtp_kv_v_raw) &&
+             rd_bvec(ck.mtp_kv_v_s_raw);
+        ck.has_kv = true;
+        ck.kv_len = (int) kv_len_u;
+        auto rd_f2d = [&](std::vector<std::vector<float>> & vv) -> bool {
+            uint32_t nr = 0;
+            if (!rd_u32(nr) || nr > 512u) return false;
+            vv.resize(nr);
+            for (uint32_t i = 0; i < nr; ++i) if (!rd_fvec(vv[i])) return false;
+            return true;
+        };
+        auto rd_b2d = [&](std::vector<std::vector<uint8_t>> & vv) -> bool {
+            uint32_t nr = 0;
+            if (!rd_u32(nr) || nr > 512u) return false;
+            vv.resize(nr);
+            for (uint32_t i = 0; i < nr; ++i) if (!rd_bvec(vv[i])) return false;
+            return true;
+        };
+        ok = ok && rd_f2d(ck.ssm_conv) && rd_f2d(ck.ssm_state) &&
+             rd_b2d(ck.kv_k_raw) && rd_b2d(ck.kv_k_s_raw) &&
+             rd_b2d(ck.kv_v_raw) && rd_b2d(ck.kv_v_s_raw);
+    }
+    std::fclose(fp);
+    if (!ok) return false;
+    ckpt_tokens_[slot]          = std::move(toks);
+    ckpt_has_kv_[slot]          = true;
+    ckpt_mtp_kv_pos_[slot]      = (int) mtp_pos;
+    ckpt_dflash2_ctx_len_[slot] = (int) df2_len;
+    ckpt_last_used_[slot]       = ++ckpt_lru_clock_;
+    disk_ckpts_[(size_t) best_idx].mtime_ns = (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+    if (!restore_prefix_checkpoint(slot)) return false;
+    out_slot = slot;
+    std::fprintf(stderr, "rocmfpx[ckpt]: Restored %zu-token NVMe session checkpoint in %.1f ms (%s)\n",
+                 best_len, now_ms() - t_rd0, de.path.c_str());
     return true;
 }
 
@@ -8654,6 +9037,9 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
             if (best_slot >= 0 && restore_prefix_checkpoint(best_slot)) {
                 start_pos = (int) ckpt_tokens_[best_slot].size();
                 ckpt_last_used_[best_slot] = ++ckpt_lru_clock_;
+            } else if (disk_ckpt_try_restore(prompt_ids, best_slot)) {
+                start_pos = (int) ckpt_tokens_[best_slot].size();
+                ckpt_last_used_[best_slot] = ++ckpt_lru_clock_;
             } else {
                 // Keep self-contained Host-RAM KV checkpoints (slots 0..3) alive across unrelated calls!
                 reset_live_state_only();
@@ -8757,9 +9143,11 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
 
     cur_pos_       = total_prompt_len;
     cached_tokens_ = prompt_ids;
-    // Save end-of-prompt turn checkpoint (1.5ms Host-RAM snapshot -> next tool turn reuses 99%+ of history!)
+    // Save end-of-prompt turn checkpoint (1.5ms Host-RAM snapshot -> next tool turn reuses 99%+ of history;
+    // when --kv-cache-dir is set, also persist KV+SSM to NVMe for sub-250ms agent resume across restarts!)
     if (sp.cache_prompt && prompt_ids.size() > 256) {
-        save_prefix_checkpoint(RankState::END_OF_PROMPT_SLOT, prompt_ids, /*save_kv=*/false);
+        const bool persist_kv = !opts_.kv_cache_dir.empty();
+        save_prefix_checkpoint(RankState::END_OF_PROMPT_SLOT, prompt_ids, /*save_kv=*/persist_kv);
     }
 
     std::mt19937_64 rng(sp.seed != 0 ? sp.seed : std::random_device{}());

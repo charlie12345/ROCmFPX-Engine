@@ -7610,6 +7610,232 @@ bool test_q15_mixed_e8_moe_parity(int dev) {
     return ok;
 }
 
+bool test_k8v4_kv_and_uniq_fp8_prefill(int dev) {
+    std::printf("\n[Test 27] Asymmetric K8V4 KV-Cache (SplitKV/FA2/Fallback) + Q4_16_UNIQ FP8 Prefill + Cycle Guard...\n");
+    (void) hipSetDevice(dev);
+    hipStream_t st = nullptr;
+    (void) hipStreamCreate(&st);
+    KernelContext kctx;
+    if (!kctx.init(dev, 36ull * 1024 * 1024, 36ull * 1024 * 1024, st)) {
+        (void) hipStreamDestroy(st);
+        return false;
+    }
+
+    std::mt19937 rng(20261226);
+    std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+    bool ok = true;
+
+    auto run_k8v4 = [&](const char * lbl, int64_t T_pre, int64_t H, int64_t Hkv, int64_t D, double tol) -> bool {
+        const int64_t max_seq = T_pre + 16;
+        const int64_t T_tot   = T_pre + 1;
+        const int64_t gqa     = H / Hkv;
+        const float   scale   = 1.0f / std::sqrt((float) D);
+        std::vector<float> h_q((size_t) (T_tot * H * D)), h_k((size_t) (T_tot * Hkv * D)), h_v((size_t) (T_tot * Hkv * D));
+        for (float & x : h_q) x = ud(rng) * 0.5f;
+        for (float & x : h_k) x = ud(rng) * 0.5f;
+        for (float & x : h_v) x = ud(rng) * 0.7f;
+
+        float * dq = nullptr, * dk = nullptr, * dv = nullptr, * dout = nullptr;
+        int8_t * d_kq = nullptr, * d_vq = nullptr;
+        uint16_t * d_ks = nullptr, * d_vs = nullptr;
+        (void) hipMalloc(&dq, h_q.size() * 4);
+        (void) hipMalloc(&dk, h_k.size() * 4);
+        (void) hipMalloc(&dv, h_v.size() * 4);
+        (void) hipMalloc(&dout, h_q.size() * 4);
+        (void) hipMalloc(&d_kq, (size_t) (Hkv * max_seq * D));
+        (void) hipMalloc(&d_vq, (size_t) (Hkv * max_seq * (D / 2))); // Half size for Q4 V!
+        (void) hipMalloc(&d_ks, (size_t) (Hkv * max_seq * (D / 32)) * 2);
+        (void) hipMalloc(&d_vs, (size_t) (Hkv * max_seq * (D / 32)) * 2);
+        (void) hipMemcpy(dq, h_q.data(), h_q.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(dk, h_k.data(), h_k.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(dv, h_v.data(), h_v.size() * 4, hipMemcpyHostToDevice);
+
+        // Prefill T_pre tokens (stores K8 + V4 + computes FA2/Fallback attention)
+        launch_rope_and_kv_store_q8(dq, dk, dv, d_kq, d_ks, d_vq, d_vs,
+                                    T_pre, 0, H, Hkv, D, D, 10000.0f, max_seq, st,
+                                    nullptr, nullptr, nullptr, 1e-6f, nullptr, /*v_is_q4=*/true);
+        launch_flash_attention_q8(dq, d_kq, d_ks, d_vq, d_vs, dout,
+                                  T_pre, 0, H, Hkv, D, max_seq, scale, st,
+                                  nullptr, &kctx, nullptr, 0, false, nullptr, nullptr, /*v_is_q4=*/true);
+
+        // Decode 1 token at pos = T_pre (exercises Split-KV / Fallback decode path with K8V4)
+        float * dq1 = dq + (size_t) (T_pre * H * D);
+        float * dk1 = dk + (size_t) (T_pre * Hkv * D);
+        float * dv1 = dv + (size_t) (T_pre * Hkv * D);
+        float * do1 = dout + (size_t) (T_pre * H * D);
+        launch_rope_and_kv_store_q8(dq1, dk1, dv1, d_kq, d_ks, d_vq, d_vs,
+                                    1, T_pre, H, Hkv, D, D, 10000.0f, max_seq, st,
+                                    nullptr, nullptr, nullptr, 1e-6f, nullptr, /*v_is_q4=*/true);
+        launch_flash_attention_q8(dq1, d_kq, d_ks, d_vq, d_vs, do1,
+                                  1, T_pre, H, Hkv, D, max_seq, scale, st,
+                                  nullptr, &kctx, nullptr, 0, false, nullptr, nullptr, /*v_is_q4=*/true);
+
+        // Read back RoPE-rotated Q/K and GPU output for exact FP64 attention comparison
+        std::vector<float> q_rot(h_q.size()), k_rot(h_k.size()), got_o(h_q.size());
+        (void) hipMemcpyAsync(q_rot.data(), dq, q_rot.size() * 4, hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(k_rot.data(), dk, k_rot.size() * 4, hipMemcpyDeviceToHost, st);
+        (void) hipMemcpyAsync(got_o.data(), dout, got_o.size() * 4, hipMemcpyDeviceToHost, st);
+        (void) hipStreamSynchronize(st);
+
+        // Build both raw FP64 reference and exact Q4-quantized-V reference (proving 0 bit/indexing bugs!)
+        std::vector<float> h_vq_ref(h_v.size(), 0.0f);
+        for (int64_t t = 0; t < T_tot; ++t) {
+            for (int64_t hk = 0; hk < Hkv; ++hk) {
+                for (int64_t g = 0; g < D / 32; ++g) {
+                    const size_t base = (size_t) ((t * Hkv + hk) * D + g * 32);
+                    float am = 0.0f;
+                    for (int i = 0; i < 32; ++i) am = std::max(am, std::fabs(h_v[base + (size_t) i]));
+                    const float d = am / 7.0f;
+                    const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                    for (int i = 0; i < 32; ++i) {
+                        const int q = std::max(-7, std::min(7, (int) std::lrintf(h_v[base + (size_t) i] * inv)));
+                        h_vq_ref[base + (size_t) i] = d * (float) q;
+                    }
+                }
+            }
+        }
+        std::vector<float> ref_o(h_q.size(), 0.0f), ref_q4(h_q.size(), 0.0f);
+        for (int64_t t = 0; t < T_tot; ++t) {
+            for (int64_t h = 0; h < H; ++h) {
+                const int64_t hk = h / gqa;
+                std::vector<double> sc((size_t) (t + 1), 0.0);
+                double mx = -1e30;
+                for (int64_t p = 0; p <= t; ++p) {
+                    double dot = 0.0;
+                    for (int64_t d = 0; d < D; ++d) {
+                        dot += (double) q_rot[(size_t) ((t * H + h) * D + d)] *
+                               (double) k_rot[(size_t) ((p * Hkv + hk) * D + d)];
+                    }
+                    sc[(size_t) p] = dot * (double) scale;
+                    mx = std::max(mx, sc[(size_t) p]);
+                }
+                double lsum = 0.0;
+                for (int64_t p = 0; p <= t; ++p) { sc[(size_t) p] = std::exp(sc[(size_t) p] - mx); lsum += sc[(size_t) p]; }
+                for (int64_t d = 0; d < D; ++d) {
+                    double acc = 0.0, acc_q4 = 0.0;
+                    for (int64_t p = 0; p <= t; ++p) {
+                        const double w = sc[(size_t) p] / lsum;
+                        acc    += w * (double) h_v[(size_t) ((p * Hkv + hk) * D + d)];
+                        acc_q4 += w * (double) h_vq_ref[(size_t) ((p * Hkv + hk) * D + d)];
+                    }
+                    ref_o[(size_t) ((t * H + h) * D + d)]  = (float) acc;
+                    ref_q4[(size_t) ((t * H + h) * D + d)] = (float) acc_q4;
+                }
+            }
+        }
+        auto rel_l2_range = [&](const std::vector<float> & rf, size_t a, size_t b) {
+            double num = 0.0, den = 0.0;
+            for (size_t i = a; i < b; ++i) {
+                if (!std::isfinite(got_o[i])) return 999.0;
+                const double df = (double) got_o[i] - (double) rf[i];
+                num += df * df; den += (double) rf[i] * (double) rf[i];
+            }
+            return std::sqrt(num / std::max(den, 1e-12));
+        };
+        const size_t pre_el = (size_t) (T_pre * H * D);
+        const double e_pre     = rel_l2_range(ref_o,  0, pre_el);
+        const double e_dec     = rel_l2_range(ref_o,  pre_el, got_o.size());
+        const double e_pre_q4  = rel_l2_range(ref_q4, 0, pre_el);
+        const double e_dec_q4  = rel_l2_range(ref_q4, pre_el, got_o.size());
+        const bool pass = (e_pre < tol && e_dec < tol && e_pre_q4 < 0.010 && e_dec_q4 < 0.010);
+        std::printf("  K8V4 %-14s (T=%lld+1,H=%lld/%lld,D=%lld): vsFP64=(%.4f,%.4f) vsQ4Ref=(%.4f,%.4f) | %s\n",
+                    lbl, (long long) T_pre, (long long) H, (long long) Hkv, (long long) D,
+                    e_pre, e_dec, e_pre_q4, e_dec_q4, pass ? "PASS" : "FAIL");
+        (void) hipFree(dq); (void) hipFree(dk); (void) hipFree(dv); (void) hipFree(dout);
+        (void) hipFree(d_kq); (void) hipFree(d_vq); (void) hipFree(d_ks); (void) hipFree(d_vs);
+        return pass;
+    };
+
+    ok &= run_k8v4("FA2+SplitKV", 40, 16, 2, 256, 0.085);
+    ok &= run_k8v4("Fallback",    20,  8, 2, 128, 0.085);
+
+    // 2. Q4_16_UNIQ T=144 Native FP8-E4M3 Large-Prefill Parity vs FP64 reference
+    {
+        const int64_t M = 512, K = 512, T = 144;
+        const size_t raw_b = (size_t) M * (size_t) (K / 32) * 18u;
+        std::vector<uint8_t> raw(raw_b, 0u);
+        std::vector<float> w_f32((size_t) (M * K), 0.0f);
+        std::uniform_int_distribution<int> qd(-7, 7);
+        for (int64_t r = 0; r < M; ++r) {
+            for (int64_t bk = 0; bk < K / 32; ++bk) {
+                uint8_t * bp = raw.data() + ((size_t) r * (size_t) (K / 32) + (size_t) bk) * 18u;
+                bp[16] = (uint8_t) (56u + ((r + bk) % 28u));
+                bp[17] = (uint8_t) (54u + ((r * 3 + bk) % 28u));
+                const float d0 = ue4m3_to_f32_host(bp[16]), d1 = ue4m3_to_f32_host(bp[17]);
+                for (int j = 0; j < 16; ++j) {
+                    const int s0 = qd(rng), s1 = qd(rng);
+                    bp[j] = (uint8_t) ((s0 & 0xF) | ((s1 & 0xF) << 4));
+                    w_f32[(size_t) (r * K + bk * 32 + j)]      = d0 * (float) s0;
+                    w_f32[(size_t) (r * K + bk * 32 + j + 16)] = d1 * (float) s1;
+                }
+            }
+        }
+        std::vector<uint8_t> sw(raw_b, 0u);
+        MemoryManager::preswizzle_tile16(raw.data(), sw.data(), TensorType::Q4_16_UNIQ, M, K);
+        DeviceTensor W{};
+        (void) hipMalloc(&W.ptr, sw.size());
+        (void) hipMemcpy(W.ptr, sw.data(), sw.size(), hipMemcpyHostToDevice);
+        W.type = TensorType::Q4_16_UNIQ; W.layout = WeightLayout::AMD_TILE16_SWIZ; W.tier = MemoryTier::VRAM;
+        W.device_id = dev; W.ne[0] = K; W.ne[1] = M; W.ne[2] = 1; W.ne[3] = 1; W.nbytes = sw.size(); W.tensor_scale = 0.05f;
+        const bool used_fp8 = linear_uses_fp8_perrow(kctx, W, T);
+        std::vector<float> hx((size_t) (T * K));
+        for (float & x : hx) x = ud(rng) * 0.5f;
+        float * dx = nullptr, * dy = nullptr;
+        (void) hipMalloc(&dx, hx.size() * 4); (void) hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice);
+        (void) hipMalloc(&dy, (size_t) (T * M) * 4);
+        launch_linear(kctx, W, dx, dy, T, nullptr, st, false, false, false);
+        std::vector<float> gy((size_t) (T * M));
+        (void) hipMemcpyAsync(gy.data(), dy, gy.size() * 4, hipMemcpyDeviceToHost, st);
+        (void) hipStreamSynchronize(st);
+        double num = 0.0, den = 0.0;
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t r = 0; r < M; ++r) {
+                double acc = 0.0;
+                for (int64_t c = 0; c < K; ++c) acc += (double) hx[(size_t) (t * K + c)] * (double) w_f32[(size_t) (r * K + c)];
+                const double ref = acc * (double) W.tensor_scale;
+                const double df  = (double) gy[(size_t) (t * M + r)] - ref;
+                num += df * df; den += ref * ref;
+            }
+        }
+        const double rl2 = std::sqrt(num / std::max(den, 1e-12));
+        const bool pass = (rl2 < 0.045) && (!kctx.is_gfx12 || used_fp8);
+        std::printf("  Q4_16_UNIQ FP8 Prefill (T=%lld,M=%lld,K=%lld,fp8=%d): relL2=%.4f | %s\n",
+                    (long long) T, (long long) M, (long long) K, used_fp8 ? 1 : 0, rl2, pass ? "PASS" : "FAIL");
+        ok &= pass;
+        (void) hipFree(W.ptr); (void) hipFree(dx); (void) hipFree(dy);
+    }
+
+    // 3. ThinkLoopGuard Breaker-Agnostic Short-Cycle Detector ("Let\n\nLet\n\nLet\n\n")
+    {
+        ThinkGuardConfig tgc{};
+        tgc.enabled               = true;
+        tgc.in_thinking_initially = true;
+        tgc.dry_multiplier        = 0.8f;
+        tgc.dry_base              = 1.75f;
+        tgc.dry_allowed_length    = 6;
+        tgc.loop_break_hits       = 12;
+        tgc.loop_min_span         = 12;
+        tgc.think_end_ids         = { 999 };
+        tgc.breaker_ids           = { 20 }; // "\n\n" breaker token
+        ThinkLoopGuard tg;
+        tg.init(tgc, 4096);
+        for (int i = 0; i < 3; ++i) {
+            tg.observe_token(10); // "Let"
+            tg.observe_token(20); // "\n\n"
+        }
+        std::unordered_map<int32_t, float> pens;
+        tg.compute_dry_penalties(nullptr, 0, pens);
+        const bool pass = (pens.count(10) > 0 && pens[10] >= 8.0f);
+        std::printf("  ThinkLoopGuard Newline-Cycle Detector: pen(10)=%.1f | %s\n",
+                    pens.count(10) ? pens[10] : 0.0f, pass ? "PASS" : "FAIL");
+        ok &= pass;
+    }
+
+    kctx.destroy();
+    (void) hipStreamDestroy(st);
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -7644,6 +7870,7 @@ int main() {
     ok &= test_nemochonk_primitives_and_tekken_parity(test_dev);
     ok &= test_uniq4_16_runtime_kernels(test_dev);
     ok &= test_q15_mixed_e8_moe_parity(test_dev);
+    ok &= test_k8v4_kv_and_uniq_fp8_prefill(test_dev);
     std::printf("\n=== ROCmFPX Engine Self-Test: %s ===\n", ok ? "ALL PASS" : "FAILED");
     return ok ? 0 : 1;
 }

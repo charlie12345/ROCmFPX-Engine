@@ -1249,6 +1249,13 @@ bool InferenceEngine::load_nemochonk() {
                      nc_->use_p2p_ar ? (nc_->use_p2p_bf16 ? "BF16" : "F32") : "RCCL",
                      ranks_[0].has_dflash2 ? "DFlash2(B=16)" : (nc_->has_mtp ? "MTP(depth=3)" : "OFF"));
     }
+    {
+        const size_t dropped = gguf_.release_os_pagecache(-1);
+        if (dropped > 0) {
+            std::fprintf(stderr, "rocmfpx[nc]: Released %.2f GiB OS weight page-cache after VRAM upload\n",
+                         (double) dropped / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
     load_time_ms_ = (double) std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count() * 1e-3 - t_load0;
     return true;

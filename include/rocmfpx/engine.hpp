@@ -29,12 +29,20 @@ namespace rocmfpx {
 enum class KvCacheType {
     F16  = 0,
     Q8_0 = 1,
+    K8V4 = 2, // Asymmetric Q8_0 Keys (1.0625 B/el) + packed Q4_0 Values (0.5625 B/el) = 0.8125 B/el (2.46x context vs F16!)
 };
+
+inline bool kv_is_quantized(KvCacheType t) { return t == KvCacheType::Q8_0 || t == KvCacheType::K8V4; }
+inline bool kv_is_v4(KvCacheType t)        { return t == KvCacheType::K8V4; }
+inline const char * kv_type_name(KvCacheType t) {
+    return (t == KvCacheType::K8V4) ? "k8v4" : ((t == KvCacheType::Q8_0) ? "q8_0" : "f16");
+}
 
 struct EngineOptions {
     std::string      model_path;
     std::string      ple_model_path;   // Optional external Engram/PLE shard GGUF (e.g. shared Q5_K Engram for DeepSeek-V4.1)
     std::string      draft_model_path; // Optional standalone MTP / DFlash / DFlash2 / DSpark GGUF
+    std::string      kv_cache_dir;     // Optional NVMe directory for persistent agent session KV+SSM checkpoints (or ROCMFPX_CKPT_DIR)
     MemoryPolicy     mem;
     DistConfig       dist;
     SpecConfig       spec;
@@ -371,6 +379,10 @@ struct RankState {
         std::vector<std::vector<uint8_t>> kv_v_raw;
         std::vector<std::vector<uint8_t>> kv_v_s_raw;
         std::vector<uint8_t>              mtp_kv_mla_raw;
+        std::vector<uint8_t>              mtp_kv_k_raw;
+        std::vector<uint8_t>              mtp_kv_k_s_raw;
+        std::vector<uint8_t>              mtp_kv_v_raw;
+        std::vector<uint8_t>              mtp_kv_v_s_raw;
     };
     PrefixCkptSlot          prefix_ckpts[MAX_PREFIX_CKPTS];
 
@@ -826,6 +838,11 @@ private:
                              IncrementalPenTable * pen_tbl = nullptr);
     void save_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens, bool save_kv = false);
     bool restore_prefix_checkpoint(int slot);
+    uint64_t compute_model_ckpt_sig() const;
+    void disk_ckpt_scan_index();
+    void disk_ckpt_save(int slot);
+    bool disk_ckpt_try_restore(const std::vector<int32_t> & prompt_ids, int & out_slot);
+    void disk_ckpt_prune_lru();
     void reset_live_state_only();
     void prefetch_ple_for_token(const std::vector<int32_t> & prev_hist, int32_t tok);
     void start_rank_pool(int n_ranks);
@@ -909,6 +926,14 @@ private:
     uint64_t               ckpt_last_used_[RankState::MAX_PREFIX_CKPTS]      = {};
     uint64_t               ckpt_lru_clock_                                   = 0;
     int                    next_ring_ckpt_slot_                              = RankState::RING_CKPT_START_SLOT;
+    struct DiskCkptEntry {
+        std::string          path;
+        std::vector<int32_t> tokens;
+        uint64_t             file_bytes = 0;
+        uint64_t             mtime_ns   = 0;
+    };
+    std::vector<DiskCkptEntry> disk_ckpts_;
+    uint64_t                   disk_ckpt_sig_ = 0;
     int                    cur_pos_                                          = 0;
     uint32_t               p2p_epoch_             = 0;
     bool                   dist_has_draft_        = false;

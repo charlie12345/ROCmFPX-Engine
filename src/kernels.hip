@@ -5251,6 +5251,7 @@ __global__ void k_rope_and_kv_store(float * __restrict__ q, float * __restrict__
     }
 }
 
+template <bool V_IS_Q4 = false>
 __global__ void k_rope_and_kv_store_q8(float * __restrict__ q, float * __restrict__ k,
                                        const float * __restrict__ v,
                                        int8_t * __restrict__ k_q, uint16_t * __restrict__ k_s,
@@ -5340,6 +5341,7 @@ __global__ void k_rope_and_kv_store_q8(float * __restrict__ q, float * __restric
             int8_t *      kq_r  = k_q + slot * (size_t) head_dim;
             uint16_t *    ks_r  = k_s + slot * (size_t) n_grp;
             int8_t *      vq_r  = v_q + slot * (size_t) head_dim;
+            uint8_t *     vq4_r = ((uint8_t *) v_q) + slot * (size_t) (head_dim / 2);
             uint16_t *    vs_r  = v_s + slot * (size_t) n_grp;
             for (int64_t g = warp; g < n_grp; g += nw) {
                 const float kv    = kh[g * 32 + lane];
@@ -5354,12 +5356,26 @@ __global__ void k_rope_and_kv_store_q8(float * __restrict__ q, float * __restric
 
                 const float vv    = vh[g * 32 + lane];
                 const float vamax = __shfl(dev_warp_reduce_max(fabsf(vv)), 0, WAVE_SIZE);
-                const float vsc   = vamax * (1.0f / 127.0f);
-                const float vinv  = (vamax > 0.0f) ? (127.0f / vamax) : 0.0f;
-                vq_r[g * 32 + lane] = (int8_t) max(-127, min(127, __float2int_rn(vv * vinv)));
-                if (lane == 0) {
-                    __half hs = __float2half(vsc);
-                    memcpy(&vs_r[g], &hs, 2);
+                if constexpr (V_IS_Q4) {
+                    const float vsc   = vamax * (1.0f / 7.0f);
+                    const float vinv  = (vamax > 0.0f) ? (7.0f / vamax) : 0.0f;
+                    const int q_self  = max(-7, min(7, __float2int_rn(vv * vinv)));
+                    const int q_hi    = __shfl_xor(q_self, 1, WAVE_SIZE);
+                    if ((lane & 1) == 0) {
+                        vq4_r[g * 16 + (lane >> 1)] = (uint8_t) (((q_self + 8) & 0xFu) | (((q_hi + 8) & 0xFu) << 4));
+                    }
+                    if (lane == 0) {
+                        __half hs = __float2half(vsc);
+                        memcpy(&vs_r[g], &hs, 2);
+                    }
+                } else {
+                    const float vsc   = vamax * (1.0f / 127.0f);
+                    const float vinv  = (vamax > 0.0f) ? (127.0f / vamax) : 0.0f;
+                    vq_r[g * 32 + lane] = (int8_t) max(-127, min(127, __float2int_rn(vv * vinv)));
+                    if (lane == 0) {
+                        __half hs = __float2half(vsc);
+                        memcpy(&vs_r[g], &hs, 2);
+                    }
                 }
             }
         }
@@ -5368,7 +5384,7 @@ __global__ void k_rope_and_kv_store_q8(float * __restrict__ q, float * __restric
 
 // High-throughput Prefill RoPE + KV Store (1 block per token, shared sin/cos computed ONCE across all Q/K heads!).
 // Cuts prefill RoPE transcendentals by (n_head + n_head_kv)x and eliminates per-head barriers!
-template <bool IS_Q8>
+template <bool IS_Q8, bool V_IS_Q4 = false>
 __global__ void k_rope_kv_store_prefill(float * __restrict__ q, float * __restrict__ k,
                                         const float * __restrict__ v,
                                         void * __restrict__ k_data, uint16_t * __restrict__ k_s,
@@ -5455,6 +5471,7 @@ __global__ void k_rope_kv_store_prefill(float * __restrict__ q, float * __restri
                 int8_t *      kq_r  = ((int8_t *) k_data) + slot * (size_t) head_dim;
                 uint16_t *    ks_r  = k_s + slot * (size_t) n_grp;
                 int8_t *      vq_r  = ((int8_t *) v_data) + slot * (size_t) head_dim;
+                uint8_t *     vq4_r = ((uint8_t *) v_data) + slot * (size_t) (head_dim / 2);
                 uint16_t *    vs_r  = v_s + slot * (size_t) n_grp;
                 for (int64_t g = 0; g < n_grp; ++g) {
                     const float kv    = kh[g * 32 + lane];
@@ -5468,12 +5485,26 @@ __global__ void k_rope_kv_store_prefill(float * __restrict__ q, float * __restri
                     }
                     const float vv    = vh[g * 32 + lane];
                     const float vamax = __shfl(dev_warp_reduce_max(fabsf(vv)), 0, WAVE_SIZE);
-                    const float vsc   = vamax * (1.0f / 127.0f);
-                    const float vinv  = (vamax > 0.0f) ? (127.0f / vamax) : 0.0f;
-                    vq_r[g * 32 + lane] = (int8_t) max(-127, min(127, __float2int_rn(vv * vinv)));
-                    if (lane == 0) {
-                        __half hs = __float2half(vsc);
-                        memcpy(&vs_r[g], &hs, 2);
+                    if constexpr (V_IS_Q4) {
+                        const float vsc   = vamax * (1.0f / 7.0f);
+                        const float vinv  = (vamax > 0.0f) ? (7.0f / vamax) : 0.0f;
+                        const int q_self  = max(-7, min(7, __float2int_rn(vv * vinv)));
+                        const int q_hi    = __shfl_xor(q_self, 1, WAVE_SIZE);
+                        if ((lane & 1) == 0) {
+                            vq4_r[g * 16 + (lane >> 1)] = (uint8_t) (((q_self + 8) & 0xFu) | (((q_hi + 8) & 0xFu) << 4));
+                        }
+                        if (lane == 0) {
+                            __half hs = __float2half(vsc);
+                            memcpy(&vs_r[g], &hs, 2);
+                        }
+                    } else {
+                        const float vsc   = vamax * (1.0f / 127.0f);
+                        const float vinv  = (vamax > 0.0f) ? (127.0f / vamax) : 0.0f;
+                        vq_r[g * 32 + lane] = (int8_t) max(-127, min(127, __float2int_rn(vv * vinv)));
+                        if (lane == 0) {
+                            __half hs = __float2half(vsc);
+                            memcpy(&vs_r[g], &hs, 2);
+                        }
                     }
                 }
             }
@@ -5851,7 +5882,7 @@ __device__ __forceinline__ float dev_f16_bits_to_f32(uint16_t bits) {
     return __half2float(hv);
 }
 
-template <int GQA, int TB, bool IS_Q8>
+template <int GQA, int TB, bool IS_Q8, bool V_IS_Q4 = false>
 __global__ void k_flash_attention_gqa_splitkv_t(const float * __restrict__ q,
                                                 const void * __restrict__ k_data,
                                                 const uint16_t * __restrict__ k_scales,
@@ -5906,7 +5937,8 @@ __global__ void k_flash_attention_gqa_splitkv_t(const float * __restrict__ q,
     const uint16_t * kh_f16 = IS_Q8 ? nullptr : (((const uint16_t *) k_data) + head_slot_off * 256);
     const uint16_t * vh_f16 = IS_Q8 ? nullptr : (((const uint16_t *) v_data) + head_slot_off * 256);
     const int8_t *   kh_q8  = IS_Q8 ? (((const int8_t *) k_data) + head_slot_off * 256) : nullptr;
-    const int8_t *   vh_q8  = IS_Q8 ? (((const int8_t *) v_data) + head_slot_off * 256) : nullptr;
+    const int8_t *   vh_q8  = (IS_Q8 && !V_IS_Q4) ? (((const int8_t *) v_data) + head_slot_off * 256) : nullptr;
+    const uint8_t *  vh_q4  = (IS_Q8 &&  V_IS_Q4) ? (((const uint8_t *) v_data) + head_slot_off * 128) : nullptr;
     const uint16_t * kh_s   = IS_Q8 ? (k_scales + head_slot_off * 8) : nullptr;
     const uint16_t * vh_s   = IS_Q8 ? (v_scales + head_slot_off * 8) : nullptr;
 
@@ -5954,7 +5986,11 @@ __global__ void k_flash_attention_gqa_splitkv_t(const float * __restrict__ q,
                     }
                 }
                 for (int ti = vw; ti < np; ti += HALF_W) {
-                    sm.q8.vq[ti][lane] = ((const uint2 *) (vh_q8 + (size_t) (p0 + ti) * 256))[lane];
+                    if constexpr (V_IS_Q4) {
+                        sm.q8.vq[ti][lane] = make_uint2(((const uint32_t *) (vh_q4 + (size_t) (p0 + ti) * 128))[lane], 0u);
+                    } else {
+                        sm.q8.vq[ti][lane] = ((const uint2 *) (vh_q8 + (size_t) (p0 + ti) * 256))[lane];
+                    }
                 }
             }
         }
@@ -6066,14 +6102,27 @@ __global__ void k_flash_attention_gqa_splitkv_t(const float * __restrict__ q,
                     } else {
                         const uint2 vq = sm.q8.vq[pi][lane];
                         const float vs = sm.q8.vs[pi][grp];
-                        const float vf0 = (float) (int8_t) (vq.x       );
-                        const float vf1 = (float) (int8_t) (vq.x >>  8u);
-                        const float vf2 = (float) (int8_t) (vq.x >> 16u);
-                        const float vf3 = (float) (int8_t) (vq.x >> 24u);
-                        const float vf4 = (float) (int8_t) (vq.y       );
-                        const float vf5 = (float) (int8_t) (vq.y >>  8u);
-                        const float vf6 = (float) (int8_t) (vq.y >> 16u);
-                        const float vf7 = (float) (int8_t) (vq.y >> 24u);
+                        float vf0, vf1, vf2, vf3, vf4, vf5, vf6, vf7;
+                        if constexpr (V_IS_Q4) {
+                            const uint32_t vw = vq.x;
+                            vf0 = (float) ((int) ((vw       ) & 0xFu) - 8);
+                            vf1 = (float) ((int) ((vw >>  4u) & 0xFu) - 8);
+                            vf2 = (float) ((int) ((vw >>  8u) & 0xFu) - 8);
+                            vf3 = (float) ((int) ((vw >> 12u) & 0xFu) - 8);
+                            vf4 = (float) ((int) ((vw >> 16u) & 0xFu) - 8);
+                            vf5 = (float) ((int) ((vw >> 20u) & 0xFu) - 8);
+                            vf6 = (float) ((int) ((vw >> 24u) & 0xFu) - 8);
+                            vf7 = (float) ((int) ((vw >> 28u) & 0xFu) - 8);
+                        } else {
+                            vf0 = (float) (int8_t) (vq.x       );
+                            vf1 = (float) (int8_t) (vq.x >>  8u);
+                            vf2 = (float) (int8_t) (vq.x >> 16u);
+                            vf3 = (float) (int8_t) (vq.x >> 24u);
+                            vf4 = (float) (int8_t) (vq.y       );
+                            vf5 = (float) (int8_t) (vq.y >>  8u);
+                            vf6 = (float) (int8_t) (vq.y >> 16u);
+                            vf7 = (float) (int8_t) (vq.y >> 24u);
+                        }
 #pragma unroll
                         for (int tb = 0; tb < TB; ++tb) {
                             if (sc[tb][si] > -1e29f) {
@@ -6487,6 +6536,7 @@ __global__ void k_flash_attention(const float * __restrict__ q,
 }
 
 // Portable Wave32 Q8_0-KV FlashAttention fallback (for RDNA2/RDNA3/Strix/Halo/Gorgon and arbitrary head_dim).
+template <bool V_IS_Q4 = false>
 __global__ void k_flash_attention_q8_fallback(const float * __restrict__ q,
                                               const int8_t * __restrict__ k_q,
                                               const uint16_t * __restrict__ k_s,
@@ -6508,6 +6558,7 @@ __global__ void k_flash_attention_q8_fallback(const float * __restrict__ q,
     const int8_t *   kq_base = k_q + h_kv * max_seq * head_dim;
     const uint16_t * ks_base = k_s + h_kv * max_seq * nblk_d;
     const int8_t *   vq_base = v_q + h_kv * max_seq * head_dim;
+    const uint8_t *  vq4_base = ((const uint8_t *) v_q) + h_kv * max_seq * (head_dim / 2);
     const uint16_t * vs_base = v_s + h_kv * max_seq * nblk_d;
 
     const int lane = threadIdx.x;
@@ -6524,6 +6575,7 @@ __global__ void k_flash_attention_q8_fallback(const float * __restrict__ q,
         const int8_t *   kp = kq_base + p * head_dim;
         const uint16_t * ks = ks_base + p * nblk_d;
         const int8_t *   vp = vq_base + p * head_dim;
+        const uint8_t *  vp4 = vq4_base + p * (head_dim / 2);
         const uint16_t * vs = vs_base + p * nblk_d;
         float dot = 0.0f;
         for (int i = 0; i < n_per_lane; ++i) {
@@ -6537,7 +6589,14 @@ __global__ void k_flash_attention_q8_fallback(const float * __restrict__ q,
         l_sum = l_sum * alpha + w;
         for (int i = 0; i < n_per_lane; ++i) {
             const float dv = dev_fp16_bits_to_f32(vs[i]);
-            o_reg[i] = o_reg[i] * alpha + w * ((float) vp[i * WAVE_SIZE + lane] * dv);
+            if constexpr (V_IS_Q4) {
+                const int idx = i * WAVE_SIZE + lane;
+                const uint8_t pb = vp4[idx >> 1];
+                const int q4 = (int) ((idx & 1) ? (pb >> 4) : (pb & 0xFu)) - 8;
+                o_reg[i] = o_reg[i] * alpha + w * ((float) q4 * dv);
+            } else {
+                o_reg[i] = o_reg[i] * alpha + w * ((float) vp[i * WAVE_SIZE + lane] * dv);
+            }
         }
         m_max = m_new;
     }
@@ -8587,7 +8646,15 @@ __device__ __forceinline__ uint4 dev_q8x8_to_f16x8(uint2 q, float sc) {
         dev_f32x2_to_f16x2_bits((float) (int8_t) (q.y >> 16u) * sc, (float) (int8_t) (q.y >> 24u) * sc));
 }
 
-template <int GQA, bool Q_IS_F16, bool KV_IS_Q8 = false>
+__device__ __forceinline__ uint4 dev_q4x8_to_f16x8(uint32_t w, float sc) {
+    return make_uint4(
+        dev_f32x2_to_f16x2_bits((float) ((int) ((w       ) & 0xFu) - 8) * sc, (float) ((int) ((w >>  4u) & 0xFu) - 8) * sc),
+        dev_f32x2_to_f16x2_bits((float) ((int) ((w >>  8u) & 0xFu) - 8) * sc, (float) ((int) ((w >> 12u) & 0xFu) - 8) * sc),
+        dev_f32x2_to_f16x2_bits((float) ((int) ((w >> 16u) & 0xFu) - 8) * sc, (float) ((int) ((w >> 20u) & 0xFu) - 8) * sc),
+        dev_f32x2_to_f16x2_bits((float) ((int) ((w >> 24u) & 0xFu) - 8) * sc, (float) ((int) ((w >> 28u) & 0xFu) - 8) * sc));
+}
+
+template <int GQA, bool Q_IS_F16, bool KV_IS_Q8 = false, bool V_IS_Q4 = false>
 __global__ __launch_bounds__(256, 2) void k_fa2_wmma_f16_d256(const void * __restrict__ q_ptr,
                                                               const void * __restrict__ k_cache,
                                                               const uint16_t * __restrict__ k_scales,
@@ -8670,7 +8737,8 @@ __global__ __launch_bounds__(256, 2) void k_fa2_wmma_f16_d256(const void * __res
     const uint16_t * Kh_f16 = KV_IS_Q8 ? nullptr : (((const uint16_t *) k_cache) + kv_head_off * 256);
     const uint16_t * Vh_f16 = KV_IS_Q8 ? nullptr : (((const uint16_t *) v_cache) + kv_head_off * 256);
     const int8_t *   Kh_q8  = KV_IS_Q8 ? (((const int8_t *) k_cache) + kv_head_off * 256) : nullptr;
-    const int8_t *   Vh_q8  = KV_IS_Q8 ? (((const int8_t *) v_cache) + kv_head_off * 256) : nullptr;
+    const int8_t *   Vh_q8  = (KV_IS_Q8 && !V_IS_Q4) ? (((const int8_t *) v_cache) + kv_head_off * 256) : nullptr;
+    const uint8_t *  Vh_q4  = (KV_IS_Q8 &&  V_IS_Q4) ? (((const uint8_t *) v_cache) + kv_head_off * 128) : nullptr;
     const uint16_t * Kh_s   = KV_IS_Q8 ? (k_scales + kv_head_off * 8) : nullptr;
     const uint16_t * Vh_s   = KV_IS_Q8 ? (v_scales + kv_head_off * 8) : nullptr;
     const int c8     = (tid & 31) * 8;
@@ -8803,6 +8871,10 @@ __global__ __launch_bounds__(256, 2) void k_fa2_wmma_f16_d256(const void * __res
             if (is_full || kp0 < kv_blk_end) {
                 if constexpr (!KV_IS_Q8) {
                     ha = ((const uint4 *) (Vh_f16 + (size_t) kp0 * 256))[tid & 31];
+                } else if constexpr (V_IS_Q4) {
+                    const uint32_t vq4 = ((const uint32_t *) (Vh_q4 + (size_t) kp0 * 128))[tid & 31];
+                    const float vs = dev_f16_bits_to_f32(Vh_s[(size_t) kp0 * 8 + grp_k]);
+                    ha = dev_q4x8_to_f16x8(vq4, vs);
                 } else {
                     const uint2 vq = ((const uint2 *) (Vh_q8 + (size_t) kp0 * 256))[tid & 31];
                     const float vs = dev_f16_bits_to_f32(Vh_s[(size_t) kp0 * 8 + grp_k]);
@@ -8812,6 +8884,10 @@ __global__ __launch_bounds__(256, 2) void k_fa2_wmma_f16_d256(const void * __res
             if (is_full || kp1 < kv_blk_end) {
                 if constexpr (!KV_IS_Q8) {
                     hb = ((const uint4 *) (Vh_f16 + (size_t) kp1 * 256))[tid & 31];
+                } else if constexpr (V_IS_Q4) {
+                    const uint32_t vq4 = ((const uint32_t *) (Vh_q4 + (size_t) kp1 * 128))[tid & 31];
+                    const float vs = dev_f16_bits_to_f32(Vh_s[(size_t) kp1 * 8 + grp_k]);
+                    hb = dev_q4x8_to_f16x8(vq4, vs);
                 } else {
                     const uint2 vq = ((const uint2 *) (Vh_q8 + (size_t) kp1 * 256))[tid & 31];
                     const float vs = dev_f16_bits_to_f32(Vh_s[(size_t) kp1 * 8 + grp_k]);
@@ -12839,7 +12915,7 @@ __global__ void k_fa2_pack_q_fp8_d256(const float * __restrict__ q,
 // Per-64-key-tile FP8-E4M3 K/V pre-packer (Grid: (n_tiles_kv, n_head_kv, 2), Block: (32, 8)):
 // Single uniform scale per 64-key tile -> eliminates per-key Ks/Vs vector loads and p_max reductions inside FA2,
 // achieving 0 B register spills and L1-hot 4 KB tile scales at 32K context!
-template <bool KV_IS_Q8>
+template <bool KV_IS_Q8, bool V_IS_Q4 = false>
 __global__ void k_fa2_pack_kv_fp8_d256(const void * __restrict__ k_cache, const uint16_t * __restrict__ k_scales,
                                        const void * __restrict__ v_cache, const uint16_t * __restrict__ v_scales,
                                        uint8_t * __restrict__ k_fp8, float * __restrict__ k_sc_out,
@@ -12871,6 +12947,18 @@ __global__ void k_fa2_pack_kv_fp8_d256(const void * __restrict__ k_cache, const 
             f5 = dev_f16_bits_to_f32((uint16_t) (raw.z >> 16));
             f6 = dev_f16_bits_to_f32((uint16_t) (raw.w & 0xFFFFu));
             f7 = dev_f16_bits_to_f32((uint16_t) (raw.w >> 16));
+        } else if (V_IS_Q4 && is_v) {
+            const uint8_t *  base = (const uint8_t *) v_cache;
+            const uint32_t vw = ((const uint32_t *) (base + sr * 128))[lane];
+            const float sc = dev_f16_bits_to_f32(v_scales[sr * 8 + (lane >> 2)]);
+            f0 = (float) ((int) ((vw       ) & 0xFu) - 8) * sc;
+            f1 = (float) ((int) ((vw >>  4u) & 0xFu) - 8) * sc;
+            f2 = (float) ((int) ((vw >>  8u) & 0xFu) - 8) * sc;
+            f3 = (float) ((int) ((vw >> 12u) & 0xFu) - 8) * sc;
+            f4 = (float) ((int) ((vw >> 16u) & 0xFu) - 8) * sc;
+            f5 = (float) ((int) ((vw >> 20u) & 0xFu) - 8) * sc;
+            f6 = (float) ((int) ((vw >> 24u) & 0xFu) - 8) * sc;
+            f7 = (float) ((int) ((vw >> 28u) & 0xFu) - 8) * sc;
         } else {
             const int8_t *   base = (const int8_t *) (is_v ? v_cache : k_cache);
             const uint16_t * bsc  = is_v ? v_scales : k_scales;
@@ -20037,6 +20125,36 @@ __global__ void k_deq_rocmi4_to_fp8(const uint8_t * __restrict__ src, uint32_t *
 #endif
 }
 
+// Fast Q4_16_UNIQ (AMD_TILE16_SWIZ, 18 B/32 dual per-16 UE4M3) -> Row-Major OCP FP8-E4M3 (boosted by 0.25f -> ZERO overflow!)
+__global__ void k_deq_uniq4_16_to_fp8(const uint8_t * __restrict__ src, uint32_t * __restrict__ dst_fp8,
+                                      int64_t n_rows, int64_t n_cols) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int64_t n_blocks_k = n_cols / 32;
+    const int64_t k_u32 = n_cols / 4;
+    constexpr float W_FP8_BOOST = 0.25f;
+    const int64_t tile = blockIdx.y;
+    const int64_t bk   = blockIdx.x;
+    const int r = (int) threadIdx.x; // 0..15
+    const int w = (int) threadIdx.y; // 0..3
+    const int64_t row = tile * 16 + r;
+    if (row < n_rows) {
+        const uint8_t * tb = src + ((size_t) tile * (size_t) n_blocks_k + (size_t) bk) * (16 * 18);
+        const uint32_t q4 = ((const uint32_t *) tb)[w * 16 + r];
+        const uint16_t ev = ((const uint16_t *) (tb + 256))[r];
+        const float d0 = dev_ue4m3_to_f32((uint8_t) (ev & 0xFFu)) * W_FP8_BOOST;
+        const float d1 = dev_ue4m3_to_f32((uint8_t) (ev >> 8))    * W_FP8_BOOST;
+        const int2 v = dev_rocmi4_unpack_nibbles(q4);
+        uint32_t * dst = dst_fp8 + (size_t) row * (size_t) k_u32 + (size_t) bk * 8;
+        dst[w]     = dev_pack4_f32_to_fp8(
+            (float) ((v.x << 24) >> 24) * d0, (float) ((v.x << 16) >> 24) * d0,
+            (float) ((v.x <<  8) >> 24) * d0, (float) ( v.x        >> 24) * d0);
+        dst[w + 4] = dev_pack4_f32_to_fp8(
+            (float) ((v.y << 24) >> 24) * d1, (float) ((v.y << 16) >> 24) * d1,
+            (float) ((v.y <<  8) >> 24) * d1, (float) ( v.y        >> 24) * d1);
+    }
+#endif
+}
+
 // Wave 11J: Fast AMD_TILE16_SWIZ ROCmTrellis (Q1_5/Q2_T/Q3_T/Q4_T) -> Row-Major OCP FP8-E4M3!
 // 100% coalesced swizzled reads + 4 KB LDS transpose + 100% coalesced 256-B writes, 0 B spills!
 // Boosted by 8.0f -> full normal FP8-E4M3 mantissa across |w| in [0.00195..56.0], saturating safely at +-448!
@@ -24617,7 +24735,7 @@ bool linear_uses_fp8_perrow(const KernelContext & kctx, const DeviceTensor & W, 
     if (W.has_hadamard || kctx.batch_invariant || M <= 0) return false;
     const bool is_trellis = (W.type == TensorType::Q1_5_ROCMFPX || W.type == TensorType::Q2_T_ROCMFPX ||
                              W.type == TensorType::Q3_T_ROCMFPX || W.type == TensorType::Q4_T_ROCMFPX);
-    if (W.type == TensorType::Q4_0_ROCMI4) {
+    if (W.type == TensorType::Q4_0_ROCMI4 || W.type == TensorType::Q4_16_UNIQ) {
         if (n_tokens < 129 || K < 64 || (K % 64 != 0)) return false;
     } else if (is_trellis) {
         const int min_t = trellis_fp8_min_t();
@@ -24695,6 +24813,9 @@ void launch_linear(KernelContext & kctx,
         float sc_w = W.tensor_scale * 4.0f;
         if (W.type == TensorType::Q4_0_ROCMI4) {
             hipLaunchKernelGGL((k_deq_rocmi4_to_fp8<true>), dim3((uint32_t) (K / 32), (uint32_t) ((M + 15) / 16)), dim3(16, 4), 0, stream,
+                               (const uint8_t *) W.ptr, W_fp8, M, K);
+        } else if (W.type == TensorType::Q4_16_UNIQ) {
+            hipLaunchKernelGGL(k_deq_uniq4_16_to_fp8, dim3((uint32_t) (K / 32), (uint32_t) ((M + 15) / 16)), dim3(16, 4), 0, stream,
                                (const uint8_t *) W.ptr, W_fp8, M, K);
         } else {
             const dim3 g_tr((uint32_t) (K / 256), (uint32_t) ((M + 15) / 16));
@@ -27193,24 +27314,39 @@ void launch_rope_and_kv_store_q8(float * q, float * k, const float * v,
                                  int64_t max_seq, hipStream_t stream,
                                  const int32_t * d_pos,
                                  const float * q_norm_w, const float * k_norm_w, float norm_eps,
-                                 const float * qg_src) {
+                                 const float * qg_src, bool v_is_q4) {
     const double neg2_log2_over_dim = -2.0 * std::log2((double) freq_base) / (double) rope_dim;
     if (n_tokens >= 33 && d_pos == nullptr && rope_dim <= 512) {
-        hipLaunchKernelGGL((k_rope_kv_store_prefill<true>), dim3((uint32_t) n_tokens), dim3(128), 0, stream,
-                           q, k, v, (void *) k_q, k_s, (void *) v_q, v_s,
-                           n_tokens, pos_start, d_pos, n_head, n_head_kv,
-                           head_dim, rope_dim, neg2_log2_over_dim, max_seq,
-                           q_norm_w, k_norm_w, norm_eps, false, qg_src);
+        if (v_is_q4) {
+            hipLaunchKernelGGL((k_rope_kv_store_prefill<true, true>), dim3((uint32_t) n_tokens), dim3(128), 0, stream,
+                               q, k, v, (void *) k_q, k_s, (void *) v_q, v_s,
+                               n_tokens, pos_start, d_pos, n_head, n_head_kv,
+                               head_dim, rope_dim, neg2_log2_over_dim, max_seq,
+                               q_norm_w, k_norm_w, norm_eps, false, qg_src);
+        } else {
+            hipLaunchKernelGGL((k_rope_kv_store_prefill<true, false>), dim3((uint32_t) n_tokens), dim3(128), 0, stream,
+                               q, k, v, (void *) k_q, k_s, (void *) v_q, v_s,
+                               n_tokens, pos_start, d_pos, n_head, n_head_kv,
+                               head_dim, rope_dim, neg2_log2_over_dim, max_seq,
+                               q_norm_w, k_norm_w, norm_eps, false, qg_src);
+        }
         return;
     }
     dim3 grid((uint32_t) std::max(n_head, n_head_kv), (uint32_t) n_tokens);
-    hipLaunchKernelGGL(k_rope_and_kv_store_q8, grid, dim3(128), 0, stream,
-                       q, k, v, k_q, k_s, v_q, v_s, n_tokens, pos_start, d_pos,
-                       n_head, n_head_kv, head_dim, rope_dim, neg2_log2_over_dim, max_seq,
-                       q_norm_w, k_norm_w, norm_eps, qg_src);
+    if (v_is_q4) {
+        hipLaunchKernelGGL((k_rope_and_kv_store_q8<true>), grid, dim3(128), 0, stream,
+                           q, k, v, k_q, k_s, v_q, v_s, n_tokens, pos_start, d_pos,
+                           n_head, n_head_kv, head_dim, rope_dim, neg2_log2_over_dim, max_seq,
+                           q_norm_w, k_norm_w, norm_eps, qg_src);
+    } else {
+        hipLaunchKernelGGL((k_rope_and_kv_store_q8<false>), grid, dim3(128), 0, stream,
+                           q, k, v, k_q, k_s, v_q, v_s, n_tokens, pos_start, d_pos,
+                           n_head, n_head_kv, head_dim, rope_dim, neg2_log2_over_dim, max_seq,
+                           q_norm_w, k_norm_w, norm_eps, qg_src);
+    }
 }
 
-template <bool KV_IS_Q8>
+template <bool KV_IS_Q8, bool V_IS_Q4 = false>
 static void dispatch_fa2_wmma_d256(const float * q,
                                    const void * k_data, const uint16_t * k_scales,
                                    const void * v_data, const uint16_t * v_scales,
@@ -27255,7 +27391,7 @@ static void dispatch_fa2_wmma_d256(const float * q,
             float *   v_sc_ptr  = (float *) (((uint8_t *) k_sc_ptr) + sc_bytes_one);
             hipLaunchKernelGGL(k_fa2_pack_q_fp8_d256, dim3((uint32_t) n_head, (uint32_t) n_tokens), dim3(WAVE_SIZE), 0, stream,
                                q, q_fp8_ptr, q_sc_ptr, n_tokens, n_head, n_head_kv);
-            hipLaunchKernelGGL((k_fa2_pack_kv_fp8_d256<KV_IS_Q8>),
+            hipLaunchKernelGGL((k_fa2_pack_kv_fp8_d256<KV_IS_Q8, V_IS_Q4>),
                                dim3((uint32_t) n_tiles_kv, (uint32_t) n_head_kv, 2u), dim3(WAVE_SIZE, 8), 0, stream,
                                k_data, k_scales, v_data, v_scales, k_fp8_ptr, k_sc_ptr, v_fp8_ptr, v_sc_ptr,
                                kv_len_cur, max_seq, n_tiles_kv);
@@ -27294,11 +27430,11 @@ static void dispatch_fa2_wmma_d256(const float * q,
                                out, (int) pos_start, (int) n_tokens, (int) n_head, (int) kv_len_cur, scale,
                                n_splits, sm, sl, so, attn_gate, (int) gate_head_stride);
         } else if (pack_q) {
-            hipLaunchKernelGGL((k_fa2_wmma_f16_d256<G, true, KV_IS_Q8>), grid, blk, 0, stream,
+            hipLaunchKernelGGL((k_fa2_wmma_f16_d256<G, true, KV_IS_Q8, V_IS_Q4>), grid, blk, 0, stream,
                                q_in, k_data, k_scales, v_data, v_scales, out, pos_start, n_tokens, n_head, max_seq, scale,
                                n_splits, sm, sl, so, attn_gate, gate_head_stride);
         } else {
-            hipLaunchKernelGGL((k_fa2_wmma_f16_d256<G, false, KV_IS_Q8>), grid, blk, 0, stream,
+            hipLaunchKernelGGL((k_fa2_wmma_f16_d256<G, false, KV_IS_Q8, V_IS_Q4>), grid, blk, 0, stream,
                                q_in, k_data, k_scales, v_data, v_scales, out, pos_start, n_tokens, n_head, max_seq, scale,
                                n_splits, sm, sl, so, attn_gate, gate_head_stride);
         }
@@ -27326,7 +27462,7 @@ static void dispatch_fa2_wmma_d256(const float * q,
     }
 }
 
-template <bool KV_IS_Q8>
+template <bool KV_IS_Q8, bool V_IS_Q4 = false>
 static void dispatch_gqa_splitkv_d256(const float * q,
                                       const void * k_data, const uint16_t * k_scales,
                                       const void * v_data, const uint16_t * v_scales,
@@ -27355,7 +27491,7 @@ static void dispatch_gqa_splitkv_d256(const float * q,
                 constexpr int TB = decltype(tb_tag)::value;
                 dim3 grid((uint32_t) n_head_kv, (uint32_t) ((n_tokens + TB - 1) / TB), (uint32_t) NS);
                 dim3 blk(WAVE_SIZE, N_WARPS);
-                hipLaunchKernelGGL((k_flash_attention_gqa_splitkv_t<G, TB, KV_IS_Q8>), grid, blk, 0, stream,
+                hipLaunchKernelGGL((k_flash_attention_gqa_splitkv_t<G, TB, KV_IS_Q8, V_IS_Q4>), grid, blk, 0, stream,
                                    q, k_data, k_scales, v_data, v_scales,
                                    kctx->fa_split_m, kctx->fa_split_l, kctx->fa_split_o,
                                    n_tokens, pos_start, d_pos, n_head, max_seq, scale, NS);
@@ -27592,43 +27728,67 @@ void launch_flash_attention_q8(const float * q,
                                int64_t max_seq, float scale, hipStream_t stream,
                                const int32_t * d_pos, KernelContext * kctx,
                                const float * attn_gate, int64_t gate_head_stride,
-                               bool quant_out_q8, bool * out_q8_ready, bool * out_gate_applied) {
+                               bool quant_out_q8, bool * out_q8_ready, bool * out_gate_applied,
+                               bool v_is_q4) {
     if (out_q8_ready) *out_q8_ready = false;
     if (out_gate_applied) *out_gate_applied = false;
     const int64_t gqa = n_head / n_head_kv;
     if (kctx != nullptr && kctx->is_gfx12 && !(kctx->batch_invariant && n_tokens <= 64) &&
         n_tokens >= 17 && d_pos == nullptr && head_dim == 256 &&
         (gqa == 16 || gqa == 12 || gqa == 8 || gqa == 6 || gqa == 4 || gqa == 2 || gqa == 1)) {
-        dispatch_fa2_wmma_d256<true>(q, k_q, k_s, v_q, v_s, out,
-                                     n_tokens, pos_start, n_head, n_head_kv, gqa, max_seq, scale, stream, kctx,
-                                     attn_gate, gate_head_stride);
+        if (v_is_q4) {
+            dispatch_fa2_wmma_d256<true, true>(q, k_q, k_s, v_q, v_s, out,
+                                               n_tokens, pos_start, n_head, n_head_kv, gqa, max_seq, scale, stream, kctx,
+                                               attn_gate, gate_head_stride);
+        } else {
+            dispatch_fa2_wmma_d256<true, false>(q, k_q, k_s, v_q, v_s, out,
+                                                n_tokens, pos_start, n_head, n_head_kv, gqa, max_seq, scale, stream, kctx,
+                                                attn_gate, gate_head_stride);
+        }
         if (out_gate_applied) *out_gate_applied = (attn_gate != nullptr);
         return;
     }
     if (kctx != nullptr && kctx->fa_split_o != nullptr && n_tokens <= (kctx->batch_invariant ? 64 : 32) &&
         head_dim == 256 && (gqa == 16 || gqa == 12 || gqa == 8 || gqa == 6 || gqa == 4) && n_head <= 64) {
-        dispatch_gqa_splitkv_d256<true>(q, k_q, k_s, v_q, v_s, out,
-                                        n_tokens, pos_start, n_head, n_head_kv, gqa, max_seq, scale, stream, d_pos, kctx,
-                                        attn_gate, gate_head_stride, quant_out_q8);
+        if (v_is_q4) {
+            dispatch_gqa_splitkv_d256<true, true>(q, k_q, k_s, v_q, v_s, out,
+                                                  n_tokens, pos_start, n_head, n_head_kv, gqa, max_seq, scale, stream, d_pos, kctx,
+                                                  attn_gate, gate_head_stride, quant_out_q8);
+        } else {
+            dispatch_gqa_splitkv_d256<true, false>(q, k_q, k_s, v_q, v_s, out,
+                                                   n_tokens, pos_start, n_head, n_head_kv, gqa, max_seq, scale, stream, d_pos, kctx,
+                                                   attn_gate, gate_head_stride, quant_out_q8);
+        }
         if (out_q8_ready) *out_q8_ready = quant_out_q8;
         if (out_gate_applied) *out_gate_applied = (attn_gate != nullptr);
         return;
     }
-    // RDNA4 small-T fallback with Q8_0 KV
+    // RDNA4 small-T fallback with Q8_0 / K8V4 KV
     if (kctx != nullptr && kctx->is_gfx12 &&
         d_pos == nullptr && head_dim == 256 &&
         (gqa == 16 || gqa == 12 || gqa == 8 || gqa == 6 || gqa == 4 || gqa == 2 || gqa == 1)) {
-        dispatch_fa2_wmma_d256<true>(q, k_q, k_s, v_q, v_s, out,
-                                     n_tokens, pos_start, n_head, n_head_kv, gqa, max_seq, scale, stream, kctx,
-                                     attn_gate, gate_head_stride);
+        if (v_is_q4) {
+            dispatch_fa2_wmma_d256<true, true>(q, k_q, k_s, v_q, v_s, out,
+                                               n_tokens, pos_start, n_head, n_head_kv, gqa, max_seq, scale, stream, kctx,
+                                               attn_gate, gate_head_stride);
+        } else {
+            dispatch_fa2_wmma_d256<true, false>(q, k_q, k_s, v_q, v_s, out,
+                                                n_tokens, pos_start, n_head, n_head_kv, gqa, max_seq, scale, stream, kctx,
+                                                attn_gate, gate_head_stride);
+        }
         if (out_gate_applied) *out_gate_applied = (attn_gate != nullptr);
         return;
     }
     // Portable Wave32 fallback (RDNA2/RDNA3/Strix/Halo/Gorgon and arbitrary head_dim)
     dim3 grid((uint32_t) n_head, (uint32_t) n_tokens);
     dim3 blk(WAVE_SIZE, 8);
-    hipLaunchKernelGGL(k_flash_attention_q8_fallback, grid, blk, 0, stream,
-                       q, k_q, k_s, v_q, v_s, out, pos_start, d_pos, n_head, n_head_kv, head_dim, max_seq, scale);
+    if (v_is_q4) {
+        hipLaunchKernelGGL((k_flash_attention_q8_fallback<true>), grid, blk, 0, stream,
+                           q, k_q, k_s, v_q, v_s, out, pos_start, d_pos, n_head, n_head_kv, head_dim, max_seq, scale);
+    } else {
+        hipLaunchKernelGGL((k_flash_attention_q8_fallback<false>), grid, blk, 0, stream,
+                           q, k_q, k_s, v_q, v_s, out, pos_start, d_pos, n_head, n_head_kv, head_dim, max_seq, scale);
+    }
 }
 
 void launch_ssm_conv1d_silu(const float * qkv_mixed, const float * conv_w,

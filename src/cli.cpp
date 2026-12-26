@@ -124,7 +124,8 @@ void print_usage() {
         "  --parallel <tp|pp|dp|N> Multi-GPU mode (tp/pp/dp) OR integer N (2..128) for concurrent batching slots\n"
         "  --dp                  Enable Multi-GPU Data Parallelism (1 full replica per GPU, ZERO PCIe AllReduce)\n"
         "  --parallel-slots <N>  Number of concurrent continuous-batching slots (1..128, default 1)\n"
-        "  --kv-type <f16|q8_0>  KV cache dtype (alias: --kv-cache; auto Q8_0 for >=16 parallel slots)\n"
+        "  --kv-type <f16|q8_0|k8v4> KV cache dtype (alias: --kv-cache; k8v4=Q8 K + Q4 V for 2.46x context)\n"
+        "  --kv-cache-dir <dir>  Optional NVMe directory for persistent agent session checkpoints (or ROCMFPX_CKPT_DIR)\n"
         "  --kv-pool-mb <N>      Optional cap on paged KV pool size in MiB (0 = auto-size from VRAM)\n"
         "  --tp-split <r0,r1|auto> Asymmetric TP MoE split ratio (default auto on uneven VRAM)\n"
         "  --usb4 <spec>         Dual-USB4 2-node TP: auto (/dev/tbstream*), /dev/tbstream0,..., tcp[:N], or ip0:p0,ip1:p1\n"
@@ -275,7 +276,10 @@ int main(int argc, char ** argv) {
         }
         else if ((a == "--kv-type" || a == "--kv-cache") && need(1)) {
             std::string kt = argv[++i];
-            if (kt == "q8_0" || kt == "q8" || kt == "int8") {
+            if (kt == "k8v4" || kt == "q8q4" || kt == "k8_v4") {
+                opts.kv_type = rocmfpx::KvCacheType::K8V4;
+                opts.kv_type_auto = false;
+            } else if (kt == "q8_0" || kt == "q8" || kt == "int8") {
                 opts.kv_type = rocmfpx::KvCacheType::Q8_0;
                 opts.kv_type_auto = false;
             } else if (kt == "f16" || kt == "fp16") {
@@ -285,6 +289,7 @@ int main(int argc, char ** argv) {
                 opts.kv_type_auto = true;
             }
         }
+        else if (a == "--kv-cache-dir" && need(1))    opts.kv_cache_dir = argv[++i];
         else if (a == "--batch" && need(1))           { opts.max_batch_tokens = std::atoi(argv[++i]); batch_explicit = true; }
         else if (a == "--exact-prefill")              opts.exact_prefill = true;
         else if (a == "--no-exact-prefill")           opts.exact_prefill = false;
@@ -405,7 +410,7 @@ int main(int argc, char ** argv) {
                 ms.tp_moe_split_desc.c_str(),
                 ms.preswizzled_tensors,
                 engine.has_dflash2() ? "DFlash2" : (engine.has_mtp() ? "MTP" : "OFF"),
-                engine.options().kv_type == rocmfpx::KvCacheType::Q8_0 ? "Q8_0" : "F16",
+                engine.options().kv_type == rocmfpx::KvCacheType::K8V4 ? "K8V4" : (engine.options().kv_type == rocmfpx::KvCacheType::Q8_0 ? "Q8_0" : "F16"),
                 engine.max_seq_len(), cfg.n_ctx_train,
                 ms.host_pinned_bytes / 1048576.0,
                 ms.ssd_backed_bytes / 1048576.0);

@@ -278,7 +278,8 @@ void launch_rope_and_kv_store_q8(float * q, float * k, const float * v,
                                  const float * q_norm_w = nullptr,
                                  const float * k_norm_w = nullptr,
                                  float norm_eps = 1e-6f,
-                                 const float * qg_src = nullptr);
+                                 const float * qg_src = nullptr,
+                                 bool v_is_q4 = false);
 
 // 12. FlashAttention-2 (Fused FP16-WMMA prefill + Batched-T Split-KV decode/spec-verify; FP16 & Q8_0 KV).
 void launch_flash_attention(const float * q, const uint16_t * k_cache, const uint16_t * v_cache,
@@ -304,7 +305,8 @@ void launch_flash_attention_q8(const float * q,
                                int64_t gate_head_stride = 0,
                                bool quant_out_q8 = false,
                                bool * out_q8_ready = nullptr,
-                               bool * out_gate_applied = nullptr);
+                               bool * out_gate_applied = nullptr,
+                               bool v_is_q4 = false);
 
 // 13. Gated DeltaNet (GDN) kernels for Qwen3.5 / Qwen3.8 / Qwen4:
 //     - Causal depthwise Conv1D (d_conv=4) + SiLU + rolling conv state update (+ optional step-history snapshots!)

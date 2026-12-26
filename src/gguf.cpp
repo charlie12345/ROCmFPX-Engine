@@ -802,6 +802,49 @@ void GgufFile::close() {
     tensor_index_.clear();
 }
 
+size_t GgufFile::release_os_pagecache(int exclude_shard_idx, uint64_t exclude_off, size_t exclude_len) const {
+    size_t freed_bytes = 0;
+#ifndef _WIN32
+    if (std::getenv("ROCMFPX_KEEP_PAGECACHE") != nullptr) return 0;
+    const size_t ps = 4096;
+    auto drop_range = [&](const auto & s, size_t lo, size_t hi) {
+        if (hi > s.file_size) hi = s.file_size;
+        const size_t a_lo = (lo == 0) ? 0 : ((lo + ps - 1) & ~(ps - 1));
+        const size_t a_hi = (hi >= s.file_size) ? s.file_size : (hi & ~(ps - 1));
+        if (a_hi <= a_lo) return;
+        const size_t len = a_hi - a_lo;
+        int rc_m = 0, rc_f = 0;
+        // Clear mmap PTEs first so Linux posix_fadvise(POSIX_FADV_DONTNEED) can immediately evict pages!
+        if (s.mmap_base && a_lo < s.map_len) {
+            const size_t mlen = std::min(len, s.map_len - a_lo);
+            if (mlen > 0) rc_m = madvise(static_cast<uint8_t *>(s.mmap_base) + a_lo, mlen, MADV_DONTNEED);
+        }
+        if (s.fd >= 0) {
+            rc_f = posix_fadvise(s.fd, static_cast<off_t>(a_lo), static_cast<off_t>(len), POSIX_FADV_DONTNEED);
+        }
+        if (rc_m != 0 || rc_f != 0) {
+            std::fprintf(stderr, "rocmfpx[mem]: page-cache advise %s range=[%zu..%zu) madvise=%d fadvise=%d\n",
+                         s.path.c_str(), a_lo, a_hi, rc_m, rc_f);
+        }
+        freed_bytes += len;
+    };
+    for (size_t i = 0; i < shards_.size(); ++i) {
+        const auto & s = shards_[i];
+        if ((int) i == exclude_shard_idx) {
+            if (exclude_len == 0) continue;
+            if (exclude_off > 0) drop_range(s, 0, (size_t) exclude_off);
+            const size_t tail_off = (size_t) exclude_off + exclude_len;
+            if (tail_off < s.file_size) drop_range(s, tail_off, s.file_size);
+        } else {
+            drop_range(s, 0, s.file_size);
+        }
+    }
+#else
+    (void) exclude_shard_idx; (void) exclude_off; (void) exclude_len;
+#endif
+    return freed_bytes;
+}
+
 static bool has_suffix(const std::string & s, const std::string & suf) {
     return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
 }
