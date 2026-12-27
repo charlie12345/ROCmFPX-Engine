@@ -1,4 +1,5 @@
 #include "rocmfpx/kernels_ggml.hpp"
+#include "rocmfpx/rdna4_asm.hpp"
 #include "rocmfpx/types.hpp"
 
 #include <hip/hip_fp16.h>
@@ -37,11 +38,7 @@ __device__ __forceinline__ float qg_fp16_to_f32(uint16_t h) {
 __device__ __constant__ uint64_t c_qg_e8_tbl[256] = ROCME8_TABLE_U64_INIT;
 
 __device__ __forceinline__ float qg_ue4m3_to_f32(uint8_t x) {
-    const uint32_t u = x < 0x7Fu ? (uint32_t) x : 0u;
-    const bool sub = (u < 8u);
-    const uint32_t bits = (u << 20) + ((sub ? 120u : 119u) << 23);
-    const float f = __uint_as_float(bits);
-    return sub ? (f - (1.0f / 128.0f)) : f;
+    return dev_ue4m3_to_f32_rdna4(x);
 }
 
 __device__ __forceinline__ uint8_t qg_encode_ue4m3(float x) {

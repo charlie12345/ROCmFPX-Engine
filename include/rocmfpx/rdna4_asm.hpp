@@ -34,9 +34,13 @@ __device__ __forceinline__ int dev_readfirstlane_i32(int v) {
 __device__ __forceinline__ float dev_ue4m3_to_f32_x2_rdna4(uint8_t x) {
 #if ROCMFPX_RDNA4_ASM
     const uint32_t u = (x < 0x7Fu) ? (uint32_t) x : 0u;
+#if defined(__has_builtin) && __has_builtin(__builtin_amdgcn_cvt_f32_fp8)
+    return __builtin_amdgcn_cvt_f32_fp8(u, 0);
+#else
     float f;
     asm("v_cvt_f32_fp8 %0, %1" : "=v"(f) : "v"(u));
     return f;
+#endif
 #else
     const uint32_t u = x < 0x7Fu ? (uint32_t) x : 0u;
     const bool sub = u < 8u;

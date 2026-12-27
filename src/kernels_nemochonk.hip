@@ -1,5 +1,6 @@
 #include "rocmfpx/kernels_nemochonk.hpp"
 #include "rocmfpx/ggml_codebooks.hpp"
+#include "rocmfpx/rdna4_asm.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -45,11 +46,7 @@ __device__ __forceinline__ float nc_e8m0_half_to_f32(uint8_t e) {
 }
 
 __device__ __forceinline__ float nc_ue4m3_to_f32(uint8_t x) {
-    const uint32_t u = x < 0x7Fu ? (uint32_t) x : 0u;
-    const bool sub = u < 8u;
-    const uint32_t bits = (u << 20) + ((sub ? 120u : 119u) << 23);
-    const float f = __uint_as_float(bits);
-    return sub ? (f - (1.0f / 128.0f)) : f;
+    return dev_ue4m3_to_f32_rdna4(x);
 }
 
 __device__ __constant__ uint64_t k_nc_rocme8_tbl[256] = ROCME8_TABLE_U64_INIT;
