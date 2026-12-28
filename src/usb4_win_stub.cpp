@@ -134,6 +134,14 @@ bool Usb4Channel::all_reduce_sum(void *, size_t, Usb4Dtype, bool, hipStream_t) {
     return false;
 }
 
+bool Usb4Channel::all_reduce_sum_begin(void *, size_t, Usb4Dtype, bool, hipStream_t) {
+    return false;
+}
+
+bool Usb4Channel::all_reduce_sum_finish(void *, size_t, Usb4Dtype, bool, hipStream_t) {
+    return false;
+}
+
 bool Usb4Channel::swap_bytes(const void *, void *, size_t, hipStream_t) {
     return false;
 }

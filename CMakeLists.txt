@@ -5,8 +5,17 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_HIP_STANDARD 20)
 set(CMAKE_HIP_STANDARD_REQUIRED ON)
-set(CMAKE_BUILD_RPATH "/opt/rocm/lib")
-set(CMAKE_INSTALL_RPATH "/opt/rocm/lib")
+if(NOT DEFINED ROCM_PATH)
+    if(DEFINED ENV{ROCM_PATH} AND NOT "$ENV{ROCM_PATH}" STREQUAL "")
+        set(ROCM_PATH "$ENV{ROCM_PATH}")
+    else()
+        set(ROCM_PATH "/opt/rocm")
+    endif()
+endif()
+message(STATUS "ROCmFPX Engine: ROCM_PATH = ${ROCM_PATH}")
+
+set(CMAKE_BUILD_RPATH "${ROCM_PATH}/lib")
+set(CMAKE_INSTALL_RPATH "${ROCM_PATH}/lib")
 
 option(ROCMFPX_ALL_ARCHES
     "Build multi-arch HIP fat binary covering RDNA2, RDNA3, Strix/Halo/Gorgon (RDNA3.5), and RDNA4"
@@ -22,13 +31,13 @@ if(NOT DEFINED CMAKE_HIP_ARCHITECTURES)
 endif()
 message(STATUS "ROCmFPX Engine: Target HIP architectures = ${CMAKE_HIP_ARCHITECTURES}")
 
-list(APPEND CMAKE_PREFIX_PATH "/opt/rocm" "/opt/rocm/lib/cmake")
+list(APPEND CMAKE_PREFIX_PATH "${ROCM_PATH}" "${ROCM_PATH}/lib/cmake")
 
 find_package(hip REQUIRED)
 find_package(rocblas REQUIRED)
 
-find_path(RCCL_INCLUDE_DIR NAMES rccl/rccl.h nccl.h PATHS /opt/rocm/include)
-find_library(RCCL_LIBRARY NAMES rccl PATHS /opt/rocm/lib)
+find_path(RCCL_INCLUDE_DIR NAMES rccl/rccl.h nccl.h PATHS "${ROCM_PATH}/include")
+find_library(RCCL_LIBRARY NAMES rccl PATHS "${ROCM_PATH}/lib")
 
 if(RCCL_INCLUDE_DIR AND RCCL_LIBRARY)
     message(STATUS "ROCmFPX Engine: RCCL enabled (${RCCL_LIBRARY})")
@@ -47,11 +56,13 @@ set(ROCMFPX_CORE_SOURCES
     src/kernels_ggml.hip
     src/kernels_ds41.hip
     src/kernels_nemochonk.hip
+    src/kernels_ling33.hip
     src/speculative.cpp
     src/think_guard.cpp
     src/engine.cpp
     src/engine_ds41.cpp
     src/engine_nemochonk.cpp
+    src/engine_ling33.cpp
     src/server.cpp
 )
 if(WIN32)
@@ -64,20 +75,30 @@ endif()
 
 add_library(rocmfpx_core STATIC ${ROCMFPX_CORE_SOURCES})
 
-set_source_files_properties(src/kernels.hip src/kernels_ggml.hip src/kernels_ds41.hip src/kernels_nemochonk.hip PROPERTIES LANGUAGE HIP)
+set_source_files_properties(src/kernels.hip src/kernels_ggml.hip src/kernels_ds41.hip src/kernels_nemochonk.hip src/kernels_ling33.hip PROPERTIES LANGUAGE HIP)
 
-target_include_directories(rocmfpx_core PUBLIC
+if(NOT WIN32 AND EXISTS "${ROCM_PATH}/include/hip")
+    file(CREATE_LINK "${ROCM_PATH}/include/hip" "${CMAKE_CURRENT_BINARY_DIR}/hip" SYMBOLIC)
+    if(EXISTS "${ROCM_PATH}/include/rocblas")
+        file(CREATE_LINK "${ROCM_PATH}/include/rocblas" "${CMAKE_CURRENT_BINARY_DIR}/rocblas" SYMBOLIC)
+    endif()
+    if(EXISTS "${ROCM_PATH}/include/rccl")
+        file(CREATE_LINK "${ROCM_PATH}/include/rccl" "${CMAKE_CURRENT_BINARY_DIR}/rccl" SYMBOLIC)
+    endif()
+endif()
+
+target_include_directories(rocmfpx_core BEFORE PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_BINARY_DIR}
-    /opt/rocm/include
+    "${ROCM_PATH}/include"
 )
 
 option(ROCMFPX_RDNA4_ASM_HSACO
     "Assemble and embed hand-crafted RDNA4 (gfx1201) AMDGPU ISA kernels (src/kernels_rdna4_asm.s)"
     ON)
 if(ROCMFPX_RDNA4_ASM_HSACO AND NOT WIN32 AND CMAKE_HIP_ARCHITECTURES MATCHES "gfx1201")
-    find_program(ROCMFPX_ASM_CLANG NAMES clang PATHS /opt/rocm/lib/llvm/bin /opt/rocm/llvm/bin)
-    find_program(ROCMFPX_ASM_LLD   NAMES ld.lld PATHS /opt/rocm/lib/llvm/bin /opt/rocm/llvm/bin)
+    find_program(ROCMFPX_ASM_CLANG NAMES clang PATHS "${ROCM_PATH}/lib/llvm/bin" "${ROCM_PATH}/llvm/bin")
+    find_program(ROCMFPX_ASM_LLD   NAMES ld.lld PATHS "${ROCM_PATH}/lib/llvm/bin" "${ROCM_PATH}/llvm/bin")
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(ROCMFPX_ASM_CLANG AND ROCMFPX_ASM_LLD AND Python3_Interpreter_FOUND)
         set(RDNA4_ASM_OBJ   "${CMAKE_CURRENT_BINARY_DIR}/rdna4_asm.o")
@@ -122,8 +143,8 @@ target_compile_definitions(rocmfpx_core PUBLIC
 )
 
 target_compile_options(rocmfpx_core PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -Wno-unused-parameter -march=native>
-    $<$<COMPILE_LANGUAGE:HIP>:-O3 -ffast-math -Wno-unused-parameter>
+    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -Wno-unused-parameter -march=native -I${ROCM_PATH}/include>
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 -ffast-math -Wno-unused-parameter --rocm-path=${ROCM_PATH} -I${ROCM_PATH}/include>
 )
 
 target_link_libraries(rocmfpx_core PUBLIC
@@ -150,8 +171,8 @@ target_link_libraries(rocmfpx-engine PRIVATE rocmfpx_core)
 add_executable(rocmfpx-quantize src/quantize.cpp src/quantize_gpu.hip)
 set_source_files_properties(src/quantize_gpu.hip PROPERTIES LANGUAGE HIP)
 target_compile_options(rocmfpx-quantize PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -Wno-unused-parameter -march=native>
-    $<$<COMPILE_LANGUAGE:HIP>:-O3 -ffast-math -Wno-unused-parameter>
+    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -Wno-unused-parameter -march=native -I${ROCM_PATH}/include>
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 -ffast-math -Wno-unused-parameter --rocm-path=${ROCM_PATH} -I${ROCM_PATH}/include>
 )
 target_link_libraries(rocmfpx-quantize PRIVATE rocmfpx_core)
 if(NOT WIN32)

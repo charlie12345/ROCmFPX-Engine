@@ -244,6 +244,16 @@ bool CommGroup::all_reduce_sum(const std::vector<void *> & bufs,
 #endif
 }
 
+bool CommGroup::all_reduce_sum_begin(void * buf, size_t count, CommDtype dtype, hipStream_t stream) const {
+    if (!is_usb4_dist_ || world_size_ <= 1 || count == 0) return false;
+    return usb4_.all_reduce_sum_begin(buf, count, to_usb4_dtype(dtype), usb4_bf16_wire_, stream);
+}
+
+bool CommGroup::all_reduce_sum_finish(void * buf, size_t count, CommDtype dtype, hipStream_t stream) const {
+    if (!is_usb4_dist_ || world_size_ <= 1 || count == 0) return false;
+    return usb4_.all_reduce_sum_finish(buf, count, to_usb4_dtype(dtype), usb4_bf16_wire_, stream);
+}
+
 bool CommGroup::reduce_scatter_sum(const std::vector<const void *> & send_bufs,
                                    const std::vector<void *> & recv_bufs,
                                    size_t recv_count,

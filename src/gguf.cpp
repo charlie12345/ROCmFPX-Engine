@@ -255,7 +255,9 @@ std::vector<int32_t> SimpleTokenizer::encode(const std::string & text, bool add_
             const std::string & s = id_to_token[id];
             if (s.size() < 2) continue;
             if (s.find("reserved") != std::string::npos || s.find("unused") != std::string::npos ||
-                s.find("extra_id") != std::string::npos || s.rfind("<SPECIAL_", 0) == 0) continue;
+                s.find("extra_id") != std::string::npos || s.rfind("<SPECIAL_", 0) == 0 ||
+                s.find("place_holder") != std::string::npos ||
+                s.find("place\xe2\x96\x81" "holder") != std::string::npos) continue;
             if (added_sp.insert((int32_t) id).second) {
                 specials.emplace_back(s, (int32_t) id);
             }
@@ -1596,7 +1598,21 @@ static bool load_hf_tokenizer_json(const std::string & dir, ModelConfig & cfg, S
                     special.resize((size_t) id + 1, 0);
                 }
                 vocab[(size_t) id] = content;
-                if (is_sp) special[(size_t) id] = 1;
+                const bool is_placeholder =
+                    content.find("place_holder") != std::string::npos ||
+                    content.find("place\xe2\x96\x81" "holder") != std::string::npos ||
+                    content.find("reserved") != std::string::npos ||
+                    content.find("unused") != std::string::npos ||
+                    content.find("extra_id") != std::string::npos;
+                const bool is_added_ctrl =
+                    !is_placeholder && content.size() >= 3 &&
+                    ((content.front() == '<' && content.back() == '>') ||
+                     (content.front() == '[' && content.back() == ']') ||
+                     (content.size() >= 6 &&
+                      content.compare(0, 3, "\xef\xbd\x9c") == 0 &&
+                      content.compare(content.size() - 3, 3, "\xef\xbd\x9c") == 0) ||
+                     content == "<dsml:" || content == "</dsml:");
+                if ((is_sp && !is_placeholder) || is_added_ctrl) special[(size_t) id] = 1;
             }
         }
     }
@@ -1836,6 +1852,86 @@ bool parse_hf_config_json_str(const std::string & raw, ModelConfig & cfg) {
             }
         }
     }
+    if (cfg.architecture == "bailing_hybrid" || cfg.architecture == "bailing_moe_v3_vl" ||
+        cfg.architecture == "ling33") {
+        cfg.architecture       = "ling33";
+        cfg.is_ling33          = true;
+        cfg.n_layer            = (uint32_t) j.int_or("num_hidden_layers", 72);
+        cfg.n_layer_all        = cfg.n_layer;
+        cfg.n_embd             = (uint32_t) j.int_or("hidden_size", 4096);
+        cfg.n_vocab            = (uint32_t) j.int_or("vocab_size", 157184);
+        cfg.n_head             = (uint32_t) j.int_or("num_attention_heads", 64);
+        cfg.n_head_kv          = (uint32_t) j.int_or("num_key_value_heads", 64);
+        cfg.head_dim_k         = (uint32_t) j.int_or("head_dim", 128);
+        cfg.head_dim_v         = cfg.head_dim_k;
+        cfg.rope_dim           = (uint32_t) j.int_or("qk_rope_head_dim", 64);
+        cfg.rope_freq_base     = (float)    j.num_or("rope_theta", 20000000.0);
+        cfg.rope_interleaved   = true;
+        cfg.rms_eps            = (float)    j.num_or("rms_norm_eps", 1e-6);
+        cfg.n_ctx_train        = (uint32_t) j.int_or("max_position_embeddings", 1048576);
+        cfg.n_expert           = (uint32_t) j.int_or("num_experts", 512);
+        cfg.n_expert_used      = (uint32_t) j.int_or("num_experts_per_tok", 8);
+        cfg.moe_n_group        = (uint32_t) j.int_or("n_group", 8);
+        cfg.moe_topk_group     = (uint32_t) j.int_or("topk_group", 4);
+        cfg.moe_routed_scale   = (float)    j.num_or("routed_scaling_factor", 2.5);
+        cfg.moe_use_sigmoid    = true;
+        cfg.moe_norm_topk_prob = true;
+        cfg.first_k_dense_replace = (uint32_t) j.int_or("first_k_dense_replace", 4);
+        if (cfg.eos_token_id < 0) cfg.eos_token_id = 156895;
+        bool has_pad_eos = (cfg.eos_token_id == 156892);
+        for (int32_t e : cfg.extra_eos_token_ids) if (e == 156892) has_pad_eos = true;
+        if (!has_pad_eos) cfg.extra_eos_token_ids.push_back(156892);
+    }
+    if (cfg.architecture == "deepseek_v41" || cfg.architecture == "deepseek_v41_text") {
+        cfg.architecture             = "deepseek41";
+        cfg.is_deepseek41            = true;
+        cfg.rope_dim                 = (uint32_t) j.int_or("qk_rope_head_dim", 64);
+        cfg.rope_interleaved         = true;
+        cfg.learnable_sink           = true;
+        cfg.moe_use_sqrtsoftplus     = true;
+        cfg.moe_use_sigmoid          = false;
+        cfg.o_groups                 = (uint32_t) j.int_or("o_groups", 8);
+        cfg.o_lora_rank              = (uint32_t) j.int_or("o_lora_rank", 1024);
+        cfg.compress_rope_freq_base  = (float) j.num_or("compress_rope_theta", 160000.0);
+        cfg.compress_ratios.clear();
+        if (const Json * cr = j.get("compress_ratios"); cr && cr->is_arr()) {
+            for (const auto & el : cr->arr) if (el.is_num()) cfg.compress_ratios.push_back((uint32_t) el.ival);
+        }
+        cfg.kv_source_layers.clear();
+        if (const Json * kv = j.get("kv_source_layer_ids"); kv && kv->is_arr()) {
+            for (const auto & el : kv->arr) if (el.is_num()) cfg.kv_source_layers.push_back((uint32_t) el.ival);
+        }
+        cfg.index_source_layers.clear();
+        if (const Json * ix = j.get("index_source_layer_ids"); ix && ix->is_arr()) {
+            for (const auto & el : ix->arr) if (el.is_num()) cfg.index_source_layers.push_back((uint32_t) el.ival);
+        }
+        cfg.index_n_heads            = (uint32_t) j.int_or("index_n_heads", 32);
+        cfg.index_head_dim           = (uint32_t) j.int_or("index_head_dim", 128);
+        cfg.index_topk               = (uint32_t) j.int_or("index_topk", 512);
+        cfg.candidate_source_layer   = (int32_t) j.int_or("candidate_source_layer_id", -1);
+        cfg.candidate_topk_blocks    = (uint32_t) j.int_or("candidate_topk_blocks", 2048);
+        cfg.candidate_block_size     = (uint32_t) j.int_or("candidate_block_size", 8);
+        cfg.hc_count                 = (uint32_t) j.int_or("hc_mult", 4);
+        cfg.hc_sinkhorn_iters        = (uint32_t) j.int_or("hc_sinkhorn_iters", 20);
+        cfg.hc_eps                   = (float) j.num_or("hc_eps", 1e-6);
+        cfg.ple_layers.clear();
+        if (const Json * el = j.get("engram_layer_ids"); el && el->is_arr()) {
+            for (const auto & x : el->arr) if (x.is_num()) cfg.ple_layers.push_back((int32_t) x.ival);
+        }
+        if (!cfg.ple_layers.empty()) cfg.ple_layer = cfg.ple_layers[0];
+        cfg.ple_ngram_size           = (uint32_t) j.int_or("engram_max_ngram_size", 4);
+        cfg.ple_heads_per_ngram      = (uint32_t) j.int_or("engram_n_heads", 8);
+        cfg.ple_n_heads              = (cfg.ple_ngram_size >= 2) ? (cfg.ple_ngram_size - 1) * cfg.ple_heads_per_ngram : 0;
+        cfg.ple_head_dim             = (uint32_t) j.int_or("engram_head_dim", 256);
+        cfg.engram_pad_token_id      = (int32_t) j.int_or("engram_pad_token_id", 2);
+        cfg.dspark_block_size        = (uint32_t) j.int_or("dspark_block_size", 5);
+        cfg.dspark_noise_token_id    = (int32_t) j.int_or("dspark_noise_token_id", 128799);
+        cfg.dspark_has_conf_head     = true;
+        cfg.dspark_target_layers.clear();
+        if (const Json * tl = j.get("dspark_target_layer_ids"); tl && tl->is_arr()) {
+            for (const auto & x : tl->arr) if (x.is_num()) cfg.dspark_target_layers.push_back((int32_t) x.ival);
+        }
+    }
     cfg.is_recurrent.assign(cfg.n_layer_all, 0);
     return true;
 }
@@ -1975,6 +2071,95 @@ bool GgufFile::open_safetensors(const std::string & path, bool use_mmap) {
     std::string base_dir;
     if (std::filesystem::is_directory(std::filesystem::path(path), ec)) {
         base_dir = path;
+        // Fast path for pre-sharded Ling-3.3-flash MXFP4-Tuned RFX directories (ling33_manifest.json + config.json):
+        if (std::filesystem::exists(std::filesystem::path(base_dir + "/ling33_manifest.json"), ec) &&
+            std::filesystem::exists(std::filesystem::path(base_dir + "/config.json"), ec)) {
+            ModelConfig probe_cfg;
+            if (load_hf_config_json(base_dir, probe_cfg) && probe_cfg.is_ling33) {
+                cfg_ = std::move(probe_cfg);
+                container_format_ = "ling33_rfx";
+                (void) load_hf_tokenizer_json(base_dir, cfg_, tok_);
+                load_hf_chat_template(base_dir, cfg_);
+                cfg_.add_bos = false; // Ling-3.3 tokenizer_config.json specifies add_bos_token=false
+                // Ensure both <|role_end|> (156895) and <|endoftext|> (156892) are registered stop IDs.
+                if (cfg_.eos_token_id < 0) cfg_.eos_token_id = 156895;
+                if (std::find(cfg_.extra_eos_token_ids.begin(), cfg_.extra_eos_token_ids.end(), 156892) == cfg_.extra_eos_token_ids.end() &&
+                    cfg_.eos_token_id != 156892) {
+                    cfg_.extra_eos_token_ids.push_back(156892);
+                }
+                if (std::find(cfg_.extra_eos_token_ids.begin(), cfg_.extra_eos_token_ids.end(), 156895) == cfg_.extra_eos_token_ids.end() &&
+                    cfg_.eos_token_id != 156895) {
+                    cfg_.extra_eos_token_ids.push_back(156895);
+                }
+                return true;
+            }
+        }
+        // Fast path for pre-sharded DeepSeek-V4.1 MXFP4/FP8 Strix directories (strix_shard.json + config.json):
+        // Avoids mmap'ing 140+ GiB / indexing 96K raw tensors in GgufFile; engine_ds41 streams directly!
+        if (std::filesystem::exists(std::filesystem::path(base_dir + "/strix_shard.json"), ec) &&
+            std::filesystem::exists(std::filesystem::path(base_dir + "/config.json"), ec)) {
+            ModelConfig probe_cfg;
+            if (load_hf_config_json(base_dir, probe_cfg) && probe_cfg.is_deepseek41) {
+                cfg_ = std::move(probe_cfg);
+                container_format_ = "ds41_strix_safetensors";
+                (void) load_hf_tokenizer_json(base_dir, cfg_, tok_);
+                load_hf_chat_template(base_dir, cfg_);
+                // Populate deterministic DeepSeek-V4.1 Engram multipliers (layers [1, 14], compressed_vocab=99092).
+                if (cfg_.ple_layers.size() == 2 && cfg_.ple_layers[0] == 1 && cfg_.ple_layers[1] == 14 &&
+                    cfg_.ple_ngram_size == 4) {
+                    cfg_.ple_multipliers = {
+                        76632096046245ull, 4839876093313ull, 35959672319349ull, 73987337458391ull,
+                        67716810739261ull, 51510806800915ull, 30921347202721ull, 82619226485591ull
+                    };
+                }
+                // Populate Engram head primes & offsets from engram_manifest.json if present.
+                std::string em_raw;
+                if (read_text_file(base_dir + "/engram_manifest.json", em_raw)) {
+                    Json em;
+                    JsonParser ejp(em_raw);
+                    if (ejp.parse(em) && em.is_obj()) {
+                        if (const Json * lobj = em.get("layers"); lobj && lobj->is_obj()) {
+                            cfg_.ple_head_vocab_sizes.clear();
+                            cfg_.ple_head_offsets.clear();
+                            for (int32_t lid : cfg_.ple_layers) {
+                                const Json * le = lobj->get(std::to_string(lid));
+                                if (!le || !le->is_obj()) continue;
+                                const Json * pr = le->get("primes");
+                                if (!pr || !pr->is_arr()) continue;
+                                uint64_t acc_off = 0;
+                                for (const auto & pval : pr->arr) {
+                                    const uint64_t pv = (uint64_t) pval.ival;
+                                    cfg_.ple_head_vocab_sizes.push_back(pv);
+                                    cfg_.ple_head_offsets.push_back(acc_off);
+                                    acc_off += pv;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Load precomputed compressed Engram token map (129280 x int32_t) from model dir or engine assets.
+                const char * env_tm = std::getenv("ROCMFPX_DS41_ENGRAM_MAP");
+                std::vector<std::string> map_cands;
+                if (env_tm && env_tm[0]) map_cands.push_back(env_tm);
+                map_cands.push_back(base_dir + "/ds41_engram_token_map.bin");
+                map_cands.push_back("/home/caf/ROCmFPX-Engine/assets/ds41_engram_token_map.bin");
+                for (const auto & mp : map_cands) {
+                    int mfd = fpx::open_read(mp.c_str());
+                    if (mfd >= 0) {
+                        const int64_t msz = fpx::file_size(mfd);
+                        if (msz >= (int64_t) cfg_.n_vocab * 4) {
+                            cfg_.engram_token_map.resize(cfg_.n_vocab);
+                            const ssize_t nr = fpx::pread_some(mfd, cfg_.engram_token_map.data(),
+                                                               (size_t) cfg_.n_vocab * 4, 0);
+                            if (nr != (ssize_t) (cfg_.n_vocab * 4)) cfg_.engram_token_map.clear();
+                        }
+                        fpx::close_file(mfd);
+                        if (!cfg_.engram_token_map.empty()) break;
+                    }
+                }
+                return true;
+            }
+        }
         std::string idx_raw;
         if (read_text_file(base_dir + "/model.safetensors.index.json", idx_raw)) {
             Json idx;

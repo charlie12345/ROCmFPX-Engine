@@ -699,8 +699,11 @@ public:
         return !ranks_.empty() && ranks_[0].has_dflash2;
     }
     bool has_ds41_dspark() const;
+    bool has_ling33_dspark() const;
+    bool is_ds41_strix_direct() const;
     bool is_deepseek41() const { return ds41_ != nullptr; }
     bool is_nemochonk() const { return nc_ != nullptr; }
+    bool is_ling33() const { return ling33_ != nullptr; }
     bool has_nc_mtp() const;
     // Idle/post-response L1 hot-expert promotion (runs outside client TTFT & streaming ITL windows).
     size_t rebalance_ds41_hot_experts(int max_swaps_per_layer = 8, uint64_t min_steps_interval = 64);
@@ -853,6 +856,7 @@ private:
     struct Ds41Runtime;
     Ds41Runtime * ds41_ = nullptr;
     bool load_deepseek41();
+    bool load_deepseek41_strix();
     void unload_deepseek41();
     void reset_deepseek41_state();
     bool forward_chunk_deepseek41(const int32_t * token_ids, int n_tokens, int pos,
@@ -894,6 +898,31 @@ private:
     void save_nc_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens, bool save_kv);
     bool restore_nc_prefix_checkpoint(int slot, bool need_kv_restore);
     void clear_nc_prefix_checkpoints();
+
+    // Dedicated Ling-3.3-flash (63 KDA + 9 CSA/MLA + 512E MoE + DSpark) Runtime (src/engine_ling33.cpp)
+    struct Ling33Runtime;
+    Ling33Runtime * ling33_ = nullptr;
+    bool load_ling33();
+    void unload_ling33();
+    void reset_ling33_state();
+    bool forward_chunk_ling33(const int32_t * token_ids, int n_tokens, int pos,
+                              std::vector<int32_t> & out_argmax,
+                              bool compute_all_logits, bool skip_argmax_sync);
+    void ling33_set_verify_mode(bool on);
+    bool ling33_commit_verify(int pos_start, int n_accepted_total);
+    bool ling33_dspark_run_layers(int32_t anchor_tok, int pos_anchor);
+    bool ling33_dspark_draft(int32_t anchor_tok, int pos_anchor,
+                             std::vector<int32_t> & out_tokens,
+                             std::vector<float> & out_probs);
+    bool ling33_dspark_draft_stochastic(int32_t anchor_tok, int pos_anchor,
+                                        const SamplingParams & sp,
+                                        std::mt19937_64 & rng,
+                                        std::vector<int32_t> & out_tokens,
+                                        std::vector<std::vector<SampleCand>> & out_dists);
+    void ling33_dspark_inject(int pos_start, int n_tokens, bool from_spec_tap = false);
+    void save_ling33_prefix_checkpoint(int slot, const std::vector<int32_t> & prefix_tokens, bool save_kv);
+    bool restore_ling33_prefix_checkpoint(int slot, bool need_kv_restore);
+    void clear_ling33_prefix_checkpoints();
 
     PrefillProgressCallback prefill_progress_cb_;
 

@@ -112,6 +112,7 @@ struct ModelConfig {
 
     // DeepSeek-V4.1 CSA2 + Indexer + mHC + Engram + DSpark metadata
     bool        is_deepseek41            = false;
+    bool        is_ling33                = false;
     uint32_t    o_groups                 = 0;     // Grouped low-rank O projection groups (8 on DS-V4.1)
     uint32_t    o_lora_rank              = 0;     // Per-group O low-rank bottleneck (1024 on DS-V4.1)
     float       compress_rope_freq_base  = 0.0f;  // YaRN RoPE base for compressed attention layers (160000.0)

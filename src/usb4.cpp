@@ -281,6 +281,56 @@ uint32_t usb4_crc32c(const void * data, size_t n, uint32_t seed) {
 }
 
 std::vector<std::string> discover_tbstream_devices() {
+    // Prefer cable-interleaved round-robin ordering from configfs so 2-part messages always stripe across both physical cables!
+    const char * cf_root = "/sys/kernel/config/thunderbolt/stream";
+    if (DIR * rd = ::opendir(cf_root)) {
+        std::vector<std::string> cables;
+        while (dirent * ent = ::readdir(rd)) {
+            if (ent->d_name[0] == '.') continue;
+            cables.push_back(ent->d_name);
+        }
+        ::closedir(rd);
+        std::sort(cables.begin(), cables.end());
+        std::vector<std::vector<std::string>> per_cable;
+        for (const auto & cable : cables) {
+            const std::string cdir = std::string(cf_root) + "/" + cable;
+            DIR * cd = ::opendir(cdir.c_str());
+            if (!cd) continue;
+            std::vector<std::string> chans;
+            while (dirent * ce = ::readdir(cd)) {
+                if (ce->d_name[0] == '.') continue;
+                chans.push_back(ce->d_name);
+            }
+            ::closedir(cd);
+            std::sort(chans.begin(), chans.end());
+            std::vector<std::string> devs;
+            for (const auto & ch : chans) {
+                const std::string ip = cdir + "/" + ch + "/index";
+                FILE * f = std::fopen(ip.c_str(), "r");
+                if (!f) continue;
+                int idx = -1;
+                if (std::fscanf(f, "%d", &idx) == 1 && idx >= 0) {
+                    const std::string dp = "/dev/tbstream" + std::to_string(idx);
+                    struct stat st{};
+                    if (::stat(dp.c_str(), &st) == 0) devs.push_back(dp);
+                }
+                std::fclose(f);
+            }
+            if (!devs.empty()) per_cable.push_back(std::move(devs));
+        }
+        if (per_cable.size() >= 2) {
+            std::vector<std::string> ordered;
+            size_t depth = 0;
+            for (const auto & c : per_cable) depth = std::max(depth, c.size());
+            for (size_t slot = 0; slot < depth; ++slot) {
+                for (const auto & c : per_cable) {
+                    if (slot < c.size()) ordered.push_back(c[slot]);
+                }
+            }
+            if (!ordered.empty()) return ordered;
+        }
+    }
+
     std::vector<std::pair<int, std::string>> found;
     DIR * d = ::opendir("/dev");
     if (!d) return {};
@@ -1005,6 +1055,14 @@ bool Usb4Channel::all_reduce_sum(void * buf, size_t count, Usb4Dtype dtype, bool
     const size_t wire_eb     = use_bf16_wire ? 2 : elem_bytes;
     const size_t max_elems   = std::max<size_t>(1, (slot_cap_ / wire_eb) & ~63ull);
 
+    // Single-launch fused small AllReduce for decode/verify messages <= 64 KiB (eliminates 80 launch gaps/step!)
+    if (count <= max_elems && count * wire_eb <= 65536ull &&
+        (dtype == Usb4Dtype::F32 || dtype == Usb4Dtype::BF16)) {
+        launch_usb4_allreduce_small(buf, buf, ctl_dev_, dev_state_, tx_dev_, rx_dev_, slot_stride_,
+                                    count, dtype, use_bf16_wire, timeout_ticks_, s);
+        return true;
+    }
+
     size_t off = 0;
     while (off < count) {
         const size_t chunk = std::min(count - off, max_elems);
@@ -1016,6 +1074,29 @@ bool Usb4Channel::all_reduce_sum(void * buf, size_t count, Usb4Dtype dtype, bool
                                  chunk, dtype, use_bf16_wire, timeout_ticks_, s);
         off += chunk;
     }
+    return true;
+}
+
+bool Usb4Channel::all_reduce_sum_begin(void * buf, size_t count, Usb4Dtype dtype, bool compress_bf16, hipStream_t s) {
+    if (!ready_ || count == 0) return false;
+    const bool use_bf16_wire = (dtype == Usb4Dtype::F32 && compress_bf16);
+    const size_t elem_bytes  = (dtype == Usb4Dtype::F32) ? 4 : (dtype == Usb4Dtype::I8 ? 1 : 2);
+    const size_t wire_eb     = use_bf16_wire ? 2 : elem_bytes;
+    const size_t wire_b      = count * wire_eb;
+    if (wire_b > slot_cap_) return false;
+    launch_usb4_post_copy(buf, ctl_dev_, dev_state_, tx_dev_, slot_stride_, wire_b,
+                          (uint32_t) Usb4OpKind::EXCHANGE, use_bf16_wire, s);
+    return true;
+}
+
+bool Usb4Channel::all_reduce_sum_finish(void * buf, size_t count, Usb4Dtype dtype, bool compress_bf16, hipStream_t s) {
+    if (!ready_ || count == 0) return false;
+    const bool use_bf16_wire = (dtype == Usb4Dtype::F32 && compress_bf16);
+    const size_t elem_bytes  = (dtype == Usb4Dtype::F32) ? 4 : (dtype == Usb4Dtype::I8 ? 1 : 2);
+    const size_t wire_eb     = use_bf16_wire ? 2 : elem_bytes;
+    if (count * wire_eb > slot_cap_) return false;
+    launch_usb4_wait_and_sum(buf, buf, ctl_dev_, dev_state_, rx_dev_, slot_stride_,
+                             count, dtype, use_bf16_wire, timeout_ticks_, s);
     return true;
 }
 

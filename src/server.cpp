@@ -488,7 +488,7 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
                 // Strip trailing assistant end-of-turn delimiter so generation continues the partial assistant reply.
                 static const char * kEotSuf[] = {
                     "<|im_end|>\n", "<|im_end|>", "<|eot_id|>", "<end_of_turn>\n", "<end_of_turn>",
-                    "<turn|>\n", "<turn|>", "</s>\n", "</s>", "<|endoftext|>\n", "<|endoftext|>",
+                    "<turn|>\n", "<turn|>", "<|role_end|>\n", "<|role_end|>", "</s>\n", "</s>", "<|endoftext|>\n", "<|endoftext|>",
                 };
                 bool stripped = false;
                 for (const char * suf : kEotSuf) {
@@ -520,7 +520,7 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
             res.thinking_allowed = res.thinking_active || (!closed_empty_think && !explicit_no_think);
 
             // Locate end of leading system+tools turn for 0.15ms multi-turn KV prefix checkpointing.
-            static const char * kTurnEnds[] = { "<|im_end|>\n", "<|eot_id|>", "<end_of_turn>\n", "<turn|>\n", "[/AVAILABLE_TOOLS]", "<|user|>", "<\xef\xbd\x9c" "User\xef\xbd\x9c>" };
+            static const char * kTurnEnds[] = { "<|im_end|>\n", "<|eot_id|>", "<end_of_turn>\n", "<turn|>\n", "<|role_end|>", "[/AVAILABLE_TOOLS]", "<|user|>", "<\xef\xbd\x9c" "User\xef\xbd\x9c>" };
             for (const char * te : kTurnEnds) {
                 size_t p = jres.text.find(te);
                 if (p != std::string::npos) {
@@ -1679,12 +1679,18 @@ public:
         } else if (state_ == ST_CONTENT && !pending_.empty()) {
             if (!emit_content(pending_)) return false;
             pending_.clear();
-        } else if (state_ == ST_TOOL_CALL && (!tool_buf_.empty() || tool_streamed_)) {
+        } else if (state_ == ST_TOOL_CALL && (!tool_buf_.empty() || tool_streamed_ || dsml_in_calls_stream_)) {
             if (truncated) {
                 // Never synthetically close or commit an unclosed tool call cut off by max_tokens/loop-abort!
                 // Leaving it uncommitted and preserving finish_reason="length" prevents coding agents from
                 // writing truncated files or executing half-written shell commands with unmatched quotes.
                 has_truncated_tool_call_ = true;
+                reset_tool_state();
+                state_ = ST_CONTENT;
+                return true;
+            }
+            if (dsml_in_calls_stream_ && !tool_streamed_) {
+                // One or more DSML invokes already completed and closed cleanly; drop trailing whitespace/unclosed calls wrapper.
                 reset_tool_state();
                 state_ = ST_CONTENT;
                 return true;
@@ -1702,6 +1708,7 @@ private:
         tool_buf_.clear();
         tool_state_ = TS_DETECT;
         tool_streamed_ = false;
+        dsml_in_calls_stream_ = false;
         tool_param_count_ = 0;
         param_lead_nl_pending_ = false;
         cur_tool_id_.clear();
@@ -1767,13 +1774,19 @@ private:
         if (tool_streamed_) {
             if (tool_state_ == TS_PARAM_STR) {
                 std::string tail = tool_buf_;
-                if (param_lead_nl_pending_ && !tail.empty() && tail.front() == '\n') tail.erase(0, 1);
-                if (!tail.empty() && tail.back() == '\n') tail.pop_back();
+                if (!dsml_in_calls_stream_) {
+                    if (param_lead_nl_pending_ && !tail.empty() && tail.front() == '\n') tail.erase(0, 1);
+                    if (!tail.empty() && tail.back() == '\n') tail.pop_back();
+                }
                 if (!emit_tool_args_delta(json_escape_inner(tail) + "\"")) return false;
             } else if (tool_state_ == TS_PARAM_TYPED) {
                 std::string val = tool_buf_;
-                if (!val.empty() && val.front() == '\n') val.erase(val.begin());
-                if (!val.empty() && val.back() == '\n')  val.pop_back();
+                if (!dsml_in_calls_stream_) {
+                    if (!val.empty() && val.front() == '\n') val.erase(val.begin());
+                    if (!val.empty() && val.back() == '\n')  val.pop_back();
+                } else {
+                    val = trim_ws(val);
+                }
                 if (!emit_typed_param(cur_param_key_, val)) return false;
             }
             if (!emit_tool_args_delta("}")) return false;
@@ -1989,6 +2002,274 @@ private:
         return true;
     }
 
+    // Live token-by-token OpenAI SSE tool-call streamer for DeepSeek-V4.1 DSML blocks:
+    //   <｜DSML｜ calls> / <｜DSML｜ invoke name="FN"> / <｜DSML｜ parameter name="K" string="true|false">VAL</｜DSML｜ parameter>
+    // Streams string="true" parameter bodies incrementally so coding agents (Pi / Hermes) show live progress
+    // on multi-thousand-token file writes instead of appearing frozen for 10+ minutes.
+    bool process_dsml_tool_streaming() {
+        static const std::string kDsmlMark = "\xef\xbd\x9c" "DSML\xef\xbd\x9c";
+        const bool is_bare_invoke = (active_tc_close_.find("invoke") != std::string::npos);
+
+        struct DsmlTagMatch {
+            bool   found     = false;
+            bool   has_gt    = false;
+            bool   is_close  = false;
+            size_t pos       = std::string::npos;
+            size_t attr_beg  = 0;
+            size_t gt        = std::string::npos;
+            int    kind      = 0; // 1=invoke, 2=parameter, 3=calls/function_calls/tool_calls
+        };
+        auto find_next_dsml_tag = [&](const std::string & buf, bool want_open_inv, bool want_close_inv,
+                                      bool want_open_par, bool want_close_par, bool want_close_calls) -> DsmlTagMatch {
+            DsmlTagMatch best;
+            size_t scan = 0;
+            while (scan < buf.size()) {
+                const size_t m = buf.find(kDsmlMark, scan);
+                if (m == std::string::npos) break;
+                bool is_cl = false;
+                size_t tpos = std::string::npos;
+                if (m >= 2 && buf[m - 2] == '<' && buf[m - 1] == '/') {
+                    is_cl = true;
+                    tpos = m - 2;
+                } else if (m >= 1 && buf[m - 1] == '<') {
+                    is_cl = false;
+                    tpos = m - 1;
+                } else {
+                    scan = m + kDsmlMark.size();
+                    continue;
+                }
+                size_t p = m + kDsmlMark.size();
+                while (p < buf.size() && (buf[p] == ' ' || buf[p] == '\t')) ++p;
+                auto match_word = [&](const char * w, size_t wlen) -> bool {
+                    if (p + wlen > buf.size()) return false;
+                    if (buf.compare(p, wlen, w) != 0) return false;
+                    if (p + wlen == buf.size()) return true;
+                    const char nc = buf[p + wlen];
+                    return nc == '>' || nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r' || nc == '/';
+                };
+                int kind = 0;
+                size_t wlen = 0;
+                if (!is_cl && want_open_inv && match_word("invoke", 6)) {
+                    kind = 1; wlen = 6;
+                } else if (is_cl && want_close_inv && match_word("invoke", 6)) {
+                    kind = 1; wlen = 6;
+                } else if (!is_cl && want_open_par && match_word("parameter", 9)) {
+                    kind = 2; wlen = 9;
+                } else if (is_cl && want_close_par && match_word("parameter", 9)) {
+                    kind = 2; wlen = 9;
+                } else if (is_cl && want_close_calls) {
+                    if (match_word("calls", 5))               { kind = 3; wlen = 5; }
+                    else if (match_word("function_calls", 14)) { kind = 3; wlen = 14; }
+                    else if (match_word("tool_calls", 10))     { kind = 3; wlen = 10; }
+                }
+                if (kind != 0) {
+                    best.found    = true;
+                    best.is_close = is_cl;
+                    best.pos      = tpos;
+                    best.attr_beg = p + wlen;
+                    best.kind     = kind;
+                    best.gt       = buf.find('>', best.attr_beg);
+                    best.has_gt   = (best.gt != std::string::npos);
+                    return best;
+                }
+                scan = m + kDsmlMark.size();
+            }
+            return best;
+        };
+
+        while (!tool_buf_.empty()) {
+            if (tool_state_ == TS_DETECT) {
+                const DsmlTagMatch tm = find_next_dsml_tag(
+                    tool_buf_, /*want_open_inv=*/true, /*want_close_inv=*/false,
+                    /*want_open_par=*/false, /*want_close_par=*/false,
+                    /*want_close_calls=*/!is_bare_invoke);
+                if (!tm.found || !tm.has_gt) return true;
+                if (tm.is_close && tm.kind == 3) {
+                    std::string rest = tool_buf_.substr(tm.gt + 1);
+                    reset_tool_state();
+                    state_ = ST_CONTENT;
+                    strip_lead_nl_ = true;
+                    return process_text(rest);
+                }
+                if (!tm.is_close && tm.kind == 1) {
+                    const std::string hdr = tool_buf_.substr(tm.attr_beg, tm.gt - tm.attr_beg);
+                    std::string fn_name;
+                    if (size_t np = hdr.find("name=\""); np != std::string::npos) {
+                        const size_t nb = np + 6;
+                        const size_t ne = hdr.find('"', nb);
+                        if (ne != std::string::npos) fn_name = trim_ws(hdr.substr(nb, ne - nb));
+                    }
+                    tool_buf_.erase(0, tm.gt + 1);
+                    if (fn_name.empty()) continue;
+                    cur_tool_name_        = std::move(fn_name);
+                    cur_tool_id_          = next_tool_call_id(tool_count_);
+                    tool_streamed_        = true;
+                    dsml_in_calls_stream_ = true;
+                    tool_param_count_     = 0;
+                    tool_state_           = TS_AWAIT_PARAM;
+
+                    ToolCallDelta start;
+                    start.index     = tool_count_;
+                    start.id        = cur_tool_id_;
+                    start.name      = cur_tool_name_;
+                    start.arguments = "{";
+                    start.is_start  = true;
+                    if (!on_tool_delta_(start)) return false;
+                    continue;
+                }
+                return true;
+            }
+
+            if (tool_state_ == TS_AWAIT_PARAM) {
+                const DsmlTagMatch tm = find_next_dsml_tag(
+                    tool_buf_, /*want_open_inv=*/false, /*want_close_inv=*/true,
+                    /*want_open_par=*/true, /*want_close_par=*/false,
+                    /*want_close_calls=*/!is_bare_invoke);
+                if (!tm.found || !tm.has_gt) return true;
+                if (tm.is_close && tm.kind == 1) {
+                    // </｜DSML｜ invoke> closes the current tool call cleanly.
+                    tool_buf_.erase(0, tm.gt + 1);
+                    if (!emit_tool_args_delta("}")) return false;
+                    ++tool_count_;
+                    tool_streamed_    = false;
+                    tool_param_count_ = 0;
+                    cur_tool_id_.clear();
+                    cur_tool_name_.clear();
+                    cur_param_key_.clear();
+                    if (is_bare_invoke) {
+                        std::string rest = std::move(tool_buf_);
+                        reset_tool_state();
+                        state_ = ST_CONTENT;
+                        strip_lead_nl_ = true;
+                        return process_text(rest);
+                    }
+                    tool_state_ = TS_DETECT;
+                    continue;
+                }
+                if (tm.is_close && tm.kind == 3) {
+                    // Outer </｜DSML｜ calls> without explicit </｜DSML｜ invoke>
+                    std::string rest = tool_buf_.substr(tm.gt + 1);
+                    if (!emit_tool_args_delta("}")) return false;
+                    ++tool_count_;
+                    reset_tool_state();
+                    state_ = ST_CONTENT;
+                    strip_lead_nl_ = true;
+                    return process_text(rest);
+                }
+                if (!tm.is_close && tm.kind == 2) {
+                    const std::string phdr = tool_buf_.substr(tm.attr_beg, tm.gt - tm.attr_beg);
+                    std::string pkey;
+                    if (size_t kn = phdr.find("name=\""); kn != std::string::npos) {
+                        const size_t kb = kn + 6;
+                        const size_t ke = phdr.find('"', kb);
+                        if (ke != std::string::npos) pkey = trim_ws(phdr.substr(kb, ke - kb));
+                    }
+                    bool is_str_attr  = true;
+                    bool has_str_attr = false;
+                    if (size_t sn = phdr.find("string=\""); sn != std::string::npos) {
+                        const size_t sb = sn + 8;
+                        const size_t se = phdr.find('"', sb);
+                        if (se != std::string::npos) {
+                            has_str_attr = true;
+                            is_str_attr  = (trim_ws(phdr.substr(sb, se - sb)) != "false");
+                        }
+                    }
+                    tool_buf_.erase(0, tm.gt + 1);
+                    if (pkey.empty()) continue;
+                    cur_param_key_ = std::move(pkey);
+                    bool parse_as_json = has_str_attr ? !is_str_attr : false;
+                    if (!has_str_attr) {
+                        auto fit = param_types_.find(cur_tool_name_);
+                        if (fit != param_types_.end()) {
+                            auto pit = fit->second.find(cur_param_key_);
+                            if (pit != fit->second.end() && pit->second != "string") parse_as_json = true;
+                        }
+                    }
+                    param_lead_nl_pending_ = false;
+                    if (!parse_as_json) {
+                        std::string frag;
+                        if (tool_param_count_ > 0) frag.push_back(',');
+                        frag += json_escape(cur_param_key_);
+                        frag += ":\"";
+                        ++tool_param_count_;
+                        tool_state_ = TS_PARAM_STR;
+                        if (!emit_tool_args_delta(frag)) return false;
+                    } else {
+                        tool_state_ = TS_PARAM_TYPED;
+                    }
+                    continue;
+                }
+                return true;
+            }
+
+            if (tool_state_ == TS_PARAM_STR) {
+                const DsmlTagMatch tm = find_next_dsml_tag(
+                    tool_buf_, /*want_open_inv=*/false, /*want_close_inv=*/true,
+                    /*want_open_par=*/false, /*want_close_par=*/true,
+                    /*want_close_calls=*/!is_bare_invoke);
+                if (tm.found) {
+                    if (tm.kind == 2 && !tm.has_gt) {
+                        // Hold from tm.pos onward until closing '>' arrives; emit everything before tm.pos now!
+                        if (tm.pos > 0) {
+                            const std::string chunk = tool_buf_.substr(0, tm.pos);
+                            tool_buf_.erase(0, tm.pos);
+                            if (!emit_tool_args_delta(json_escape_inner(chunk))) return false;
+                        }
+                        return true;
+                    }
+                    const std::string tail = tool_buf_.substr(0, tm.pos);
+                    if (tm.kind == 2) {
+                        tool_buf_.erase(0, tm.gt + 1);
+                    } else {
+                        // Unexpected </｜DSML｜ invoke> or </｜DSML｜ calls> before </｜DSML｜ parameter>: close string & let TS_AWAIT_PARAM handle the outer tag.
+                        tool_buf_.erase(0, tm.pos);
+                    }
+                    tool_state_ = TS_AWAIT_PARAM;
+                    if (!emit_tool_args_delta(json_escape_inner(tail) + "\"")) return false;
+                    continue;
+                }
+                static const char * kDsmlClosePats[] = {
+                    "</\xef\xbd\x9c" "DSML\xef\xbd\x9c parameter>",
+                    "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "parameter>",
+                    "</\xef\xbd\x9c" "DSML\xef\xbd\x9c invoke>",
+                    "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "invoke>",
+                    "</\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>",
+                    "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "calls>",
+                    "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "function_calls>",
+                    "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "tool_calls>",
+                };
+                size_t hold = 0;
+                for (const char * pat : kDsmlClosePats) {
+                    hold = std::max(hold, partial_tag_suffix(tool_buf_, pat));
+                }
+                if (tool_buf_.size() > hold) {
+                    const size_t emit_n = tool_buf_.size() - hold;
+                    const std::string chunk = tool_buf_.substr(0, emit_n);
+                    tool_buf_.erase(0, emit_n);
+                    if (!emit_tool_args_delta(json_escape_inner(chunk))) return false;
+                }
+                return true;
+            }
+
+            if (tool_state_ == TS_PARAM_TYPED) {
+                const DsmlTagMatch tm = find_next_dsml_tag(
+                    tool_buf_, /*want_open_inv=*/false, /*want_close_inv=*/true,
+                    /*want_open_par=*/false, /*want_close_par=*/true,
+                    /*want_close_calls=*/!is_bare_invoke);
+                if (!tm.found || (tm.kind == 2 && !tm.has_gt)) return true;
+                const std::string val = trim_ws(tool_buf_.substr(0, tm.pos));
+                if (tm.kind == 2) tool_buf_.erase(0, tm.gt + 1);
+                else              tool_buf_.erase(0, tm.pos);
+                tool_state_ = TS_AWAIT_PARAM;
+                if (!emit_typed_param(cur_param_key_, val)) return false;
+                continue;
+            }
+
+            return true;
+        }
+        return true;
+    }
+
     bool process_text(const std::string & s) {
         if (s.empty()) return true;
         if (state_ == ST_THINK) {
@@ -2005,7 +2286,11 @@ private:
                                                              "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>" });
                 if (uses_dsml_tc_) {
                     direct_tc.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>" });
+                    direct_tc.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "calls>", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "calls>" });
                     direct_tc.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "function_calls>", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "function_calls>" });
+                    direct_tc.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "tool_calls>", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "tool_calls>" });
+                    direct_tc.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c invoke", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c invoke>" });
+                    direct_tc.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "invoke", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "invoke>" });
                 }
                 if (uses_gemma4_tc_)   direct_tc.push_back({ "<|tool_call>", "<tool_call|>" });
             }
@@ -2029,7 +2314,9 @@ private:
             if (best_tc != std::string::npos) {
                 if (!emit_reasoning(pending_.substr(0, best_tc))) return false;
                 const std::string & open_t = direct_tc[best_idx].first;
-                const size_t skip = is_minicpm5_ ? 0 : (open_t.rfind("<tool_call>", 0) == 0 ? std::strlen("<tool_call>") : open_t.size());
+                const bool keep_open = is_minicpm5_ ||
+                    (open_t.find("DSML") != std::string::npos && open_t.find("invoke") != std::string::npos);
+                const size_t skip = keep_open ? 0 : (open_t.rfind("<tool_call>", 0) == 0 ? std::strlen("<tool_call>") : open_t.size());
                 std::string rest = pending_.substr(best_tc + skip);
                 pending_.clear();
                 enter_tool_call();
@@ -2065,11 +2352,31 @@ private:
                                                            "<\xef\xbd\x9c" "tool\xe2\x96\x81" "call\xe2\x96\x81" "end\xef\xbd\x9c>" });
                 if (uses_dsml_tc_) {
                     tc_tags.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>" });
+                    tc_tags.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "calls>", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "calls>" });
                     tc_tags.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "function_calls>", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "function_calls>" });
+                    tc_tags.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "tool_calls>", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "tool_calls>" });
+                    tc_tags.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c invoke", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c invoke>" });
+                    tc_tags.push_back({ "<\xef\xbd\x9c" "DSML\xef\xbd\x9c" "invoke", "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "invoke>" });
                 }
                 if (uses_gemma4_tc_)   tc_tags.push_back({ "<|tool_call>", "<tool_call|>" });
             }
 
+            // Strip any stray closing </｜DSML｜ calls> / </｜DSML｜function_calls> after a bare <｜DSML｜ invoke> tool call!
+            if (uses_dsml_tc_ && tool_count_ > 0) {
+                static const char * kStrayDsmlClose[] = {
+                    "</\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>",
+                    "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "calls>",
+                    "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "function_calls>",
+                    "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "tool_calls>",
+                };
+                for (const char * sc : kStrayDsmlClose) {
+                    const size_t scl = std::strlen(sc);
+                    size_t sp_pos = 0;
+                    while ((sp_pos = pending_.find(sc, sp_pos)) != std::string::npos) {
+                        pending_.erase(sp_pos, scl);
+                    }
+                }
+            }
             const bool can_enter_think = (!think_closed_ && !think_start_tag_.empty() && tool_count_ == 0);
             size_t pos_ts = can_enter_think ? pending_.find(think_start_tag_) : std::string::npos;
             size_t best_tc = std::string::npos;
@@ -2094,11 +2401,17 @@ private:
                 enter_tool_call();
                 active_tc_open_  = open_t;
                 active_tc_close_ = close_t;
-                if (is_minicpm5_ && open_t == "<function name=\"") tool_buf_ = open_t;
+                const bool keep_open = (is_minicpm5_ && open_t == "<function name=\"") ||
+                    (open_t.find("DSML") != std::string::npos && open_t.find("invoke") != std::string::npos);
+                if (keep_open) tool_buf_ = open_t;
                 return process_text(rest);
             }
             size_t hold = can_enter_think ? partial_tag_suffix(pending_, think_start_tag_) : 0;
             for (const auto & tt : tc_tags) hold = std::max(hold, partial_tag_suffix(pending_, tt.first));
+            if (uses_dsml_tc_ && tool_count_ > 0) {
+                hold = std::max(hold, partial_tag_suffix(pending_, "</\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>"));
+                hold = std::max(hold, partial_tag_suffix(pending_, "</\xef\xbd\x9c" "DSML\xef\xbd\x9c" "function_calls>"));
+            }
             if (pending_.size() > hold) {
                 const size_t emit_n = pending_.size() - hold;
                 if (!emit_content(pending_.substr(0, emit_n))) return false;
@@ -2111,12 +2424,18 @@ private:
         if (on_tool_delta_ && !is_minicpm5_ && !uses_glm_tc_ && active_tc_close_ == "</tool_call>") {
             return process_tool_streaming();
         }
+        if (on_tool_delta_ && uses_dsml_tc_ &&
+            active_tc_close_.find("\xef\xbd\x9c" "DSML\xef\xbd\x9c") != std::string::npos) {
+            return process_dsml_tool_streaming();
+        }
         const std::string & close_tag = active_tc_close_;
         if (!close_tag.empty()) {
             size_t pos = tool_buf_.find(close_tag);
             if (pos != std::string::npos) {
                 std::string rest = tool_buf_.substr(pos + close_tag.size());
-                tool_buf_.resize(is_minicpm5_ ? (pos + close_tag.size()) : pos);
+                const bool keep_close = is_minicpm5_ ||
+                    (active_tc_open_.find("DSML") != std::string::npos && active_tc_open_.find("invoke") != std::string::npos);
+                tool_buf_.resize(keep_close ? (pos + close_tag.size()) : pos);
                 if (!commit_tool_call()) return false;
                 return process_text(rest);
             }
@@ -2154,6 +2473,7 @@ private:
     bool has_truncated_tool_call_ = false;
     ToolState tool_state_ = TS_DETECT;
     bool tool_streamed_ = false;
+    bool dsml_in_calls_stream_ = false;
     int tool_param_count_ = 0;
     bool param_lead_nl_pending_ = false;
     std::string cur_tool_id_;
@@ -2746,6 +3066,15 @@ Json make_timings_json(const RunMetrics & m) {
     timings.set("prefill_tok_s", Json::make_num(m.prefill_tok_s));
     timings.set("decode_ms", Json::make_num(m.decode_ms));
     timings.set("decode_tok_s", Json::make_num(m.decode_tok_s));
+    if (m.spec.rounds > 0) {
+        timings.set("spec_rounds", Json::make_int((int64_t) m.spec.rounds));
+        timings.set("spec_drafted", Json::make_int((int64_t) m.spec.total_drafted));
+        timings.set("spec_accepted", Json::make_int((int64_t) m.spec.total_accepted));
+        timings.set("spec_accept_len", Json::make_num(m.spec.mean_accepted_len()));
+        timings.set("spec_accept_rate", Json::make_num(m.spec.acceptance_rate()));
+        timings.set("spec_draft_ms", Json::make_num(m.spec.draft_time_ms));
+        timings.set("spec_verify_ms", Json::make_num(m.spec.verify_time_ms));
+    }
     return timings;
 }
 
@@ -3782,7 +4111,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 include_usage = so->bool_or("include_usage", true);
             }
 
-            int max_tokens = 16384;
+            int max_tokens = 32768;
             int req_mt = 0;
             if (body.get("max_completion_tokens") && body.get("max_completion_tokens")->is_num()) {
                 req_mt = (int) body.int_or("max_completion_tokens", 0);
@@ -3810,21 +4139,24 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             const bool is_minicpm5 = (engine.config().architecture == "minicpm5_moe");
             const bool is_qwen38   = (engine.config().architecture == "qwen4exp");
             const bool is_gemma4   = (engine.config().architecture == "gemma4" || engine.config().architecture == "gemma4_text");
+            const bool is_ds41     = engine.is_deepseek41() || (engine.config().architecture == "deepseek41");
+            const bool is_ling33   = engine.is_ling33()     || (engine.config().architecture == "ling33");
             const bool has_temp    = (body.get("temperature") && body.get("temperature")->is_num());
-            const double def_temp  = is_gemma4 ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 0.6 : 0.7) : 0.6);
+            const double def_temp  = (is_gemma4 || is_ling33) ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 0.6 : 0.7) : 0.6);
             const double req_temp  = body.num_or("temperature", def_temp);
             const bool   is_zero_t = (has_temp && req_temp <= 1e-6);
             // Official sampling defaults when client omits parameters; explicit temperature=0 runs exact greedy.
+            // DeepSeek-V4.1 & Ling-3.3-flash MUST default to presence_penalty=0.0 (Qwen's 1.5 penalty hurts coding & DSpark!).
             sp.temperature        = (float) req_temp;
-            sp.top_p              = (float) body.num_or("top_p", is_zero_t ? 1.0 : (is_gemma4 ? 0.95 : (is_qwen38 ? (pbr.thinking_active ? 0.95 : 0.80) : (has_temp ? 1.0 : 0.95))));
-            sp.top_k              = (int)   body.int_or("top_k", is_zero_t ? 0   : (is_gemma4 ? 64   : (is_qwen38 ? 20 : (has_temp ? 0 : 20))));
+            sp.top_p              = (float) body.num_or("top_p", is_zero_t ? 1.0 : ((is_ds41 || is_ling33) ? 0.95 : (is_gemma4 ? 0.95 : (is_qwen38 ? (pbr.thinking_active ? 0.95 : 0.80) : (has_temp ? 1.0 : 0.95)))));
+            sp.top_k              = (int)   body.int_or("top_k", is_zero_t ? 0   : (is_ds41 ? 0 : (is_ling33 ? 20 : (is_gemma4 ? 64 : (is_qwen38 ? 20 : (has_temp ? 0 : 20))))));
             sp.min_p              = (float) body.num_or("min_p", 0.0);
             const double rep_pen  = (body.get("repetition_penalty") && body.get("repetition_penalty")->is_num())
                                         ? body.num_or("repetition_penalty", 1.0)
                                         : body.num_or("repeat_penalty", 1.0);
             sp.repetition_penalty = (float) rep_pen;
             sp.presence_penalty   = (float) body.num_or("presence_penalty",
-                                                        (has_temp || is_minicpm5 || is_gemma4) ? 0.0 : (is_qwen38 ? (pbr.thinking_active ? 0.0 : 1.5) : 1.5));
+                                                        (has_temp || is_ds41 || is_ling33 || is_minicpm5 || is_gemma4) ? 0.0 : (is_qwen38 ? (pbr.thinking_active ? 0.0 : 1.5) : 1.5));
             sp.frequency_penalty  = (float) body.num_or("frequency_penalty", 0.0);
             sp.seed               = (uint64_t) std::max<int64_t>(0, body.int_or("seed", 0));
             sp.cache_prompt       = body.bool_or("cache_prompt", true);
@@ -3873,16 +4205,19 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 }
 
                 bool sock_ok = true;
+                auto last_ka = std::chrono::steady_clock::now();
                 Qwen4StreamParser parser(
                     pbr.thinking_active, id_think_end, id_tc_start, id_tc_end, pbr.param_types,
                     [&](const std::string & rtxt) -> bool {
                         if (!sock_ok) return false;
+                        last_ka = std::chrono::steady_clock::now();
                         sock_ok = send_str(cfd, make_sse_chunk(cmpl_id, created, req_model,
                                                                "{\"reasoning_content\":" + json_escape(rtxt) + "}", nullptr));
                         return sock_ok;
                     },
                     [&](const std::string & ctxt) -> bool {
                         if (!sock_ok) return false;
+                        last_ka = std::chrono::steady_clock::now();
                         sock_ok = send_str(cfd, make_sse_chunk(cmpl_id, created, req_model,
                                                                "{\"content\":" + json_escape(ctxt) + "}", nullptr));
                         return sock_ok;
@@ -3890,6 +4225,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                     nullptr,
                     [&](const ToolCallDelta & td) -> bool {
                         if (!sock_ok) return false;
+                        last_ka = std::chrono::steady_clock::now();
                         Json fn = Json::make_obj();
                         if (td.is_start) {
                             fn.set("name", Json::make_str(td.name));
@@ -3915,11 +4251,19 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                     think_disabled);
 
                 RunMetrics m;
-                auto last_ka = std::chrono::steady_clock::now();
                 const bool gen_ok = engine.generate_tokens(
                     pbr.tokens, max_tokens, sp, m,
                     [&](int32_t tid, const std::string & piece) -> bool {
-                        return parser.feed(tid, piece);
+                        if (!parser.feed(tid, piece)) return false;
+                        // Emit valid empty OpenAI delta chunk every >=4s while silently buffering large tool calls
+                        // (e.g. DSML write_file with thousands of tokens) so client stream watchdogs never time out!
+                        const auto now_ka = std::chrono::steady_clock::now();
+                        if (std::chrono::duration<double>(now_ka - last_ka).count() >= 4.0) {
+                            last_ka = now_ka;
+                            sock_ok = send_str(cfd, make_sse_chunk(cmpl_id, created, req_model, "{}", nullptr));
+                            if (!sock_ok) return false;
+                        }
+                        return true;
                     },
                     pbr.prefix_ckpt_len,
                     [&](int /*done_tok*/, int /*tot_tok*/) -> bool {
@@ -3957,9 +4301,11 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                     (void) send_str(cfd, "data: [DONE]\n\n");
                     record_run(m, fr);
                     std::fprintf(stderr,
-                                 "[HTTP] POST %s (SSE) | prompt=%d (cached=%d) | gen=%d | prefill=%.0f tok/s (%.1f ms) | decode=%.1f tok/s | tools=%d | finish=%s\n",
+                                 "[HTTP] POST %s (SSE) | prompt=%d (cached=%d) | gen=%d | prefill=%.0f tok/s (%.1f ms) | decode=%.1f tok/s | spec_al=%.2f (%llu/%llu) | tools=%d | finish=%s\n",
                                  req.path.c_str(), m.prompt_tokens, m.cached_prefix_tokens, m.generated_tokens,
-                                 m.prefill_tok_s, m.prefill_ms, m.decode_tok_s, parser.tool_call_count(), fr.c_str());
+                                 m.prefill_tok_s, m.prefill_ms, m.decode_tok_s,
+                                 m.spec.mean_accepted_len(), (unsigned long long) m.spec.total_accepted, (unsigned long long) m.spec.total_drafted,
+                                 parser.tool_call_count(), fr.c_str());
                     if (engine.is_deepseek41()) (void) engine.rebalance_ds41_hot_experts(0, 0);
                 } else {
                     std::fprintf(stderr,
@@ -4054,9 +4400,11 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                 const bool sent_ok = send_json_response(cfd, 200, "OK", json_dump(resp), cors_origin, "", wants_ka);
                 record_run(m, fr);
                 std::fprintf(stderr,
-                             "[HTTP] POST %s | prompt=%d (cached=%d) | gen=%d | prefill=%.0f tok/s (%.1f ms) | decode=%.1f tok/s | tools=%zu | finish=%s\n",
+                             "[HTTP] POST %s | prompt=%d (cached=%d) | gen=%d | prefill=%.0f tok/s (%.1f ms) | decode=%.1f tok/s | spec_al=%.2f (%llu/%llu) | tools=%zu | finish=%s\n",
                              req.path.c_str(), m.prompt_tokens, m.cached_prefix_tokens, m.generated_tokens,
-                             m.prefill_tok_s, m.prefill_ms, m.decode_tok_s, full_tools.size(), fr.c_str());
+                             m.prefill_tok_s, m.prefill_ms, m.decode_tok_s,
+                             m.spec.mean_accepted_len(), (unsigned long long) m.spec.total_accepted, (unsigned long long) m.spec.total_drafted,
+                             full_tools.size(), fr.c_str());
                 if (engine.is_deepseek41()) (void) engine.rebalance_ds41_hot_experts(0, 0);
                 return sent_ok && wants_ka;
             }
@@ -4168,7 +4516,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
 
             const std::string req_model = body.str_or("model", cur_alias);
             const bool stream = body.bool_or("stream", false);
-            int max_tokens = 16384;
+            int max_tokens = 32768;
             int req_mt = 0;
             if (body.get("max_output_tokens") && body.get("max_output_tokens")->is_num()) {
                 req_mt = (int) body.int_or("max_output_tokens", 0);
@@ -4191,15 +4539,16 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             const bool is_minicpm5 = (engine.config().architecture == "minicpm5_moe");
             const bool is_qwen38   = (engine.config().architecture == "qwen4exp");
             const bool is_gemma4   = (engine.config().architecture == "gemma4" || engine.config().architecture == "gemma4_text");
+            const bool is_ds41     = engine.is_deepseek41() || (engine.config().architecture == "deepseek41");
             const bool has_temp    = (body.get("temperature") && body.get("temperature")->is_num());
             const double def_temp  = is_gemma4 ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 0.6 : 0.7) : 0.6);
             const double req_temp  = body.num_or("temperature", def_temp);
             const bool   is_zero_t = (has_temp && req_temp <= 1e-6);
             sp.temperature        = (float) req_temp;
-            sp.top_p              = (float) body.num_or("top_p", is_zero_t ? 1.0 : (is_gemma4 ? 0.95 : (is_qwen38 ? (pbr.thinking_active ? 0.95 : 0.80) : (has_temp ? 1.0 : 0.95))));
-            sp.top_k              = (int)   body.int_or("top_k", is_zero_t ? 0   : (is_gemma4 ? 64   : (is_qwen38 ? 20 : (has_temp ? 0 : 20))));
+            sp.top_p              = (float) body.num_or("top_p", is_zero_t ? 1.0 : (is_ds41 ? 0.95 : (is_gemma4 ? 0.95 : (is_qwen38 ? (pbr.thinking_active ? 0.95 : 0.80) : (has_temp ? 1.0 : 0.95)))));
+            sp.top_k              = (int)   body.int_or("top_k", is_zero_t ? 0   : (is_ds41 ? 0    : (is_gemma4 ? 64   : (is_qwen38 ? 20 : (has_temp ? 0 : 20)))));
             sp.repetition_penalty = (float) body.num_or("repetition_penalty", body.num_or("repeat_penalty", 1.0));
-            sp.presence_penalty   = (float) body.num_or("presence_penalty", (has_temp || is_minicpm5 || is_gemma4) ? 0.0 : (is_qwen38 ? (pbr.thinking_active ? 0.0 : 1.5) : 1.5));
+            sp.presence_penalty   = (float) body.num_or("presence_penalty", (has_temp || is_ds41 || is_minicpm5 || is_gemma4) ? 0.0 : (is_qwen38 ? (pbr.thinking_active ? 0.0 : 1.5) : 1.5));
             sp.seed               = (uint64_t) std::max<int64_t>(0, body.int_or("seed", 0));
             sp.cache_prompt       = body.bool_or("cache_prompt", true);
             for (int32_t sid : tmpl_profile.stop_token_ids) sp.stop_token_ids.push_back(sid);

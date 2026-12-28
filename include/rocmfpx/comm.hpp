@@ -54,6 +54,10 @@ public:
                         CommDtype dtype,
                         const std::vector<hipStream_t> & streams) const;
 
+    // Split async Dual-USB4 AllReduce for Dual-Batch Overlap (returns false if not USB4 or > slot_capacity).
+    bool all_reduce_sum_begin(void * buf, size_t count, CommDtype dtype, hipStream_t stream) const;
+    bool all_reduce_sum_finish(void * buf, size_t count, CommDtype dtype, hipStream_t stream) const;
+
     // ReduceScatter-Sum across all ranks (each rank supplies W*recv_count in send_bufs, gets recv_count in recv_bufs).
     bool reduce_scatter_sum(const std::vector<const void *> & send_bufs,
                             const std::vector<void *> & recv_bufs,

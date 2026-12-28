@@ -88,4 +88,22 @@ bool launch_ggml_moe_dedup_gpu(KernelContext & kctx,
                                bool use_geglu,
                                float swiglu_limit);
 
+// Zero-host-sync GPU-bucketed Tile16-Swizzled MXFP4 Grouped MoE (T=2..4096):
+// Deduplicates active experts on GPU, unpacks MXFP4 weights once per 8-token tile,
+// and atomically accumulates directly onto Y_f32 (e.g. pre-computed Shared Expert output).
+bool launch_strix_mxfp4_moe_grouped(KernelContext & kctx,
+                                    const DeviceTensor & W_gate_exps,
+                                    const DeviceTensor & W_up_exps,
+                                    const DeviceTensor & W_down_exps,
+                                    const float * X_f32,
+                                    float * Y_f32,
+                                    const int32_t * topk_ids_dev,
+                                    const float * topk_weights_dev,
+                                    void * scratch_dev,
+                                    size_t scratch_bytes,
+                                    int64_t n_tokens,
+                                    int n_expert_used,
+                                    float swiglu_limit,
+                                    hipStream_t stream);
+
 } // namespace rocmfpx

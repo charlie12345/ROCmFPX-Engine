@@ -151,6 +151,9 @@ public:
 
     // HIP-Graph-capturable collectives on stream `s` (handles chunking transparently if > slot_capacity).
     bool all_reduce_sum(void * buf, size_t count, Usb4Dtype dtype, bool compress_bf16, hipStream_t s);
+    // Split async AllReduce for Dual-Batch Overlap (caller MUST ensure wire_bytes <= slot_capacity and pair begin->finish!).
+    bool all_reduce_sum_begin(void * buf, size_t count, Usb4Dtype dtype, bool compress_bf16, hipStream_t s);
+    bool all_reduce_sum_finish(void * buf, size_t count, Usb4Dtype dtype, bool compress_bf16, hipStream_t s);
     bool swap_bytes(const void * src_dev, void * dst_dev, size_t nbytes, hipStream_t s);
     bool send_dev(const void * src_dev, size_t nbytes, hipStream_t s);
     bool recv_dev(void * dst_dev, size_t nbytes, hipStream_t s);
@@ -236,6 +239,7 @@ enum class DistCmdType : uint32_t {
     FETCH_LOGITS        = 7,
     SYNC_MODEL_FILE     = 8,
     SHUTDOWN            = 9,
+    DS41_COMMIT_VERIFY  = 10,
 };
 
 struct DistPeerInfo {
@@ -304,6 +308,11 @@ void launch_usb4_wait_and_sum(void * dst_dev, const void * local_dev, Usb4HostCt
                               Usb4DevState * st_dev, const uint8_t * rx_dev, size_t slot_stride,
                               size_t count, Usb4Dtype dtype, bool wire_bf16_to_f32,
                               uint64_t timeout_ticks, hipStream_t stream);
+
+void launch_usb4_allreduce_small(void * dst_dev, const void * local_dev, Usb4HostCtl * ctl_dev,
+                                 Usb4DevState * st_dev, uint8_t * tx_dev, const uint8_t * rx_dev,
+                                 size_t slot_stride, size_t count, Usb4Dtype dtype,
+                                 bool wire_bf16_to_f32, uint64_t timeout_ticks, hipStream_t stream);
 
 void launch_usb4_wait_and_copy(void * dst_dev, Usb4HostCtl * ctl_dev, Usb4DevState * st_dev,
                                const uint8_t * rx_dev, size_t slot_stride, size_t nbytes,

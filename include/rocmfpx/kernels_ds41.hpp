@@ -124,7 +124,8 @@ void launch_ds41_rope_interleaved(float * x,
                                   int T, int n_head, int head_dim, int rope_dim,
                                   int pos_start, int pos_stride,
                                   bool inverse,
-                                  hipStream_t stream);
+                                  hipStream_t stream,
+                                  const int32_t * d_pos_start = nullptr);
 
 // 8. Standalone RMSNorm (F32 -> F32) supporting arbitrary eps (including 1e-20) and D (e.g. 128, 512, 1280, 5120).
 void launch_ds41_rmsnorm(const float * x,
@@ -231,7 +232,8 @@ void launch_ds41_sparse_swa_attn(const float * q_f32,
                                  const uint16_t * cur_kv_f16 = nullptr,
                                  int group_heads = 0,
                                  float * splitkv_scratch = nullptr,
-                                 size_t splitkv_scratch_bytes = 0);
+                                 size_t splitkv_scratch_bytes = 0,
+                                 const int32_t * d_dyn_pos = nullptr);
 
 // 15. DeepSeek-V4.1 Router: sqrt(softplus(logits)) + exp_probs_b selection bias -> unbiased Top-K renorm * scale.
 void launch_ds41_router_sqrtsoftplus(const float * logits,

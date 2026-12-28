@@ -639,7 +639,9 @@ public:
     void parse_call_args(std::vector<ExprPtr> & args, std::vector<std::pair<std::string, ExprPtr>> & kwargs) {
         if (match(TokKind::RPAREN)) return;
         for (;;) {
-            if (peek().kind == TokKind::IDENT && peek(1).kind == TokKind::ASSIGN) {
+            if (match(TokKind::DSTAR)) {
+                kwargs.push_back({ "**", parse_expr() });
+            } else if (peek().kind == TokKind::IDENT && peek(1).kind == TokKind::ASSIGN) {
                 std::string kw = next().text;
                 next(); // '='
                 kwargs.push_back({ std::move(kw), parse_expr() });
@@ -1632,8 +1634,17 @@ private:
                 for (const auto & a : e.args) args.push_back(eval(*a));
                 for (const auto & p : e.kwargs) {
                     JVal val = eval(*p.second);
-                    kw[p.first] = val;
-                    kw_ordered.push_back({ p.first, std::move(val) });
+                    if (p.first == "**") {
+                        if (val.is_dict() && val.mval) {
+                            for (size_t ki = 0; ki < val.mval->keys.size(); ++ki) {
+                                kw[val.mval->keys[ki]] = val.mval->vals[ki];
+                                kw_ordered.push_back({ val.mval->keys[ki], val.mval->vals[ki] });
+                            }
+                        }
+                    } else {
+                        kw[p.first] = val;
+                        kw_ordered.push_back({ p.first, std::move(val) });
+                    }
                 }
                 // Method call: obj.method(...)
                 if (e.a->kind == Expr::GETATTR) {
@@ -1944,9 +1955,11 @@ private:
             JList out;
             if (auto it = kw.find("attribute"); it != kw.end()) {
                 const std::string attr = it->second.to_string();
+                const auto dit = kw.find("default");
+                const JVal def_v = (dit != kw.end()) ? dit->second : JVal::make_undef();
                 for (const auto & item : *v.lval) {
                     if (item.is_dict() && item.mval && item.mval->find(attr)) out.push_back(*item.mval->find(attr));
-                    else out.push_back(JVal::make_undef());
+                    else out.push_back(def_v);
                 }
                 return JVal::make_list(std::move(out));
             }
@@ -2039,6 +2052,19 @@ private:
                 return JVal::make_none();
             }
             if (m == "copy") return JVal::make_list(*obj.lval);
+            if (m == "count" && !args.empty()) {
+                int64_t cnt = 0;
+                for (const auto & el : *obj.lval) {
+                    if (jval_equal(el, args[0])) ++cnt;
+                }
+                return JVal::make_int(cnt);
+            }
+            if (m == "index" && !args.empty()) {
+                for (size_t i = 0; i < obj.lval->size(); ++i) {
+                    if (jval_equal((*obj.lval)[i], args[0])) return JVal::make_int((int64_t) i);
+                }
+                return JVal::make_int(-1);
+            }
         }
         // String methods
         if (obj.is_str()) {
@@ -2249,6 +2275,18 @@ private:
 // - Mirror reasoning <-> reasoning_content when one is present
 Json normalize_messages_for_jinja(const Json & messages, const std::string & tmpl) {
     const bool tmpl_knows_dev = (tmpl.find("developer") != std::string::npos);
+    static const std::string kDsImgTok = "<\xef\xbd\x9c" "deepseek_image\xef\xbd\x9c>";
+    const bool sanitize_ds_img = (tmpl.find(kDsImgTok) != std::string::npos);
+    auto clean_text = [&](std::string s) -> std::string {
+        if (sanitize_ds_img && s.find(kDsImgTok) != std::string::npos) {
+            size_t p = 0;
+            while ((p = s.find(kDsImgTok, p)) != std::string::npos) {
+                s.replace(p, kDsImgTok.size(), "[deepseek_image]");
+                p += 16;
+            }
+        }
+        return s;
+    };
     Json out = Json::make_arr();
     if (!messages.is_arr()) return out;
 
@@ -2274,6 +2312,10 @@ Json normalize_messages_for_jinja(const Json & messages, const std::string & tmp
                                 nfn.set("arguments", std::move(parsed));
                             } else if (a->sval.empty()) {
                                 nfn.set("arguments", Json::make_obj());
+                            } else {
+                                Json raw_obj = Json::make_obj();
+                                raw_obj.set("_raw", Json::make_str(a->sval));
+                                nfn.set("arguments", std::move(raw_obj));
                             }
                         } else if (!a || a->is_null()) {
                             nfn.set("arguments", Json::make_obj());
@@ -2290,6 +2332,7 @@ Json normalize_messages_for_jinja(const Json & messages, const std::string & tmp
                 // Flatten OpenAI multimodal content part arrays ([{"type":"text","text":"..."}, {"type":"image_url",...}])
                 // into plain text so text-only chat templates never crash or dump base64 image payloads into the prompt!
                 std::string flat;
+                bool saw_img = false;
                 for (const auto & part : v.arr) {
                     if (part.is_str()) {
                         flat += part.sval;
@@ -2297,10 +2340,15 @@ Json normalize_messages_for_jinja(const Json & messages, const std::string & tmp
                         const std::string tp = part.str_or("type", "");
                         if (tp == "text" || tp == "input_text" || tp == "output_text" || tp.empty()) {
                             flat += part.str_or("text", "");
+                        } else if (tp == "image" || tp == "image_url") {
+                            saw_img = true;
                         }
                     }
                 }
-                nm.set(k, Json::make_str(std::move(flat)));
+                if (flat.empty() && saw_img) flat = "[image omitted: text-only model]";
+                nm.set(k, Json::make_str(clean_text(std::move(flat))));
+            } else if ((k == "content" || k == "reasoning_content" || k == "reasoning" || k == "thinking") && v.is_str()) {
+                nm.set(k, Json::make_str(clean_text(v.sval)));
             } else {
                 nm.set(k, v);
             }
