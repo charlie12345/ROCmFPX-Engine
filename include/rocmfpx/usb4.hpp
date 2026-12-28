@@ -240,6 +240,8 @@ enum class DistCmdType : uint32_t {
     SYNC_MODEL_FILE     = 8,
     SHUTDOWN            = 9,
     DS41_COMMIT_VERIFY  = 10,
+    LING33_SET_VISION_CTX = 11,
+    LING33_RESET_MROPE    = 12,
 };
 
 struct DistPeerInfo {

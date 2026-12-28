@@ -14,6 +14,7 @@
 #include "rocmfpx/speculative.hpp"
 #include "rocmfpx/think_guard.hpp"
 #include "rocmfpx/usb4.hpp"
+#include "rocmfpx/vision.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -23,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <thread>
 #include <vector>
@@ -8634,6 +8636,325 @@ bool test_ling33_primitives_parity(int dev_id) {
         kctx_u.destroy();
     }
 
+    // --- Part 6: Ling-3.3 Native Qwen3-MoE-ViT Vision Preprocessor, 3D M-RoPE & HIP Vision Kernels ---
+    {
+        auto bf16_to_f32_h = [](uint16_t b) -> float {
+            uint32_t u = (uint32_t) b << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &u, 4);
+            return f;
+        };
+        auto f32_to_bf16_h = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            u += 0x7FFFu + ((u >> 16) & 1u);
+            return (uint16_t) (u >> 16);
+        };
+
+        // 6a. CPU smart_resize, preprocess_ling33_image, 3D M-RoPE, and synthetic negative token IDs
+        int rh = 0, rw = 0;
+        ling33_smart_resize(192, 256, 32, 4096, 1048576, rh, rw);
+        bool cpu_ok = (rh == 192 && rw == 256);
+        ling33_smart_resize(2048, 2048, 32, 4096, 1048576, rh, rw);
+        cpu_ok = cpu_ok && (rh == 1024 && rw == 1024);
+
+        VisionImageRGB synth_img;
+        synth_img.width = 64; synth_img.height = 64;
+        synth_img.rgb.resize(64u * 64u * 3u);
+        for (size_t i = 0; i < synth_img.rgb.size(); ++i) synth_img.rgb[i] = (uint8_t) ((i * 37u) & 255u);
+        synth_img.hash = vision_fnv1a_64(synth_img.rgb.data(), synth_img.rgb.size());
+        VisionPatches vp;
+        std::string verr;
+        cpu_ok = cpu_ok && preprocess_ling33_image(synth_img, 4096, 1048576, vp, verr);
+        cpu_ok = cpu_ok && (vp.grid_h == 4 && vp.grid_w == 4 && vp.n_patches == 16 && vp.n_vis_tokens == 4);
+        const int32_t s0 = make_vision_syn_token_id(synth_img.hash, 0);
+        const int32_t s1 = make_vision_syn_token_id(synth_img.hash, 1);
+        const int32_t s2 = make_vision_syn_token_id(synth_img.hash ^ 1ull, 0);
+        cpu_ok = cpu_ok && (s0 < 0 && s1 < 0 && s2 < 0 && s0 != s1 && s0 != s2);
+
+        std::vector<VisionPromptSpan> spans = { { /*start_pos=*/10, 1, 12, 16, 48, synth_img.hash } };
+        std::vector<float> mcos, msin;
+        int mdelta = 0;
+        compute_ling33_mrope_tables(64, spans, 20000000.0, mcos, msin, mdelta);
+        // 10 text + 48 vis (all t=10) + 6 text (t=11..16) -> max_t=16 -> delta = 17 - 64 = -47
+        cpu_ok = cpu_ok && (mdelta == -47) && (mcos.size() == 64u * 32u);
+
+        // 6b. GPU HIP Vision Kernels vs FP64 CPU reference (grid 4x4 -> N_p=16, H=16, D=72, V_H=1152)
+        const int gh = 4, gw = 4, N_p = gh * gw, H_v = 16, D_v = 72, VH = H_v * D_v;
+        std::vector<float> hx((size_t) N_p * VH), hln_w(VH), hln_b(VH), hpos(48u * 48u * VH);
+        std::vector<float> hqkv((size_t) N_p * 3 * VH), hqkv_b(3 * VH);
+        for (float & v : hx)     v = dist(rng) * 0.5f;
+        for (float & v : hln_w)  v = 0.8f + 0.3f * dist(rng);
+        for (float & v : hln_b)  v = 0.1f * dist(rng);
+        for (float & v : hpos)   v = 0.2f * dist(rng);
+        for (float & v : hqkv)   v = dist(rng) * 0.3f;
+        for (float & v : hqkv_b) v = dist(rng) * 0.1f;
+
+        float * dx = nullptr; float * dln_w = nullptr; float * dln_b = nullptr; float * dpos = nullptr;
+        float * dqkv = nullptr; float * dqkv_b = nullptr;
+        float * dQ = nullptr; float * dK = nullptr; float * dV = nullptr;
+        uint16_t * d_bf16 = nullptr;
+        (void) hipMalloc(&dx,     hx.size() * 4);
+        (void) hipMalloc(&dln_w,  hln_w.size() * 4);
+        (void) hipMalloc(&dln_b,  hln_b.size() * 4);
+        (void) hipMalloc(&dpos,   hpos.size() * 4);
+        (void) hipMalloc(&dqkv,   hqkv.size() * 4);
+        (void) hipMalloc(&dqkv_b, hqkv_b.size() * 4);
+        (void) hipMalloc(&dQ,     (size_t) N_p * VH * 4);
+        (void) hipMalloc(&dK,     (size_t) N_p * VH * 4);
+        (void) hipMalloc(&dV,     (size_t) N_p * VH * 4);
+        (void) hipMalloc(&d_bf16, (size_t) N_p * VH * 2);
+
+        (void) hipMemcpy(dx,     hx.data(),     hx.size() * 4,     hipMemcpyHostToDevice);
+        (void) hipMemcpy(dln_w,  hln_w.data(),  hln_w.size() * 4,  hipMemcpyHostToDevice);
+        (void) hipMemcpy(dln_b,  hln_b.data(),  hln_b.size() * 4,  hipMemcpyHostToDevice);
+        (void) hipMemcpy(dpos,   hpos.data(),   hpos.size() * 4,   hipMemcpyHostToDevice);
+        (void) hipMemcpy(dqkv,   hqkv.data(),   hqkv.size() * 4,   hipMemcpyHostToDevice);
+        (void) hipMemcpy(dqkv_b, hqkv_b.data(), hqkv_b.size() * 4, hipMemcpyHostToDevice);
+
+        // Pos embed add + LayerNorm -> BF16
+        launch_ling33_vis_pos_embed_add(dx, dpos, gh, gw, 48, VH, st);
+        launch_ling33_vis_layernorm(dx, dln_w, dln_b, nullptr, d_bf16, N_p, VH, 1e-6f, st);
+        std::vector<uint16_t> h_ln_bf16((size_t) N_p * VH);
+        (void) hipMemcpyAsync(h_ln_bf16.data(), d_bf16, h_ln_bf16.size() * 2, hipMemcpyDeviceToHost, st);
+
+        // 2D Vision RoPE QKV split + Bidirectional FlashAttention -> BF16
+        launch_ling33_vis_rope_split_qkv(dqkv, dqkv_b, dQ, dK, dV, gh, gw, H_v, D_v, st);
+        launch_ling33_vis_flash_attn(dQ, dK, dV, d_bf16, N_p, H_v, D_v, st);
+        std::vector<uint16_t> h_att_bf16((size_t) N_p * VH);
+        (void) hipMemcpyAsync(h_att_bf16.data(), d_bf16, h_att_bf16.size() * 2, hipMemcpyDeviceToHost, st);
+        (void) hipStreamSynchronize(st);
+
+        // CPU FP64 reference for PosEmbed + LN
+        std::vector<double> ref_ln((size_t) N_p * VH, 0.0);
+        for (int p = 0; p < N_p; ++p) {
+            const int blk = p >> 2, sub = p & 3;
+            const int ih = (blk / (gw / 2)) * 2 + (sub >> 1);
+            const int iw = (blk % (gw / 2)) * 2 + (sub & 1);
+            const double hf = (double) ih * 47.0 / (double) (gh - 1);
+            const double wf = (double) iw * 47.0 / (double) (gw - 1);
+            const int h0 = (int) hf, w0 = (int) wf;
+            const int h1 = std::min(h0 + 1, 47), w1 = std::min(w0 + 1, 47);
+            const double dh = hf - h0, dw = wf - w0;
+            const double w11 = dh * dw, w10 = dh - w11, w01 = dw - w11, w00 = 1.0 - dh - w01;
+            std::vector<double> row(VH);
+            double mean = 0.0;
+            for (int d = 0; d < VH; ++d) {
+                row[d] = (double) hx[(size_t) p * VH + d]
+                       + w00 * hpos[(size_t) (h0 * 48 + w0) * VH + d]
+                       + w01 * hpos[(size_t) (h0 * 48 + w1) * VH + d]
+                       + w10 * hpos[(size_t) (h1 * 48 + w0) * VH + d]
+                       + w11 * hpos[(size_t) (h1 * 48 + w1) * VH + d];
+                mean += row[d];
+            }
+            mean /= VH;
+            double var = 0.0;
+            for (int d = 0; d < VH; ++d) var += (row[d] - mean) * (row[d] - mean);
+            const double inv = 1.0 / std::sqrt(var / VH + 1e-6);
+            for (int d = 0; d < VH; ++d) {
+                ref_ln[(size_t) p * VH + d] = (row[d] - mean) * inv * (double) hln_w[d] + (double) hln_b[d];
+            }
+        }
+        std::vector<float> got_ln((size_t) N_p * VH);
+        for (size_t i = 0; i < got_ln.size(); ++i) got_ln[i] = bf16_to_f32_h(h_ln_bf16[i]);
+        const double e_pos_ln = rel_l2(got_ln, ref_ln);
+
+        // CPU FP64 reference for 2D RoPE + Bidirectional Attention
+        std::vector<double> rQ((size_t) H_v * N_p * D_v), rK((size_t) H_v * N_p * D_v), rV((size_t) H_v * N_p * D_v);
+        for (int p = 0; p < N_p; ++p) {
+            const int blk = p >> 2, sub = p & 3;
+            const int ih = (blk / (gw / 2)) * 2 + (sub >> 1);
+            const int iw = (blk % (gw / 2)) * 2 + (sub & 1);
+            for (int h = 0; h < H_v; ++h) {
+                for (int i = 0; i < D_v / 2; ++i) {
+                    const int fi = (i < 18) ? i : (i - 18);
+                    const double coord = (i < 18) ? (double) ih : (double) iw;
+                    const double ang = coord * std::pow(10000.0, -(double) (2 * fi) / 36.0);
+                    const double cv = std::cos(ang), sv = std::sin(ang);
+                    const int c0 = h * D_v + i, c1 = c0 + D_v / 2;
+                    const size_t ro = (size_t) p * (3 * VH);
+                    const double q0 = hqkv[ro + c0] + hqkv_b[c0], q1 = hqkv[ro + c1] + hqkv_b[c1];
+                    const double k0 = hqkv[ro + VH + c0] + hqkv_b[VH + c0], k1 = hqkv[ro + VH + c1] + hqkv_b[VH + c1];
+                    const size_t oo = ((size_t) h * N_p + p) * D_v;
+                    rQ[oo + i] = q0 * cv - q1 * sv; rQ[oo + i + D_v / 2] = q1 * cv + q0 * sv;
+                    rK[oo + i] = k0 * cv - k1 * sv; rK[oo + i + D_v / 2] = k1 * cv + k0 * sv;
+                    rV[oo + i] = hqkv[ro + 2 * VH + c0] + hqkv_b[2 * VH + c0];
+                    rV[oo + i + D_v / 2] = hqkv[ro + 2 * VH + c1] + hqkv_b[2 * VH + c1];
+                }
+            }
+        }
+        std::vector<double> ref_att((size_t) N_p * VH, 0.0);
+        const double sc_a = 1.0 / std::sqrt((double) D_v);
+        for (int h = 0; h < H_v; ++h) {
+            for (int qr = 0; qr < N_p; ++qr) {
+                std::vector<double> s(N_p, 0.0);
+                double mx = -1e30;
+                for (int kr = 0; kr < N_p; ++kr) {
+                    double dot = 0.0;
+                    for (int d = 0; d < D_v; ++d) dot += rQ[((size_t) h * N_p + qr) * D_v + d] * rK[((size_t) h * N_p + kr) * D_v + d];
+                    s[kr] = dot * sc_a;
+                    mx = std::max(mx, s[kr]);
+                }
+                double l = 0.0;
+                for (int kr = 0; kr < N_p; ++kr) { s[kr] = std::exp(s[kr] - mx); l += s[kr]; }
+                for (int d = 0; d < D_v; ++d) {
+                    double acc = 0.0;
+                    for (int kr = 0; kr < N_p; ++kr) acc += (s[kr] / l) * rV[((size_t) h * N_p + kr) * D_v + d];
+                    ref_att[(size_t) qr * VH + h * D_v + d] = acc;
+                }
+            }
+        }
+        std::vector<float> got_att((size_t) N_p * VH);
+        for (size_t i = 0; i < got_att.size(); ++i) got_att[i] = bf16_to_f32_h(h_att_bf16[i]);
+        const double e_att = rel_l2(got_att, ref_att);
+
+        // 6c. Scatter visual embeddings check
+        std::vector<int32_t> h_slots = { -1, 2, -1, 0 };
+        std::vector<uint16_t> h_ve(4u * 64u);
+        for (size_t i = 0; i < h_ve.size(); ++i) h_ve[i] = f32_to_bf16_h(0.25f * (float) ((int) (i % 17) - 8));
+        int32_t * d_sl = nullptr; uint16_t * d_ve = nullptr; float * d_hs = nullptr;
+        (void) hipMalloc(&d_sl, 4 * 4); (void) hipMalloc(&d_ve, h_ve.size() * 2); (void) hipMalloc(&d_hs, 4 * 64 * 4);
+        (void) hipMemcpy(d_sl, h_slots.data(), 4 * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_ve, h_ve.data(), h_ve.size() * 2, hipMemcpyHostToDevice);
+        (void) hipMemset(d_hs, 0, 4 * 64 * 4);
+        launch_ling33_scatter_vis_embeds_bf16(d_hs, d_ve, d_sl, 4, 64, st);
+        std::vector<float> got_hs(4 * 64);
+        (void) hipMemcpy(got_hs.data(), d_hs, got_hs.size() * 4, hipMemcpyDeviceToHost);
+        (void) hipStreamSynchronize(st);
+        bool scat_ok = true;
+        for (int d = 0; d < 64; ++d) {
+            if (got_hs[0 * 64 + d] != 0.0f || got_hs[2 * 64 + d] != 0.0f) scat_ok = false;
+            if (std::fabs(got_hs[1 * 64 + d] - bf16_to_f32_h(h_ve[2 * 64 + d])) > 1e-6f) scat_ok = false;
+            if (std::fabs(got_hs[3 * 64 + d] - bf16_to_f32_h(h_ve[0 * 64 + d])) > 1e-6f) scat_ok = false;
+        }
+        (void) hipFree(d_sl); (void) hipFree(d_ve); (void) hipFree(d_hs);
+        (void) hipFree(dx); (void) hipFree(dln_w); (void) hipFree(dln_b); (void) hipFree(dpos);
+        (void) hipFree(dqkv); (void) hipFree(dqkv_b); (void) hipFree(dQ); (void) hipFree(dK); (void) hipFree(dV); (void) hipFree(d_bf16);
+
+        bool pass6 = cpu_ok && scat_ok && (e_pos_ln < 5e-3) && (e_att < 5e-3);
+        std::printf("  Ling-3.3 Vision (CPU=%s PosLN=%.2e RoPE+FlashAttn=%.2e Scatter=%s) | %s\n",
+                    cpu_ok ? "OK" : "FAIL", e_pos_ln, e_att, scat_ok ? "OK" : "FAIL", pass6 ? "PASS" : "FAIL");
+
+        // Optional full 27L vision.rfx vs PyTorch FP32 golden reference parity check (when ROCMFPX_VIS_GOLDEN_DIR is set)
+        if (const char * gdir = std::getenv("ROCMFPX_VIS_GOLDEN_DIR"); gdir && *gdir) {
+            const char * rfx_p = std::getenv("ROCMFPX_VIS_RFX");
+            std::string gpath(gdir);
+            VisionImageRGB gimg;
+            VisionPatches gvp;
+            std::string gerr;
+            bool gok = decode_image_url("file://" + gpath + "/test_256x192.png", gimg, gerr) &&
+                       preprocess_ling33_image(gimg, 4096, 1048576, gvp, gerr);
+            double e_patch = 1.0, e_emb = 1.0;
+            if (gok) {
+                std::ifstream fp(gpath + "/golden_patches.bin", std::ios::binary);
+                std::vector<float> ref_p(gvp.patches.size(), 0.0f);
+                if (fp && fp.read((char *) ref_p.data(), (std::streamsize) (ref_p.size() * 4))) {
+                    std::vector<double> ref_pd(ref_p.begin(), ref_p.end());
+                    e_patch = rel_l2(gvp.patches, ref_pd);
+                }
+            }
+            if (gok && rfx_p && *rfx_p) {
+                // Parse vision.rfx and run the exact 27-layer ViT + linear_proj HIP pipeline!
+                FILE * f = std::fopen(rfx_p, "rb");
+                uint8_t pfx[16] = {};
+                if (f && std::fread(pfx, 1, 16, f) == 16 && std::memcmp(pfx, "RFX1\0\0\0\0", 8) == 0) {
+                    uint64_t hlen = 0; std::memcpy(&hlen, pfx + 8, 8);
+                    std::string hbuf((size_t) hlen, '\0');
+                    if (std::fread(hbuf.data(), 1, (size_t) hlen, f) == (size_t) hlen) {
+                        Json root; JsonParser jp(hbuf);
+                        if (jp.parse(root) && root.is_obj() && root.get("tensors") && root.get("tensors")->is_obj()) {
+                            const uint64_t pbase = 16ull + hlen;
+                            std::unordered_map<std::string, void *> dev_map;
+                            const Json & tens = *root.get("tensors");
+                            for (size_t i = 0; i < tens.keys.size(); ++i) {
+                                const uint64_t off = (uint64_t) tens.vals[i].int_or("offset", 0);
+                                const uint64_t nb  = (uint64_t) tens.vals[i].int_or("nbytes", 0);
+                                std::vector<uint8_t> tmp((size_t) nb);
+                                std::fseek(f, (long) (pbase + off), SEEK_SET);
+                                (void) std::fread(tmp.data(), 1, (size_t) nb, f);
+                                void * dp = nullptr;
+                                (void) hipMalloc(&dp, (size_t) nb);
+                                (void) hipMemcpy(dp, tmp.data(), (size_t) nb, hipMemcpyHostToDevice);
+                                dev_map[tens.keys[i]] = dp;
+                            }
+                            KernelContext kc;
+                            (void) kc.init(dev_id, 4ull << 20, 4ull << 20, st, false);
+                            (void) rocblas_set_stream(kc.blas, st);
+                            const float one = 1.0f, zero = 0.0f;
+                            auto bg = [&](int M, int N, int K, const void * W, const void * X, float * Y) {
+                                (void) rocblas_gemm_ex(kc.blas, rocblas_operation_transpose, rocblas_operation_none,
+                                                       M, N, K, &one, W, rocblas_datatype_bf16_r, K,
+                                                       X, rocblas_datatype_bf16_r, K, &zero,
+                                                       Y, rocblas_datatype_f32_r, M, Y, rocblas_datatype_f32_r, M,
+                                                       rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
+                            };
+                            const int Np = gvp.n_patches, Nv = gvp.n_vis_tokens;
+                            float * gx = nullptr, * gsub = nullptr, * gq = nullptr, * gk = nullptr, * gv = nullptr, * gpf = nullptr;
+                            uint16_t * gba = nullptr, * gpb = nullptr;
+                            (void) hipMalloc(&gx,   (size_t) Np * 1152 * 4);
+                            (void) hipMalloc(&gsub, (size_t) Np * 4304 * 4);
+                            (void) hipMalloc(&gq,   (size_t) Np * 1152 * 4);
+                            (void) hipMalloc(&gk,   (size_t) Np * 1152 * 4);
+                            (void) hipMalloc(&gv,   (size_t) Np * 1152 * 4);
+                            (void) hipMalloc(&gba,  (size_t) Np * 4304 * 2);
+                            (void) hipMalloc(&gpf,  (size_t) Nv * 4096 * 4);
+                            (void) hipMalloc(&gpb,  (size_t) Nv * 4096 * 2);
+
+                            (void) hipMemcpyAsync(gsub, gvp.patches.data(), (size_t) Np * 1536 * 4, hipMemcpyHostToDevice, st);
+                            launch_ling33_vis_f32_to_bf16(gsub, gba, (int64_t) Np * 1536, st);
+                            bg(1152, Np, 1536, dev_map["vis.patch_embed.w"], gba, gx);
+                            launch_ling33_vis_bias_add(gx, nullptr, (const float *) dev_map["vis.patch_embed.b"], nullptr, Np, 1152, false, st);
+                            launch_ling33_vis_pos_embed_add(gx, (const float *) dev_map["vis.pos_embed"], gvp.grid_h, gvp.grid_w, 48, 1152, st);
+                            for (int b = 0; b < 27; ++b) {
+                                std::string bp = "vis.b" + std::to_string(b) + ".";
+                                launch_ling33_vis_layernorm(gx, (const float *) dev_map[bp + "norm1.w"], (const float *) dev_map[bp + "norm1.b"], nullptr, gba, Np, 1152, 1e-6f, st);
+                                bg(3456, Np, 1152, dev_map[bp + "qkv.w"], gba, gsub);
+                                launch_ling33_vis_rope_split_qkv(gsub, (const float *) dev_map[bp + "qkv.b"], gq, gk, gv, gvp.grid_h, gvp.grid_w, 16, 72, st);
+                                launch_ling33_vis_flash_attn(gq, gk, gv, gba, Np, 16, 72, st);
+                                bg(1152, Np, 1152, dev_map[bp + "proj.w"], gba, gsub);
+                                launch_ling33_vis_bias_add(gx, gsub, (const float *) dev_map[bp + "proj.b"], nullptr, Np, 1152, true, st);
+                                launch_ling33_vis_layernorm(gx, (const float *) dev_map[bp + "norm2.w"], (const float *) dev_map[bp + "norm2.b"], nullptr, gba, Np, 1152, 1e-6f, st);
+                                bg(4304, Np, 1152, dev_map[bp + "fc1.w"], gba, gsub);
+                                launch_ling33_vis_bias_gelu_bf16(gsub, (const float *) dev_map[bp + "fc1.b"], gba, Np, 4304, true, st);
+                                bg(1152, Np, 4304, dev_map[bp + "fc2.w"], gba, gsub);
+                                launch_ling33_vis_bias_add(gx, gsub, (const float *) dev_map[bp + "fc2.b"], nullptr, Np, 1152, true, st);
+                            }
+                            launch_ling33_vis_layernorm(gx, (const float *) dev_map["vis.merger.norm.w"], (const float *) dev_map["vis.merger.norm.b"], nullptr, gba, Np, 1152, 1e-6f, st);
+                            bg(4096, Nv, 4608, dev_map["vis.proj0.w"], gba, gpf);
+                            launch_ling33_vis_bias_gelu_bf16(gpf, (const float *) dev_map["vis.proj0.b"], gpb, Nv, 4096, false, st);
+                            bg(4096, Nv, 4096, dev_map["vis.proj2.w"], gpb, gpf);
+                            launch_ling33_vis_bias_add(gpf, nullptr, (const float *) dev_map["vis.proj2.b"], gpb, Nv, 4096, false, st);
+
+                            std::vector<uint16_t> got_eb((size_t) Nv * 4096);
+                            (void) hipMemcpyAsync(got_eb.data(), gpb, got_eb.size() * 2, hipMemcpyDeviceToHost, st);
+                            (void) hipStreamSynchronize(st);
+                            std::vector<float> got_ef(got_eb.size());
+                            for (size_t i = 0; i < got_eb.size(); ++i) got_ef[i] = bf16_to_f32_h(got_eb[i]);
+
+                            std::ifstream fe(gpath + "/golden_embeds_f32.bin", std::ios::binary);
+                            std::vector<float> ref_ef(got_ef.size(), 0.0f);
+                            if (fe && fe.read((char *) ref_ef.data(), (std::streamsize) (ref_ef.size() * 4))) {
+                                std::vector<double> ref_ed(ref_ef.begin(), ref_ef.end());
+                                e_emb = rel_l2(got_ef, ref_ed);
+                            }
+                            std::printf("  Ling-3.3 Vision 27L Golden Parity: patches_rel_L2=%.2e embeds_rel_L2=%.2e sample[0,:4]=[%.5f,%.5f,%.5f,%.5f] | %s\n",
+                                        e_patch, e_emb, got_ef[0], got_ef[1], got_ef[2], got_ef[3],
+                                        (e_patch < 1e-4 && e_emb < 2.5e-2) ? "PASS" : "FAIL");
+                            if (!(e_patch < 1e-4 && e_emb < 2.5e-2)) pass6 = false;
+
+                            (void) hipFree(gx); (void) hipFree(gsub); (void) hipFree(gq); (void) hipFree(gk);
+                            (void) hipFree(gv); (void) hipFree(gba); (void) hipFree(gpf); (void) hipFree(gpb);
+                            for (auto & kv : dev_map) (void) hipFree(kv.second);
+                            kc.destroy();
+                        }
+                    }
+                }
+                if (f) std::fclose(f);
+            }
+        }
+        ok &= pass6;
+    }
+
     (void) hipStreamDestroy(st);
     return ok;
 }
@@ -8645,6 +8966,11 @@ int main() {
     (void) hipGetDeviceCount(&n_dev);
     // Prefer GPU[1] if available (100% idle), else GPU[0].
     const int test_dev = (n_dev >= 2) ? 1 : 0;
+    if (const char * only = std::getenv("ROCMFPX_ONLY_TEST"); only && std::atoi(only) == 28) {
+        const bool ok28 = test_ling33_primitives_parity(test_dev);
+        std::printf("\n=== ROCmFPX Engine Self-Test (TEST 28): %s ===\n", ok28 ? "PASS" : "FAILED");
+        return ok28 ? 0 : 1;
+    }
     bool ok = true;
     ok &= test_kernel_accuracy_and_preswizzle(test_dev);
     ok &= test_fwht256_orthogonality(test_dev);

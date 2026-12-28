@@ -7,6 +7,7 @@
 #include "speculative.hpp"
 #include "think_guard.hpp"
 #include "types.hpp"
+#include "vision.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -700,10 +701,18 @@ public:
     }
     bool has_ds41_dspark() const;
     bool has_ling33_dspark() const;
+    bool has_vision() const;
     bool is_ds41_strix_direct() const;
     bool is_deepseek41() const { return ds41_ != nullptr; }
     bool is_nemochonk() const { return nc_ != nullptr; }
     bool is_ling33() const { return ling33_ != nullptr; }
+    bool encode_ling33_image(const VisionPatches & vp, std::vector<uint16_t> & out_embeds_bf16);
+    void set_ling33_vision_context(const std::vector<int32_t> & syn_ids,
+                                   const std::vector<uint16_t> & embeds_bf16,
+                                   const std::vector<float> & mrope_cos,
+                                   const std::vector<float> & mrope_sin,
+                                   int mrope_n_pos, int mrope_delta);
+    void reset_ling33_mrope_if_active();
     bool has_nc_mtp() const;
     // Idle/post-response L1 hot-expert promotion (runs outside client TTFT & streaming ITL windows).
     size_t rebalance_ds41_hot_experts(int max_swaps_per_layer = 8, uint64_t min_steps_interval = 64);

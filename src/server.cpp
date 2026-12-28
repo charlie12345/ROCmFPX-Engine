@@ -3,6 +3,7 @@
 #include "rocmfpx/server.hpp"
 #include "rocmfpx/jinja.hpp"
 #include "rocmfpx/json.hpp"
+#include "rocmfpx/vision.hpp"
 #include "rocmfpx/webui.hpp"
 
 #include <hip/hip_runtime.h>
@@ -248,13 +249,191 @@ std::string render_tools_block(const Json * tools, ParamTypeMap & param_types, b
     return out;
 }
 
-struct PromptBuildResult {
-    std::vector<int32_t> tokens;
-    int                  prefix_ckpt_len  = 0;
-    bool                 thinking_active  = false;
-    bool                 thinking_allowed = true;
-    ParamTypeMap         param_types;
+// ============================================================================================================
+// 2b. Native Multimodal Vision Cache & Prompt Extractor (Ling-3.3-flash Qwen3-MoE-ViT)
+// ============================================================================================================
+
+int vision_max_pixels() {
+    static const int val = []() {
+        int px = 1048576; // default 1024x1024 = 1024 vis tokens (override via ROCMFPX_VISION_MAX_PIXELS up to 4194304)
+        if (const char * e = std::getenv("ROCMFPX_VISION_MAX_PIXELS"); e && *e) {
+            const int v = std::atoi(e);
+            if (v >= 4096) px = std::min(v, 4194304);
+        }
+        return px;
+    }();
+    return val;
+}
+
+struct CachedVisionImage {
+    uint64_t              hash      = 0;
+    int                   grid_t    = 1;
+    int                   grid_h    = 0;
+    int                   grid_w    = 0;
+    uint64_t              last_used = 0;
+    std::vector<uint16_t> embeds_bf16;
 };
+
+struct VisionEmbedCache {
+    static constexpr size_t MAX_ENTRIES = 16;
+    std::mutex mtx;
+    uint64_t clock = 0;
+    std::vector<CachedVisionImage> entries;
+
+    bool lookup(uint64_t hash, int & gt, int & gh, int & gw, std::vector<uint16_t> & embeds) {
+        std::lock_guard<std::mutex> lk(mtx);
+        for (auto & e : entries) {
+            if (e.hash == hash) {
+                e.last_used = ++clock;
+                gt = e.grid_t;
+                gh = e.grid_h;
+                gw = e.grid_w;
+                embeds = e.embeds_bf16;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void put(uint64_t hash, int gt, int gh, int gw, const std::vector<uint16_t> & embeds) {
+        std::lock_guard<std::mutex> lk(mtx);
+        for (auto & e : entries) {
+            if (e.hash == hash) {
+                e.grid_t = gt; e.grid_h = gh; e.grid_w = gw;
+                e.embeds_bf16 = embeds;
+                e.last_used = ++clock;
+                return;
+            }
+        }
+        if (entries.size() >= MAX_ENTRIES) {
+            size_t victim = 0;
+            for (size_t i = 1; i < entries.size(); ++i) {
+                if (entries[i].last_used < entries[victim].last_used) victim = i;
+            }
+            entries.erase(entries.begin() + (ptrdiff_t) victim);
+        }
+        CachedVisionImage e;
+        e.hash = hash; e.grid_t = gt; e.grid_h = gh; e.grid_w = gw;
+        e.last_used = ++clock;
+        e.embeds_bf16 = embeds;
+        entries.push_back(std::move(e));
+    }
+};
+
+VisionEmbedCache g_vis_cache;
+
+bool extract_image_url_from_part(const Json & item, std::string & out_url) {
+    if (!item.is_obj()) return false;
+    const std::string tp = item.str_or("type", "");
+    if (tp == "image_url" || tp == "input_image") {
+        if (const Json * iu = item.get("image_url")) {
+            if (iu->is_str() && !iu->sval.empty()) { out_url = iu->sval; return true; }
+            if (iu->is_obj()) {
+                const std::string u = iu->str_or("url", "");
+                if (!u.empty()) { out_url = u; return true; }
+            }
+        }
+        if (const Json * u = item.get("url"); u && u->is_str() && !u->sval.empty()) {
+            out_url = u->sval;
+            return true;
+        }
+        return false;
+    }
+    if (tp == "image") {
+        if (const Json * src = item.get("source"); src && src->is_obj()) {
+            const std::string data = src->str_or("data", "");
+            if (!data.empty()) { out_url = data; return true; }
+            const std::string u = src->str_or("url", "");
+            if (!u.empty()) { out_url = u; return true; }
+        }
+        if (const Json * iu = item.get("image_url")) {
+            if (iu->is_str() && !iu->sval.empty()) { out_url = iu->sval; return true; }
+            if (iu->is_obj()) {
+                const std::string u = iu->str_or("url", "");
+                if (!u.empty()) { out_url = u; return true; }
+            }
+        }
+        for (const char * k : { "image", "url", "data" }) {
+            if (const Json * v = item.get(k); v && v->is_str() && !v->sval.empty()) {
+                out_url = v->sval;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+struct PendingVisionImage {
+    uint64_t              hash       = 0;
+    int                   grid_t     = 1;
+    int                   grid_h     = 0;
+    int                   grid_w     = 0;
+    int                   n_tokens   = 0;
+    bool                  from_cache = false;
+    VisionPatches         patches;            // populated on cache miss
+    std::vector<uint16_t> cached_embeds_bf16; // populated on cache hit
+};
+
+struct PromptBuildResult {
+    std::vector<int32_t>            tokens;
+    int                             prefix_ckpt_len  = 0;
+    bool                            thinking_active  = false;
+    bool                            thinking_allowed = true;
+    ParamTypeMap                    param_types;
+    std::vector<VisionPromptSpan>   vision_spans;
+    std::vector<PendingVisionImage> vision_images;
+    std::string                     vision_error;
+};
+
+bool prepare_ling33_vision_for_request(InferenceEngine & engine, const PromptBuildResult & pbr, std::string & err) {
+    if (!engine.is_ling33()) return true;
+    if (pbr.vision_spans.empty()) {
+        engine.reset_ling33_mrope_if_active();
+        return true;
+    }
+    if (!engine.has_vision()) {
+        err = "Vision encoder is not loaded on this server (missing vision.rfx)";
+        return false;
+    }
+
+    std::vector<int32_t>  all_syn_ids;
+    std::vector<uint16_t> all_embeds_bf16;
+    std::unordered_map<uint64_t, bool> added_hashes;
+
+    for (const auto & pvi : pbr.vision_images) {
+        if (added_hashes.count(pvi.hash)) continue;
+        added_hashes[pvi.hash] = true;
+
+        std::vector<uint16_t> emb;
+        if (pvi.from_cache && !pvi.cached_embeds_bf16.empty()) {
+            emb = pvi.cached_embeds_bf16;
+        } else {
+            int gt = 0, gh = 0, gw = 0;
+            if (!g_vis_cache.lookup(pvi.hash, gt, gh, gw, emb)) {
+                if (!engine.encode_ling33_image(pvi.patches, emb)) {
+                    err = "GPU ViT vision encoding failed";
+                    return false;
+                }
+                g_vis_cache.put(pvi.hash, pvi.grid_t, pvi.grid_h, pvi.grid_w, emb);
+            }
+        }
+        const int nv = pvi.n_tokens;
+        all_syn_ids.reserve(all_syn_ids.size() + (size_t) nv);
+        for (int k = 0; k < nv; ++k) {
+            all_syn_ids.push_back(make_vision_syn_token_id(pvi.hash, k));
+        }
+        all_embeds_bf16.insert(all_embeds_bf16.end(), emb.begin(), emb.end());
+    }
+
+    const double theta = (engine.config().rope_freq_base > 0.0f)
+                             ? (double) engine.config().rope_freq_base : 20000000.0;
+    std::vector<float> mcos, msin;
+    int mrope_delta = 0;
+    compute_ling33_mrope_tables((int) pbr.tokens.size(), pbr.vision_spans, theta, mcos, msin, mrope_delta);
+    engine.set_ling33_vision_context(all_syn_ids, all_embeds_bf16, mcos, msin,
+                                     (int) pbr.tokens.size(), mrope_delta);
+    return true;
+}
 
 void extract_param_types_from_tools(const Json * tools_json, ParamTypeMap & param_types) {
     if (!tools_json || !tools_json->is_arr()) return;
@@ -283,7 +462,8 @@ void extract_param_types_from_tools(const Json * tools_json, ParamTypeMap & para
 PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
                                     const ModelConfig & cfg,
                                     const ChatTemplateProfile & prof,
-                                    const Json & req) {
+                                    const Json & req,
+                                    bool vision_enabled = false) {
     PromptBuildResult res;
     extract_param_types_from_tools(req.get("tools"), res.param_types);
 
@@ -442,7 +622,72 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
     if (use_jinja && !prof.effective_tmpl.empty()) {
         const Json * j_msgs = req.get("messages");
         Json empty_msgs = Json::make_arr();
-        const Json & msgs_ref = (j_msgs && j_msgs->is_arr()) ? *j_msgs : empty_msgs;
+        const Json & orig_msgs = (j_msgs && j_msgs->is_arr()) ? *j_msgs : empty_msgs;
+
+        // If native vision is enabled and any message contains image parts, decode + preprocess them and
+        // emit canonical <|vision_start|><|image_pad|><|vision_end|> markers before Jinja rendering!
+        bool has_vis_parts = false;
+        if (vision_enabled) {
+            for (const auto & m : orig_msgs.arr) {
+                if (!m.is_obj()) continue;
+                const Json * c = m.get("content");
+                if (!c || !c->is_arr()) continue;
+                for (const auto & part : c->arr) {
+                    std::string tmp_url;
+                    if (extract_image_url_from_part(part, tmp_url)) { has_vis_parts = true; break; }
+                }
+                if (has_vis_parts) break;
+            }
+        }
+
+        Json clean_msgs;
+        if (has_vis_parts) {
+            clean_msgs = orig_msgs;
+            const int max_px = vision_max_pixels();
+            for (auto & m : clean_msgs.arr) {
+                if (!m.is_obj()) continue;
+                const Json * c = m.get("content");
+                if (!c || !c->is_arr()) continue;
+                Json new_c = Json::make_arr();
+                new_c.arr.reserve(c->arr.size());
+                for (const auto & part : c->arr) {
+                    std::string img_url;
+                    if (extract_image_url_from_part(part, img_url)) {
+                        VisionImageRGB rgb;
+                        std::string derr;
+                        if (!decode_image_url(img_url, rgb, derr)) {
+                            res.vision_error = "Failed to decode image: " + derr;
+                            return res;
+                        }
+                        PendingVisionImage pvi;
+                        pvi.hash = rgb.hash;
+                        if (g_vis_cache.lookup(rgb.hash, pvi.grid_t, pvi.grid_h, pvi.grid_w, pvi.cached_embeds_bf16)) {
+                            pvi.n_tokens   = (pvi.grid_t * pvi.grid_h * pvi.grid_w) / 4;
+                            pvi.from_cache = true;
+                        } else {
+                            if (!preprocess_ling33_image(rgb, 4096, max_px, pvi.patches, derr)) {
+                                res.vision_error = "Failed to preprocess image: " + derr;
+                                return res;
+                            }
+                            pvi.grid_t     = pvi.patches.grid_t;
+                            pvi.grid_h     = pvi.patches.grid_h;
+                            pvi.grid_w     = pvi.patches.grid_w;
+                            pvi.n_tokens   = pvi.patches.n_vis_tokens;
+                            pvi.from_cache = false;
+                        }
+                        res.vision_images.push_back(std::move(pvi));
+                        Json marker = Json::make_obj();
+                        marker.set("type", Json::make_str("text"));
+                        marker.set("text", Json::make_str("<|vision_start|><|image_pad|><|vision_end|>"));
+                        new_c.arr.push_back(std::move(marker));
+                    } else {
+                        new_c.arr.push_back(part);
+                    }
+                }
+                m.set("content", std::move(new_c));
+            }
+        }
+        const Json & msgs_ref = has_vis_parts ? clean_msgs : orig_msgs;
 
         Json extra_kw = Json::make_obj();
         if (const Json * ctk = req.get("chat_template_kwargs"); ctk && ctk->is_obj()) {
@@ -510,7 +755,33 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
                 res.tokens.push_back(cfg.bos_token_id);
             }
             auto ids = tok.encode(jres.text, false, /*parse_special=*/true);
-            res.tokens.insert(res.tokens.end(), ids.begin(), ids.end());
+            if (!res.vision_images.empty()) {
+                int32_t id_img_pad   = tok.find_token_id("<|image_pad|>");
+                int32_t id_vis_start = tok.find_token_id("<|vision_start|>");
+                if (id_img_pad < 0) id_img_pad = 157157;
+                size_t img_i = 0;
+                for (size_t k = 0; k < ids.size(); ++k) {
+                    const bool prev_ok = (id_vis_start < 0) || (k > 0 && ids[k - 1] == id_vis_start);
+                    if (ids[k] == id_img_pad && prev_ok && img_i < res.vision_images.size()) {
+                        const auto & pvi = res.vision_images[img_i++];
+                        VisionPromptSpan sp;
+                        sp.start_pos = (int) res.tokens.size();
+                        sp.grid_t    = pvi.grid_t;
+                        sp.grid_h    = pvi.grid_h;
+                        sp.grid_w    = pvi.grid_w;
+                        sp.n_tokens  = pvi.n_tokens;
+                        sp.hash      = pvi.hash;
+                        res.vision_spans.push_back(sp);
+                        for (int vi = 0; vi < pvi.n_tokens; ++vi) {
+                            res.tokens.push_back(make_vision_syn_token_id(pvi.hash, vi));
+                        }
+                    } else {
+                        res.tokens.push_back(ids[k]);
+                    }
+                }
+            } else {
+                res.tokens.insert(res.tokens.end(), ids.begin(), ids.end());
+            }
             res.thinking_active  = jres.thinking_open;
             const bool closed_empty_think =
                 (!prof.think_end.empty() && jres.text.size() >= prof.think_end.size() &&
@@ -525,7 +796,8 @@ PromptBuildResult build_chat_prompt(const SimpleTokenizer & tok,
                 size_t p = jres.text.find(te);
                 if (p != std::string::npos) {
                     const size_t cut = p + std::strlen(te);
-                    if (cut > 64 && cut < jres.text.size()) {
+                    if (cut > 64 && cut < jres.text.size() &&
+                        jres.text.find("<|image_pad|>", 0) >= cut) {
                         auto pfx_ids = tok.encode(jres.text.substr(0, cut), false, /*parse_special=*/true);
                         const int base_off = (cfg.add_bos && cfg.bos_token_id >= 0 &&
                                               (bos_str.empty() || jres.text.compare(0, bos_str.size(), bos_str) != 0)) ? 1 : 0;
@@ -2952,7 +3224,7 @@ bool read_http_headers(fpx::sock_t fd, HttpRequest & req, std::string & carry) {
 
 bool read_http_body(fpx::sock_t fd, HttpRequest & req, std::string & carry) {
     constexpr size_t MAX_HDR_BYTES  = 64ull * 1024;
-    constexpr size_t MAX_BODY_BYTES = 32ull * 1024 * 1024;
+    constexpr size_t MAX_BODY_BYTES = 64ull * 1024 * 1024;
     char tmp[4096];
     std::string rest = std::move(req.initial_rest);
 
@@ -4069,6 +4341,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             h.set("status", Json::make_str(is_rel ? "reloading" : "ok"));
             h.set("model", Json::make_str(get_model_alias()));
             h.set("max_seq_len", Json::make_num((double) (is_rel ? 0 : engine.max_seq_len())));
+            h.set("vision", Json::make_bool(!is_rel && engine.has_vision()));
             return send_json_response(cfd, is_rel ? 503 : 200, is_rel ? "Service Unavailable" : "OK",
                                       json_dump(h), cors_origin, "", wants_ka && !is_rel) && (wants_ka && !is_rel);
         }
@@ -4080,6 +4353,7 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             m.set("created", Json::make_num((double) unix_now_s()));
             m.set("owned_by", Json::make_str("rocmfpx-engine"));
             m.set("max_model_len", Json::make_int(engine.max_seq_len()));
+            if (engine.has_vision()) m.set("vision", Json::make_bool(true));
             Json data = Json::make_arr();
             data.arr.push_back(std::move(m));
             Json root = Json::make_obj();
@@ -4126,7 +4400,12 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
 
             // Build exact model chat + tool-call token prompt first so we know whether thinking is active.
             const SimpleTokenizer & tok = engine.tokenizer();
-            PromptBuildResult pbr = build_chat_prompt(tok, engine.config(), tmpl_profile, body);
+            PromptBuildResult pbr = build_chat_prompt(tok, engine.config(), tmpl_profile, body, engine.has_vision());
+            if (!pbr.vision_error.empty()) {
+                (void) send_json_response(cfd, 400, "Bad Request",
+                                          "{\"error\":{\"message\":" + json_escape(pbr.vision_error) + "}}", cors_origin);
+                return false;
+            }
             if ((int) pbr.tokens.size() >= engine.max_seq_len() - 32) {
                 (void) send_json_response(cfd, 400, "Bad Request",
                                           "{\"error\":{\"message\":\"Prompt exceeds engine max_seq_len\"}}");
@@ -4195,6 +4474,15 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
 
             std::unique_lock<std::mutex> lk(gpu_mtx, std::defer_lock);
             if (engine.parallel_slots() <= 1 && !engine.is_dp()) lk.lock();
+
+            {
+                std::string vis_err;
+                if (!prepare_ling33_vision_for_request(engine, pbr, vis_err)) {
+                    (void) send_json_response(cfd, 500, "Internal Server Error",
+                                              "{\"error\":{\"message\":" + json_escape(vis_err) + "}}", cors_origin);
+                    return false;
+                }
+            }
 
             if (stream) {
                 if (!send_sse_headers(cfd, cors_origin)) return false;
@@ -4486,7 +4774,11 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
                             } else {
                                 Json m = Json::make_obj();
                                 m.set("role", Json::make_str(item.str_or("role", "user")));
-                                m.set("content", Json::make_str(render_content_field(item.get("content"))));
+                                if (const Json * ic = item.get("content"); ic && ic->is_arr()) {
+                                    m.set("content", *ic);
+                                } else {
+                                    m.set("content", Json::make_str(render_content_field(item.get("content"))));
+                                }
                                 msgs.arr.push_back(std::move(m));
                             }
                         }
@@ -4527,7 +4819,12 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             max_tokens = std::max(1, std::min(max_tokens, engine.max_seq_len() - 64));
 
             const SimpleTokenizer & tok = engine.tokenizer();
-            PromptBuildResult pbr = build_chat_prompt(tok, engine.config(), tmpl_profile, chat_req);
+            PromptBuildResult pbr = build_chat_prompt(tok, engine.config(), tmpl_profile, chat_req, engine.has_vision());
+            if (!pbr.vision_error.empty()) {
+                (void) send_json_response(cfd, 400, "Bad Request",
+                                          "{\"error\":{\"message\":" + json_escape(pbr.vision_error) + "}}", cors_origin);
+                return false;
+            }
             if ((int) pbr.tokens.size() >= engine.max_seq_len() - 32) {
                 (void) send_json_response(cfd, 400, "Bad Request",
                                           "{\"error\":{\"message\":\"Prompt exceeds engine max_seq_len\"}}", cors_origin);
@@ -4540,15 +4837,16 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
             const bool is_qwen38   = (engine.config().architecture == "qwen4exp");
             const bool is_gemma4   = (engine.config().architecture == "gemma4" || engine.config().architecture == "gemma4_text");
             const bool is_ds41     = engine.is_deepseek41() || (engine.config().architecture == "deepseek41");
+            const bool is_ling33   = engine.is_ling33()     || (engine.config().architecture == "ling33");
             const bool has_temp    = (body.get("temperature") && body.get("temperature")->is_num());
-            const double def_temp  = is_gemma4 ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 0.6 : 0.7) : 0.6);
+            const double def_temp  = (is_gemma4 || is_ling33) ? 1.0 : (is_qwen38 ? (pbr.thinking_active ? 0.6 : 0.7) : 0.6);
             const double req_temp  = body.num_or("temperature", def_temp);
             const bool   is_zero_t = (has_temp && req_temp <= 1e-6);
             sp.temperature        = (float) req_temp;
-            sp.top_p              = (float) body.num_or("top_p", is_zero_t ? 1.0 : (is_ds41 ? 0.95 : (is_gemma4 ? 0.95 : (is_qwen38 ? (pbr.thinking_active ? 0.95 : 0.80) : (has_temp ? 1.0 : 0.95)))));
-            sp.top_k              = (int)   body.int_or("top_k", is_zero_t ? 0   : (is_ds41 ? 0    : (is_gemma4 ? 64   : (is_qwen38 ? 20 : (has_temp ? 0 : 20)))));
+            sp.top_p              = (float) body.num_or("top_p", is_zero_t ? 1.0 : ((is_ds41 || is_ling33) ? 0.95 : (is_gemma4 ? 0.95 : (is_qwen38 ? (pbr.thinking_active ? 0.95 : 0.80) : (has_temp ? 1.0 : 0.95)))));
+            sp.top_k              = (int)   body.int_or("top_k", is_zero_t ? 0   : (is_ds41 ? 0 : (is_ling33 ? 20 : (is_gemma4 ? 64 : (is_qwen38 ? 20 : (has_temp ? 0 : 20))))));
             sp.repetition_penalty = (float) body.num_or("repetition_penalty", body.num_or("repeat_penalty", 1.0));
-            sp.presence_penalty   = (float) body.num_or("presence_penalty", (has_temp || is_ds41 || is_minicpm5 || is_gemma4) ? 0.0 : (is_qwen38 ? (pbr.thinking_active ? 0.0 : 1.5) : 1.5));
+            sp.presence_penalty   = (float) body.num_or("presence_penalty", (has_temp || is_ds41 || is_ling33 || is_minicpm5 || is_gemma4) ? 0.0 : (is_qwen38 ? (pbr.thinking_active ? 0.0 : 1.5) : 1.5));
             sp.seed               = (uint64_t) std::max<int64_t>(0, body.int_or("seed", 0));
             sp.cache_prompt       = body.bool_or("cache_prompt", true);
             for (int32_t sid : tmpl_profile.stop_token_ids) sp.stop_token_ids.push_back(sid);
@@ -4573,6 +4871,14 @@ bool run_openai_server(InferenceEngine & engine, const ServerOptions & opts) {
 
             std::unique_lock<std::mutex> lk(gpu_mtx, std::defer_lock);
             if (engine.parallel_slots() <= 1 && !engine.is_dp()) lk.lock();
+            {
+                std::string vis_err;
+                if (!prepare_ling33_vision_for_request(engine, pbr, vis_err)) {
+                    (void) send_json_response(cfd, 500, "Internal Server Error",
+                                              "{\"error\":{\"message\":" + json_escape(vis_err) + "}}", cors_origin);
+                    return false;
+                }
+            }
             if (stream) {
                 if (!send_sse_headers(cfd, cors_origin)) return false;
                 bool sock_ok = true;

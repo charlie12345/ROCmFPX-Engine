@@ -621,6 +621,103 @@ def quantize_dspark(lib: ctypes.CDLL, dspark_dir: str, out_r0_dir: str,
     )
 
 
+# ---- Native Qwen3-MoE-ViT Vision Encoder Extractor (Rank 0 only, ~0.88 GiB BF16/F32) ----
+
+def extract_vision_rfx(wm: dict[str, str], out_r0_dir: str, scratch_dir: str,
+                       token: str | None, n_conns: int = 8, force: bool = False) -> None:
+    out_path = os.path.join(out_r0_dir, "vision.rfx")
+    if not force and os.path.exists(out_path) and os.path.getsize(out_path) > 100 * 1024 * 1024:
+        print(f"[vision] Already exists: {out_path} ({os.path.getsize(out_path)/1e9:.2f} GB), skipping.", flush=True)
+        return
+
+    vis_keys = sorted(k for k in wm if k.startswith("model.visual.") or k.startswith("linear_proj."))
+    vis_shards = sorted({wm[k] for k in vis_keys})
+    if not vis_keys:
+        print("[vision] No model.visual.* / linear_proj.* keys found in index.json; skipping.", flush=True)
+        return
+
+    t0 = time.time()
+    print(f"[vision] Extracting {len(vis_keys)} vision tensors from {vis_shards} -> {out_path} ...", flush=True)
+    entries: list[tuple[str, str, str, list[int], Any]] = []
+
+    def map_vis_name(k: str) -> tuple[str, str]:
+        # Returns (dst_name, "BF16" | "F32")
+        if k == "model.visual.patch_embed.proj.weight": return "vis.patch_embed.w", "BF16"
+        if k == "model.visual.patch_embed.proj.bias":   return "vis.patch_embed.b", "F32"
+        if k == "model.visual.pos_embed.weight":        return "vis.pos_embed", "F32"
+        if k == "model.visual.merger.norm.weight":      return "vis.merger.norm.w", "F32"
+        if k == "model.visual.merger.norm.bias":        return "vis.merger.norm.b", "F32"
+        if k == "linear_proj.0.weight":                 return "vis.proj0.w", "BF16"
+        if k == "linear_proj.0.bias":                   return "vis.proj0.b", "F32"
+        if k == "linear_proj.2.weight":                 return "vis.proj2.w", "BF16"
+        if k == "linear_proj.2.bias":                   return "vis.proj2.b", "F32"
+        m = re.match(r"^model\.visual\.blocks\.(\d+)\.(.+)$", k)
+        if m:
+            b, sub = int(m.group(1)), m.group(2)
+            tbl = {
+                "norm1.weight": (f"vis.b{b}.norm1.w", "F32"),
+                "norm1.bias":   (f"vis.b{b}.norm1.b", "F32"),
+                "norm2.weight": (f"vis.b{b}.norm2.w", "F32"),
+                "norm2.bias":   (f"vis.b{b}.norm2.b", "F32"),
+                "attn.qkv.weight":  (f"vis.b{b}.qkv.w", "BF16"),
+                "attn.qkv.bias":    (f"vis.b{b}.qkv.b", "F32"),
+                "attn.proj.weight": (f"vis.b{b}.proj.w", "BF16"),
+                "attn.proj.bias":   (f"vis.b{b}.proj.b", "F32"),
+                "mlp.linear_fc1.weight": (f"vis.b{b}.fc1.w", "BF16"),
+                "mlp.linear_fc1.bias":   (f"vis.b{b}.fc1.b", "F32"),
+                "mlp.linear_fc2.weight": (f"vis.b{b}.fc2.w", "BF16"),
+                "mlp.linear_fc2.bias":   (f"vis.b{b}.fc2.b", "F32"),
+            }
+            if sub in tbl:
+                return tbl[sub]
+        raise ValueError(f"Unhandled Ling-3.3 vision tensor: {k}")
+
+    for sh_name in vis_shards:
+        sh_local = os.path.join(scratch_dir, sh_name)
+        downloaded = False
+        if not (os.path.exists(sh_local) and os.path.getsize(sh_local) > 100 * 1024 * 1024):
+            td0 = time.time()
+            sz = download_hf_file(sh_name, sh_local, token, n_conns=n_conns)
+            downloaded = True
+            print(f"[vision] Downloaded {sh_name} ({sz/1e9:.2f} GB in {time.time()-td0:.1f}s)", flush=True)
+        st = SafeTensorReader(sh_local)
+        try:
+            for k in vis_keys:
+                if wm[k] != sh_name:
+                    continue
+                dst_name, dt = map_vis_name(k)
+                if dt == "BF16":
+                    arr = np.ascontiguousarray(st.as_bf16_u16(k), dtype=np.uint16)
+                    if dst_name == "vis.patch_embed.w":
+                        arr = arr.reshape(arr.shape[0], -1)
+                    entries.append((dst_name, "BF16", "ROW_MAJOR", list(arr.shape), arr))
+                else:
+                    arr = np.ascontiguousarray(st.as_f32(k), dtype=np.float32)
+                    entries.append((dst_name, "F32", "ROW_MAJOR", list(arr.shape), arr))
+        finally:
+            st.close()
+            if downloaded and os.path.exists(sh_local):
+                os.remove(sh_local)
+
+    meta = {
+        "kind": "ling33_vision_vit",
+        "arch": "qwen3_moe_vit",
+        "depth": 27,
+        "hidden_size": 1152,
+        "intermediate_size": 4304,
+        "num_heads": 16,
+        "patch_size": 16,
+        "temporal_patch_size": 2,
+        "spatial_merge_size": 2,
+        "num_position_embeddings": 2304,
+        "out_hidden_size": 4096,
+        "mrope_section": [8, 12, 12],
+        "num_tensors": len(entries),
+    }
+    nbytes = write_rfx_local(out_path, entries, meta)
+    print(f"[vision] DONE in {time.time()-t0:.1f}s -> {nbytes/1e9:.2f} GB ({len(entries)} tensors)", flush=True)
+
+
 # ---- Main Target Model Streaming TP=2 Quantizer ----
 
 def main() -> None:
@@ -642,6 +739,7 @@ def main() -> None:
                     help="Download ONLY this MoE layer's HF shard(s), compare MXFP4 vs Q4_16_UNIQ SQNR + SwiGLU output fidelity, delete shard, and exit (0 B disk)")
     ap.add_argument("--conns", type=int, default=8)
     ap.add_argument("--dspark-only", action="store_true")
+    ap.add_argument("--vision-only", action="store_true", help="Extract ONLY vision.rfx (~0.88 GB BF16/F32) on Rank 0 and exit")
     ap.add_argument("--smoke-layer", type=int, default=-1, help="Test only this layer + globals and exit")
     args = ap.parse_args()
 
@@ -710,6 +808,11 @@ def main() -> None:
         download_hf_file("model.safetensors.index.json", idx_path, token, n_conns=4)
     idx = json.loads(Path(idx_path).read_text())
     wm: dict[str, str] = idx["weight_map"]
+
+    if args.vision_only:
+        extract_vision_rfx(wm, args.out_r0, args.scratch_dir, token, n_conns=args.conns, force=args.in_place_replace)
+        shutil.rmtree(args.scratch_dir, ignore_errors=True)
+        return
 
     # ---- Dry-Run Mode: Measure real Ling-3.3 Layer SQNR & SwiGLU output fidelity (MXFP4 vs Q4_16_UNIQ) with 0 B persistent disk! ----
     if args.dry_run_layer >= FIRST_MOE:

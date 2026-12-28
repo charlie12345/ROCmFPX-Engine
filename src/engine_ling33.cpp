@@ -295,9 +295,60 @@ struct Ling33DSparkState {
     bool           graph_tried = false;
 };
 
+struct Ling33VisionBlockWeights {
+    DeviceTensor norm1_w, norm1_b; // F32 [1152]
+    DeviceTensor norm2_w, norm2_b; // F32 [1152]
+    DeviceTensor qkv_w;            // BF16 [3456, 1152]
+    DeviceTensor qkv_b;            // F32 [3456]
+    DeviceTensor proj_w;           // BF16 [1152, 1152]
+    DeviceTensor proj_b;           // F32 [1152]
+    DeviceTensor fc1_w;            // BF16 [4304, 1152]
+    DeviceTensor fc1_b;            // F32 [4304]
+    DeviceTensor fc2_w;            // BF16 [1152, 4304]
+    DeviceTensor fc2_b;            // F32 [1152]
+};
+
+struct Ling33VisionState {
+    static constexpr int DEPTH    = 27;
+    static constexpr int V_H      = 1152;
+    static constexpr int V_FF     = 4304;
+    static constexpr int V_HEADS  = 16;
+    static constexpr int V_HDIM   = 72;
+    static constexpr int V_SIDE   = 48;
+    static constexpr int V_PDIM   = 1536;
+    static constexpr int V_MERGED = 4608;
+    static constexpr int V_OUT    = 4096;
+
+    bool enabled = false;
+    DeviceTensor patch_embed_w; // BF16 [1152, 1536]
+    DeviceTensor patch_embed_b; // F32 [1152]
+    DeviceTensor pos_embed;     // F32 [2304, 1152]
+    Ling33VisionBlockWeights blocks[DEPTH];
+    DeviceTensor merger_norm_w, merger_norm_b; // F32 [1152]
+    DeviceTensor proj0_w;       // BF16 [4096, 4608]
+    DeviceTensor proj0_b;       // F32 [4096]
+    DeviceTensor proj2_w;       // BF16 [4096, 4096]
+    DeviceTensor proj2_b;       // F32 [4096]
+
+    // Dynamic reusable GPU scratch (grown lazily to fit N_p patches)
+    int        cap_patches = 0;
+    float *    d_x         = nullptr; // [cap_p, 1152]
+    float *    d_sub       = nullptr; // [cap_p, 4304] (shared for qkv/fc1/proj/fc2)
+    float *    d_q         = nullptr; // [cap_p, 1152]
+    float *    d_k         = nullptr; // [cap_p, 1152]
+    float *    d_v         = nullptr; // [cap_p, 1152]
+    uint16_t * d_bf16_a    = nullptr; // [cap_p, 4304] (input patches/norm/attn_o/gelu)
+    float *    d_proj_f32  = nullptr; // [cap_p/4, 4096]
+    uint16_t * d_proj_bf16 = nullptr; // [cap_p/4, 4096]
+};
+
 struct Ling33PrefixCkpt {
     bool valid = false;
     int  seq_len = 0;
+    bool has_mrope = false;
+    int  mrope_delta = 0;
+    std::vector<float> mrope_cos; // [seq_len, 32]
+    std::vector<float> mrope_sin; // [seq_len, 32]
     // 63 KDA layers: FP32 state + 3 conv states
     std::vector<std::vector<float>>    kda_states;
     std::vector<std::vector<float>>    conv_states; // concatenated [q,k,v] 3*4096*3 floats
@@ -355,6 +406,21 @@ struct InferenceEngine::Ling33Runtime {
     // RoPE cos/sin tables [max_seq, 32] F32 (rope_theta = 20000000.0)
     float * d_cos = nullptr;
     float * d_sin = nullptr;
+    std::vector<float> h_base_cos; // clean 1D RoPE backup
+    std::vector<float> h_base_sin;
+    bool               mrope_active = false;
+    int                mrope_delta  = 0;
+    std::vector<float> h_mrope_cos; // current multimodal prompt M-RoPE prefix
+    std::vector<float> h_mrope_sin;
+
+    // Native Qwen3-MoE-ViT Vision Encoder (Rank 0) + Active Visual Embeddings (both ranks)
+    Ling33VisionState vis;
+    std::unordered_map<int32_t, int> vis_syn_to_slot;
+    uint16_t * d_vis_embeds_bf16 = nullptr;
+    int        vis_embeds_cap    = 0;
+    int32_t *  d_vis_tok_slots   = nullptr; // [PF_CHUNK]
+    std::vector<int32_t> h_safe_ids;
+    std::vector<int32_t> h_vis_slots;
 
     // Main scratch buffers (allocated once for PF_CHUNK)
     int32_t * d_tok_ids    = nullptr; // [PF_CHUNK]
@@ -421,6 +487,11 @@ bool InferenceEngine::has_ling33_dspark() const {
     return ling33_ != nullptr && ling33_->dspark.enabled;
 }
 
+bool InferenceEngine::has_vision() const {
+    if (!dp_replicas_.empty()) return dp_replicas_[0]->has_vision();
+    return ling33_ != nullptr && ling33_->vis.enabled;
+}
+
 void InferenceEngine::ling33_set_verify_mode(bool on) {
     if (!ling33_) return;
     ling33_->in_verify_mode = on;
@@ -468,6 +539,15 @@ void InferenceEngine::unload_ling33() {
     if (rt.dspark.h_blk_ids)     (void) hipHostFree(rt.dspark.h_blk_ids);
     if (rt.dspark.h_draft_ids)   (void) hipHostFree(rt.dspark.h_draft_ids);
     if (rt.dspark.h_draft_confs) (void) hipHostFree(rt.dspark.h_draft_confs);
+    if (rt.vis.d_x)              (void) hipFree(rt.vis.d_x);
+    if (rt.vis.d_sub)            (void) hipFree(rt.vis.d_sub);
+    if (rt.vis.d_q)              (void) hipFree(rt.vis.d_q);
+    if (rt.vis.d_k)              (void) hipFree(rt.vis.d_k);
+    if (rt.vis.d_v)              (void) hipFree(rt.vis.d_v);
+    if (rt.vis.d_bf16_a)         (void) hipFree(rt.vis.d_bf16_a);
+    if (rt.vis.d_proj_f32)       (void) hipFree(rt.vis.d_proj_f32);
+    if (rt.vis.d_proj_bf16)      (void) hipFree(rt.vis.d_proj_bf16);
+    if (rt.d_vis_embeds_bf16)    (void) hipFree(rt.d_vis_embeds_bf16);
     delete ling33_;
     ling33_ = nullptr;
 }
@@ -563,6 +643,14 @@ bool InferenceEngine::load_ling33() {
         rfx_files.push_back(dspark_path);
     }
 
+    const bool no_vision_env = (std::getenv("ROCMFPX_NO_VISION") && std::atoi(std::getenv("ROCMFPX_NO_VISION")) != 0);
+    const std::string vision_path = base_dir + "/vision.rfx";
+    const bool load_vision = (my_rank == 0) && !no_vision_env &&
+                             std::filesystem::exists(vision_path, ec);
+    if (load_vision) {
+        rfx_files.push_back(vision_path);
+    }
+
     // Parse all 79 tiny RFX headers first (< 5 ms total)
     std::vector<RfxFile> parsed(rfx_files.size());
     size_t total_weight_bytes = 0;
@@ -580,6 +668,42 @@ bool InferenceEngine::load_ling33() {
         if (name == "word_embeddings") return &rt->word_embeddings;
         if (name == "norm")            return &rt->final_norm;
         if (name == "lm_head")         return &rt->lm_head;
+
+        if (name.rfind("vis.", 0) == 0) {
+            auto & v = rt->vis;
+            if (name == "vis.patch_embed.w") return &v.patch_embed_w;
+            if (name == "vis.patch_embed.b") return &v.patch_embed_b;
+            if (name == "vis.pos_embed")     return &v.pos_embed;
+            if (name == "vis.merger.norm.w") return &v.merger_norm_w;
+            if (name == "vis.merger.norm.b") return &v.merger_norm_b;
+            if (name == "vis.proj0.w")       return &v.proj0_w;
+            if (name == "vis.proj0.b")       return &v.proj0_b;
+            if (name == "vis.proj2.w")       return &v.proj2_w;
+            if (name == "vis.proj2.b")       return &v.proj2_b;
+            if (name.size() > 6 && name[4] == 'b') {
+                const size_t dot = name.find('.', 5);
+                if (dot != std::string::npos) {
+                    const int bi = std::atoi(name.substr(5, dot - 5).c_str());
+                    if (bi >= 0 && bi < Ling33VisionState::DEPTH) {
+                        auto & blk = v.blocks[bi];
+                        const std::string sub = name.substr(dot + 1);
+                        if (sub == "norm1.w") return &blk.norm1_w;
+                        if (sub == "norm1.b") return &blk.norm1_b;
+                        if (sub == "norm2.w") return &blk.norm2_w;
+                        if (sub == "norm2.b") return &blk.norm2_b;
+                        if (sub == "qkv.w")   return &blk.qkv_w;
+                        if (sub == "qkv.b")   return &blk.qkv_b;
+                        if (sub == "proj.w")  return &blk.proj_w;
+                        if (sub == "proj.b")  return &blk.proj_b;
+                        if (sub == "fc1.w")   return &blk.fc1_w;
+                        if (sub == "fc1.b")   return &blk.fc1_b;
+                        if (sub == "fc2.w")   return &blk.fc2_w;
+                        if (sub == "fc2.b")   return &blk.fc2_b;
+                    }
+                }
+            }
+            return nullptr;
+        }
 
         if (name.rfind("dspark.", 0) == 0) {
             if (name == "dspark.target_proj")     return &rt->dspark.target_proj;
@@ -786,13 +910,12 @@ bool InferenceEngine::load_ling33() {
 
     // Allocate RoPE tables (rope_theta = 20000000.0, rope_dim = 64 -> 32 pairs)
     {
-        std::vector<float> h_cos, h_sin;
         const double theta = (cfg.rope_freq_base > 0.0f) ? (double) cfg.rope_freq_base : 20000000.0;
-        build_rope_tables(h_cos, h_sin, rt->max_seq, Ling33Runtime::ROPE_DIM, theta);
-        rt->d_cos = (float *) mem_.alloc_vram(0, h_cos.size() * sizeof(float));
-        rt->d_sin = (float *) mem_.alloc_vram(0, h_sin.size() * sizeof(float));
-        (void) hipMemcpy(rt->d_cos, h_cos.data(), h_cos.size() * sizeof(float), hipMemcpyHostToDevice);
-        (void) hipMemcpy(rt->d_sin, h_sin.data(), h_sin.size() * sizeof(float), hipMemcpyHostToDevice);
+        build_rope_tables(rt->h_base_cos, rt->h_base_sin, rt->max_seq, Ling33Runtime::ROPE_DIM, theta);
+        rt->d_cos = (float *) mem_.alloc_vram(0, rt->h_base_cos.size() * sizeof(float));
+        rt->d_sin = (float *) mem_.alloc_vram(0, rt->h_base_sin.size() * sizeof(float));
+        (void) hipMemcpy(rt->d_cos, rt->h_base_cos.data(), rt->h_base_cos.size() * sizeof(float), hipMemcpyHostToDevice);
+        (void) hipMemcpy(rt->d_sin, rt->h_base_sin.data(), rt->h_base_sin.size() * sizeof(float), hipMemcpyHostToDevice);
     }
 
     // Allocate per-layer KV / KDA recurrent state & spec-verify staging buffers
@@ -824,7 +947,8 @@ bool InferenceEngine::load_ling33() {
 
     // Allocate main activation & MoE scratch buffers
     const size_t PF = Ling33Runtime::PF_CHUNK;
-    rt->d_tok_ids    = (int32_t *) mem_.alloc_vram(0, PF * sizeof(int32_t));
+    rt->d_tok_ids       = (int32_t *) mem_.alloc_vram(0, PF * sizeof(int32_t));
+    rt->d_vis_tok_slots = (int32_t *) mem_.alloc_vram(0, PF * sizeof(int32_t));
     rt->d_h          = (float *)   mem_.alloc_vram(0, PF * Ling33Runtime::H * sizeof(float));
     rt->d_norm       = (float *)   mem_.alloc_vram(0, PF * Ling33Runtime::H * sizeof(float));
     rt->d_sub        = (float *)   mem_.alloc_vram(0, PF * Ling33Runtime::H * sizeof(float));
@@ -936,6 +1060,10 @@ bool InferenceEngine::load_ling33() {
         ds.d_ctx_kv  = (float *) mem_.alloc_vram(0, inj_max * 576u * sizeof(float));
     }
 
+    if (load_vision && rt->vis.patch_embed_w.ptr && rt->vis.proj2_w.ptr) {
+        rt->vis.enabled = true;
+    }
+
     ling33_ = rt;
     reset_ling33_state();
 
@@ -945,15 +1073,244 @@ bool InferenceEngine::load_ling33() {
     const bool exps_uniq = (rt->layers[Ling33Runtime::FIRST_MOE].exps_gate.type == TensorType::Q4_16_UNIQ);
     std::fprintf(stderr,
                  "rocmfpx[ling33]: Loaded Ling-3.3-flash %s-Tuned rank %d/%d (%s, 72L [63 KDA + 9 CSA], "
-                 "512E %s + Q8_0 trunk, weights=%.2f GiB, VRAM=%.2f GiB, ctx=%d, DSpark=%s) in %.2f s (%.2f GB/s)\n",
+                 "512E %s + Q8_0 trunk, weights=%.2f GiB, VRAM=%.2f GiB, ctx=%d, DSpark=%s, Vision=%s) in %.2f s (%.2f GB/s)\n",
                  exps_uniq ? "UniQ4" : "MXFP4",
                  my_rank, world, comm_.transport_desc().c_str(),
                  exps_uniq ? "Q4_16_UNIQ" : "MXFP4",
                  w_gib, vram_gib, rt->max_seq,
                  rt->dspark.enabled ? "ON (3L MLA+128E, B=5)" : "OFF",
+                 rt->vis.enabled ? "ON (27L Qwen3-MoE-ViT)" : "OFF",
                  rt->load_ms / 1000.0,
                  (rt->load_ms > 0.0) ? ((double) total_weight_bytes / (rt->load_ms * 1e6)) : 0.0);
     return true;
+}
+
+// =============================================================================
+// 1b. Native Qwen3-MoE-ViT Vision Encoder & 3D M-RoPE Context
+// =============================================================================
+
+bool InferenceEngine::encode_ling33_image(const VisionPatches & vp, std::vector<uint16_t> & out_embeds_bf16) {
+    out_embeds_bf16.clear();
+    if (!ling33_ || !ling33_->vis.enabled) return false;
+    auto & rt  = *ling33_;
+    auto & vis = rt.vis;
+    RankState & rs = ranks_[0];
+    if (!rs.kctx.blas) return false;
+
+    const int gh = vp.grid_h;
+    const int gw = vp.grid_w;
+    if (gh <= 0 || gw <= 0 || (gh & 1) != 0 || (gw & 1) != 0) return false;
+    const int N_p = gh * gw;
+    const int N_v = N_p / 4;
+    if (N_p != vp.n_patches || N_v <= 0 ||
+        vp.patches.size() < (size_t) N_p * (size_t) Ling33VisionState::V_PDIM) {
+        return false;
+    }
+
+    (void) hipSetDevice(rt.device_id);
+    hipStream_t st = mem_.compute_stream(0);
+
+    // Lazily allocate / grow reusable ViT scratch buffers to fit N_p patches
+    if (N_p > vis.cap_patches) {
+        if (vis.d_x)         (void) hipFree(vis.d_x);
+        if (vis.d_sub)       (void) hipFree(vis.d_sub);
+        if (vis.d_q)         (void) hipFree(vis.d_q);
+        if (vis.d_k)         (void) hipFree(vis.d_k);
+        if (vis.d_v)         (void) hipFree(vis.d_v);
+        if (vis.d_bf16_a)    (void) hipFree(vis.d_bf16_a);
+        if (vis.d_proj_f32)  (void) hipFree(vis.d_proj_f32);
+        if (vis.d_proj_bf16) (void) hipFree(vis.d_proj_bf16);
+        vis.d_x = vis.d_sub = vis.d_q = vis.d_k = vis.d_v = vis.d_proj_f32 = nullptr;
+        vis.d_bf16_a = vis.d_proj_bf16 = nullptr;
+        vis.cap_patches = 0;
+
+        const int new_cap  = ((std::max(N_p, 256) + 255) / 256) * 256;
+        const int new_vcap = new_cap / 4;
+        bool ok = true;
+        ok = ok && (hipMalloc((void **) &vis.d_x,         (size_t) new_cap  * Ling33VisionState::V_H   * sizeof(float))    == hipSuccess);
+        ok = ok && (hipMalloc((void **) &vis.d_sub,       (size_t) new_cap  * Ling33VisionState::V_FF  * sizeof(float))    == hipSuccess);
+        ok = ok && (hipMalloc((void **) &vis.d_q,         (size_t) new_cap  * Ling33VisionState::V_H   * sizeof(float))    == hipSuccess);
+        ok = ok && (hipMalloc((void **) &vis.d_k,         (size_t) new_cap  * Ling33VisionState::V_H   * sizeof(float))    == hipSuccess);
+        ok = ok && (hipMalloc((void **) &vis.d_v,         (size_t) new_cap  * Ling33VisionState::V_H   * sizeof(float))    == hipSuccess);
+        ok = ok && (hipMalloc((void **) &vis.d_bf16_a,    (size_t) new_cap  * Ling33VisionState::V_FF  * sizeof(uint16_t)) == hipSuccess);
+        ok = ok && (hipMalloc((void **) &vis.d_proj_f32,  (size_t) new_vcap * Ling33VisionState::V_OUT * sizeof(float))    == hipSuccess);
+        ok = ok && (hipMalloc((void **) &vis.d_proj_bf16, (size_t) new_vcap * Ling33VisionState::V_OUT * sizeof(uint16_t)) == hipSuccess);
+        if (!ok) {
+            std::fprintf(stderr, "rocmfpx[ling33-vis]: VRAM scratch alloc failed for N_p=%d\n", N_p);
+            return false;
+        }
+        vis.cap_patches = new_cap;
+    }
+
+    const double tv0 = l33_now_ms();
+    (void) rocblas_set_stream(rs.kctx.blas, st);
+    const float one = 1.0f, zero = 0.0f;
+    auto bf16_gemm = [&](int M, int N, int K, const void * W_bf16, const void * X_bf16, float * Y_f32) {
+        // Row-major Y[N, M] = X[N, K] @ W[M, K]^T  <==>  Col-major Y_col[M, N] = W_col[K, M]^T @ X_col[K, N]
+        (void) rocblas_gemm_ex(
+            rs.kctx.blas, rocblas_operation_transpose, rocblas_operation_none,
+            (rocblas_int) M, (rocblas_int) N, (rocblas_int) K, &one,
+            W_bf16, rocblas_datatype_bf16_r, (rocblas_int) K,
+            X_bf16, rocblas_datatype_bf16_r, (rocblas_int) K, &zero,
+            Y_f32, rocblas_datatype_f32_r, (rocblas_int) M,
+            Y_f32, rocblas_datatype_f32_r, (rocblas_int) M,
+            rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
+    };
+
+    // 1. Patch embedding: [N_p, 1536] -> BF16 -> [N_p, 1152] + bias + bilinear 48x48 pos_embed
+    (void) hipMemcpyAsync(vis.d_sub, vp.patches.data(),
+                          (size_t) N_p * Ling33VisionState::V_PDIM * sizeof(float), hipMemcpyHostToDevice, st);
+    launch_ling33_vis_f32_to_bf16(vis.d_sub, vis.d_bf16_a, (int64_t) N_p * Ling33VisionState::V_PDIM, st);
+    bf16_gemm(Ling33VisionState::V_H, N_p, Ling33VisionState::V_PDIM, vis.patch_embed_w.ptr, vis.d_bf16_a, vis.d_x);
+    launch_ling33_vis_bias_add(vis.d_x, nullptr, (const float *) vis.patch_embed_b.ptr, nullptr,
+                               N_p, Ling33VisionState::V_H, /*add_sub=*/false, st);
+    launch_ling33_vis_pos_embed_add(vis.d_x, (const float *) vis.pos_embed.ptr,
+                                    gh, gw, Ling33VisionState::V_SIDE, Ling33VisionState::V_H, st);
+
+    // 2. 27 ViT Transformer blocks (LayerNorm 1e-6 -> QKV + 2D RoPE -> FlashAttn -> Proj -> LN -> MLP tanh-GELU)
+    for (int b = 0; b < Ling33VisionState::DEPTH; ++b) {
+        const auto & blk = vis.blocks[b];
+        launch_ling33_vis_layernorm(vis.d_x, (const float *) blk.norm1_w.ptr, (const float *) blk.norm1_b.ptr,
+                                    nullptr, vis.d_bf16_a, N_p, Ling33VisionState::V_H, 1e-6f, st);
+        bf16_gemm(3 * Ling33VisionState::V_H, N_p, Ling33VisionState::V_H, blk.qkv_w.ptr, vis.d_bf16_a, vis.d_sub);
+        launch_ling33_vis_rope_split_qkv(vis.d_sub, (const float *) blk.qkv_b.ptr,
+                                         vis.d_q, vis.d_k, vis.d_v,
+                                         gh, gw, Ling33VisionState::V_HEADS, Ling33VisionState::V_HDIM, st);
+        launch_ling33_vis_flash_attn(vis.d_q, vis.d_k, vis.d_v, vis.d_bf16_a,
+                                     N_p, Ling33VisionState::V_HEADS, Ling33VisionState::V_HDIM, st);
+        bf16_gemm(Ling33VisionState::V_H, N_p, Ling33VisionState::V_H, blk.proj_w.ptr, vis.d_bf16_a, vis.d_sub);
+        launch_ling33_vis_bias_add(vis.d_x, vis.d_sub, (const float *) blk.proj_b.ptr, nullptr,
+                                   N_p, Ling33VisionState::V_H, /*add_sub=*/true, st);
+
+        launch_ling33_vis_layernorm(vis.d_x, (const float *) blk.norm2_w.ptr, (const float *) blk.norm2_b.ptr,
+                                    nullptr, vis.d_bf16_a, N_p, Ling33VisionState::V_H, 1e-6f, st);
+        bf16_gemm(Ling33VisionState::V_FF, N_p, Ling33VisionState::V_H, blk.fc1_w.ptr, vis.d_bf16_a, vis.d_sub);
+        launch_ling33_vis_bias_gelu_bf16(vis.d_sub, (const float *) blk.fc1_b.ptr, vis.d_bf16_a,
+                                         N_p, Ling33VisionState::V_FF, /*use_tanh_approx=*/true, st);
+        bf16_gemm(Ling33VisionState::V_H, N_p, Ling33VisionState::V_FF, blk.fc2_w.ptr, vis.d_bf16_a, vis.d_sub);
+        launch_ling33_vis_bias_add(vis.d_x, vis.d_sub, (const float *) blk.fc2_b.ptr, nullptr,
+                                   N_p, Ling33VisionState::V_H, /*add_sub=*/true, st);
+    }
+
+    // 3. PatchMerger LayerNorm (1e-6) + 2x2 merge view [N_v, 4608] -> linear_proj (exact erf GELU!) -> [N_v, 4096] BF16
+    launch_ling33_vis_layernorm(vis.d_x, (const float *) vis.merger_norm_w.ptr, (const float *) vis.merger_norm_b.ptr,
+                                nullptr, vis.d_bf16_a, N_p, Ling33VisionState::V_H, 1e-6f, st);
+    bf16_gemm(Ling33VisionState::V_OUT, N_v, Ling33VisionState::V_MERGED, vis.proj0_w.ptr, vis.d_bf16_a, vis.d_proj_f32);
+    launch_ling33_vis_bias_gelu_bf16(vis.d_proj_f32, (const float *) vis.proj0_b.ptr, vis.d_proj_bf16,
+                                     N_v, Ling33VisionState::V_OUT, /*use_tanh_approx=*/false, st);
+    bf16_gemm(Ling33VisionState::V_OUT, N_v, Ling33VisionState::V_OUT, vis.proj2_w.ptr, vis.d_proj_bf16, vis.d_proj_f32);
+    launch_ling33_vis_bias_add(vis.d_proj_f32, nullptr, (const float *) vis.proj2_b.ptr, vis.d_proj_bf16,
+                               N_v, Ling33VisionState::V_OUT, /*add_sub=*/false, st);
+
+    out_embeds_bf16.resize((size_t) N_v * Ling33VisionState::V_OUT);
+    (void) hipMemcpyAsync(out_embeds_bf16.data(), vis.d_proj_bf16,
+                          out_embeds_bf16.size() * sizeof(uint16_t), hipMemcpyDeviceToHost, st);
+    (void) hipStreamSynchronize(st);
+
+    const double vis_ms = l33_now_ms() - tv0;
+    std::fprintf(stderr, "rocmfpx[ling33-vis]: encoded %dx%d grid (%d patches -> %d vis tokens) in %.1f ms\n",
+                 gw * 16, gh * 16, N_p, N_v, vis_ms);
+    return true;
+}
+
+void InferenceEngine::set_ling33_vision_context(const std::vector<int32_t> & syn_ids,
+                                                const std::vector<uint16_t> & embeds_bf16,
+                                                const std::vector<float> & mrope_cos,
+                                                const std::vector<float> & mrope_sin,
+                                                int mrope_n_pos, int mrope_delta) {
+    if (!ling33_) return;
+    auto & rt = *ling33_;
+    const int n_vis = (int) syn_ids.size();
+    const int n_pos = std::clamp(mrope_n_pos, 0, rt.max_seq);
+
+    // Replicate visual embeddings + 3D M-RoPE table to Rank 1 over Dual-USB4 control plane
+    if (comm_.is_usb4_distributed() && rt.tp_rank == 0 && comm_.ctrl().is_connected()) {
+        DistCmdHeader hdr{};
+        hdr.cmd   = (uint32_t) DistCmdType::LING33_SET_VISION_CTX;
+        hdr.arg0  = (int32_t) n_vis;
+        hdr.arg1  = (int32_t) n_pos;
+        hdr.flags = (uint32_t) (int32_t) mrope_delta;
+        if (comm_.ctrl().send_cmd(hdr)) {
+            if (n_vis > 0) {
+                (void) comm_.ctrl().send_exact(syn_ids.data(), (size_t) n_vis * sizeof(int32_t));
+                (void) comm_.ctrl().send_exact(embeds_bf16.data(), (size_t) n_vis * Ling33Runtime::H * sizeof(uint16_t));
+            }
+            if (n_pos > 0) {
+                (void) comm_.ctrl().send_exact(mrope_cos.data(), (size_t) n_pos * 32u * sizeof(float));
+                (void) comm_.ctrl().send_exact(mrope_sin.data(), (size_t) n_pos * 32u * sizeof(float));
+            }
+        }
+    }
+
+    (void) hipSetDevice(rt.device_id);
+    hipStream_t st = mem_.compute_stream(0);
+
+    rt.vis_syn_to_slot.clear();
+    rt.vis_syn_to_slot.reserve((size_t) std::max(n_vis, 1));
+    for (int i = 0; i < n_vis; ++i) {
+        rt.vis_syn_to_slot[syn_ids[(size_t) i]] = i;
+    }
+    if (n_vis > 0 && embeds_bf16.size() >= (size_t) n_vis * Ling33Runtime::H) {
+        if (n_vis > rt.vis_embeds_cap) {
+            if (rt.d_vis_embeds_bf16) (void) hipFree(rt.d_vis_embeds_bf16);
+            rt.d_vis_embeds_bf16 = nullptr;
+            rt.vis_embeds_cap = 0;
+            const int new_cap = ((n_vis + 255) / 256) * 256;
+            if (hipMalloc((void **) &rt.d_vis_embeds_bf16,
+                          (size_t) new_cap * Ling33Runtime::H * sizeof(uint16_t)) == hipSuccess) {
+                rt.vis_embeds_cap = new_cap;
+            }
+        }
+        if (rt.d_vis_embeds_bf16) {
+            (void) hipMemcpyAsync(rt.d_vis_embeds_bf16, embeds_bf16.data(),
+                                  (size_t) n_vis * Ling33Runtime::H * sizeof(uint16_t),
+                                  hipMemcpyHostToDevice, st);
+        }
+    }
+
+    // Upload exact 3D M-RoPE prefix [0..n_pos-1] AND shift tail [n_pos..max_seq-1] by mrope_delta!
+    if (n_pos > 0 && mrope_cos.size() >= (size_t) n_pos * 32u && mrope_sin.size() >= (size_t) n_pos * 32u) {
+        (void) hipMemcpyAsync(rt.d_cos, mrope_cos.data(), (size_t) n_pos * 32u * sizeof(float), hipMemcpyHostToDevice, st);
+        (void) hipMemcpyAsync(rt.d_sin, mrope_sin.data(), (size_t) n_pos * 32u * sizeof(float), hipMemcpyHostToDevice, st);
+
+        if (n_pos < rt.max_seq) {
+            const int src_start = std::clamp(n_pos + mrope_delta, 0, rt.max_seq - 1);
+            const int tail_len  = std::min(rt.max_seq - n_pos, rt.max_seq - src_start);
+            if (tail_len > 0) {
+                (void) hipMemcpyAsync(rt.d_cos + (size_t) n_pos * 32u,
+                                      rt.h_base_cos.data() + (size_t) src_start * 32u,
+                                      (size_t) tail_len * 32u * sizeof(float), hipMemcpyHostToDevice, st);
+                (void) hipMemcpyAsync(rt.d_sin + (size_t) n_pos * 32u,
+                                      rt.h_base_sin.data() + (size_t) src_start * 32u,
+                                      (size_t) tail_len * 32u * sizeof(float), hipMemcpyHostToDevice, st);
+            }
+        }
+        rt.mrope_active = true;
+        rt.mrope_delta  = mrope_delta;
+        rt.h_mrope_cos.assign(mrope_cos.begin(), mrope_cos.begin() + (size_t) n_pos * 32u);
+        rt.h_mrope_sin.assign(mrope_sin.begin(), mrope_sin.begin() + (size_t) n_pos * 32u);
+    }
+    (void) hipStreamSynchronize(st);
+}
+
+void InferenceEngine::reset_ling33_mrope_if_active() {
+    if (!ling33_ || !ling33_->mrope_active) return;
+    auto & rt = *ling33_;
+    if (comm_.is_usb4_distributed() && rt.tp_rank == 0 && comm_.ctrl().is_connected()) {
+        DistCmdHeader hdr{};
+        hdr.cmd = (uint32_t) DistCmdType::LING33_RESET_MROPE;
+        (void) comm_.ctrl().send_cmd(hdr);
+    }
+    (void) hipSetDevice(rt.device_id);
+    hipStream_t st = mem_.compute_stream(0);
+    (void) hipMemcpyAsync(rt.d_cos, rt.h_base_cos.data(), rt.h_base_cos.size() * sizeof(float), hipMemcpyHostToDevice, st);
+    (void) hipMemcpyAsync(rt.d_sin, rt.h_base_sin.data(), rt.h_base_sin.size() * sizeof(float), hipMemcpyHostToDevice, st);
+    (void) hipStreamSynchronize(st);
+    rt.mrope_active = false;
+    rt.mrope_delta  = 0;
+    rt.h_mrope_cos.clear();
+    rt.h_mrope_sin.clear();
+    rt.vis_syn_to_slot.clear();
 }
 
 // =============================================================================
@@ -1041,10 +1398,37 @@ bool InferenceEngine::forward_chunk_ling33(const int32_t * token_ids, int n_toke
         const int cur_pos = pos + done;
         const bool is_last_chunk = (done + cur_T == n_tokens);
 
-        // 1. Token embedding lookup (BF16 -> F32)
-        (void) hipMemcpyAsync(rt.d_tok_ids, token_ids + done, (size_t) cur_T * sizeof(int32_t), hipMemcpyHostToDevice, st);
-        launch_ling33_embed_bf16((const uint16_t *) rt.word_embeddings.ptr, rt.d_tok_ids, rt.d_h,
-                                 cur_T, Ling33Runtime::H, st);
+        // 1. Token embedding lookup (BF16 -> F32), replacing negative synthetic visual IDs with encoded ViT embeddings!
+        bool has_vis_in_chunk = false;
+        for (int t = 0; t < cur_T; ++t) {
+            if (token_ids[done + t] < 0) { has_vis_in_chunk = true; break; }
+        }
+        if (!has_vis_in_chunk) {
+            (void) hipMemcpyAsync(rt.d_tok_ids, token_ids + done, (size_t) cur_T * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            launch_ling33_embed_bf16((const uint16_t *) rt.word_embeddings.ptr, rt.d_tok_ids, rt.d_h,
+                                     cur_T, Ling33Runtime::H, st);
+        } else {
+            rt.h_safe_ids.resize((size_t) cur_T);
+            rt.h_vis_slots.assign((size_t) cur_T, -1);
+            for (int t = 0; t < cur_T; ++t) {
+                const int32_t id = token_ids[done + t];
+                if (id < 0) {
+                    rt.h_safe_ids[(size_t) t] = 157157; // safe <|image_pad|> fallback index
+                    auto it = rt.vis_syn_to_slot.find(id);
+                    if (it != rt.vis_syn_to_slot.end()) rt.h_vis_slots[(size_t) t] = it->second;
+                } else {
+                    rt.h_safe_ids[(size_t) t] = id;
+                }
+            }
+            (void) hipMemcpyAsync(rt.d_tok_ids,       rt.h_safe_ids.data(),  (size_t) cur_T * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            (void) hipMemcpyAsync(rt.d_vis_tok_slots, rt.h_vis_slots.data(), (size_t) cur_T * sizeof(int32_t), hipMemcpyHostToDevice, st);
+            launch_ling33_embed_bf16((const uint16_t *) rt.word_embeddings.ptr, rt.d_tok_ids, rt.d_h,
+                                     cur_T, Ling33Runtime::H, st);
+            if (rt.d_vis_embeds_bf16) {
+                launch_ling33_scatter_vis_embeds_bf16(rt.d_h, rt.d_vis_embeds_bf16, rt.d_vis_tok_slots,
+                                                      cur_T, Ling33Runtime::H, st);
+            }
+        }
 
         // Dual-USB4 Dual-Batch Overlap (DBO) for prefill (cur_T >= 256)
         const int dbo_T0 = (cur_T / 2) & ~15;
@@ -1719,8 +2103,14 @@ void InferenceEngine::save_ling33_prefix_checkpoint(int slot, const std::vector<
     auto & ck = rt.ckpts[slot];
     const int slen = (int) prefix_tokens.size();
     ck = Ling33PrefixCkpt{};
-    ck.valid   = true;
-    ck.seq_len = slen;
+    ck.valid       = true;
+    ck.seq_len     = slen;
+    ck.has_mrope   = rt.mrope_active;
+    ck.mrope_delta = rt.mrope_delta;
+    if (rt.mrope_active && (size_t) slen * 32u <= rt.h_mrope_cos.size()) {
+        ck.mrope_cos.assign(rt.h_mrope_cos.begin(), rt.h_mrope_cos.begin() + (size_t) slen * 32u);
+        ck.mrope_sin.assign(rt.h_mrope_sin.begin(), rt.h_mrope_sin.begin() + (size_t) slen * 32u);
+    }
 
     if (slen <= 0) return;
 

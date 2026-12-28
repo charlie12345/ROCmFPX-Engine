@@ -2414,4 +2414,339 @@ void launch_ling33_embed_bf16(const uint16_t * embd_bf16, const int32_t * tok_id
                        embd_bf16, tok_ids, out_f32, T, D);
 }
 
+// =============================================================================
+// 16. Ling-3.3 Native Qwen3-MoE-ViT Vision Encoder Kernels (27L, D=1152, 16x72)
+// =============================================================================
+
+__global__ void k_ling33_vis_f32_to_bf16(const float * __restrict__ src,
+                                         uint16_t * __restrict__ dst,
+                                         int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = l33_f32_to_bf16(src[i]);
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_ling33_vis_layernorm(const float * __restrict__ x,
+                            const float * __restrict__ w,
+                            const float * __restrict__ b,
+                            float * __restrict__ y_f32,
+                            uint16_t * __restrict__ y_bf16,
+                            int N, int D, float eps) {
+    const int r = (int) blockIdx.x;
+    if (r >= N) return;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int wid  = tid >> 5;
+    const float * xr = x + (int64_t) r * D;
+
+    float s = 0.0f;
+    for (int d = tid; d < D; d += 256) s += xr[d];
+    s = l33_warp_sum(s);
+    __shared__ float sm[8];
+    if (lane == 0) sm[wid] = s;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < 8) ? sm[lane] : 0.0f;
+        t = l33_warp_sum(t);
+        if (lane == 0) sm[0] = t / (float) D;
+    }
+    __syncthreads();
+    const float mean = sm[0];
+
+    float sq = 0.0f;
+    for (int d = tid; d < D; d += 256) {
+        const float v = xr[d] - mean;
+        sq += v * v;
+    }
+    sq = l33_warp_sum(sq);
+    if (lane == 0) sm[wid] = sq;
+    __syncthreads();
+    if (wid == 0) {
+        float t = (lane < 8) ? sm[lane] : 0.0f;
+        t = l33_warp_sum(t);
+        if (lane == 0) sm[0] = rsqrtf(t / (float) D + eps);
+    }
+    __syncthreads();
+    const float inv = sm[0];
+
+    float * yr = y_f32 ? (y_f32 + (int64_t) r * D) : nullptr;
+    uint16_t * yb = y_bf16 ? (y_bf16 + (int64_t) r * D) : nullptr;
+    for (int d = tid; d < D; d += 256) {
+        const float val = (xr[d] - mean) * inv * w[d] + b[d];
+        if (yr) yr[d] = val;
+        if (yb) yb[d] = l33_f32_to_bf16(val);
+    }
+}
+
+__global__ void k_ling33_vis_pos_embed_add(float * __restrict__ x,
+                                           const float * __restrict__ pos_embed,
+                                           int grid_h, int grid_w, int side, int D) {
+    const int p = (int) blockIdx.x;
+    const int N_p = grid_h * grid_w;
+    if (p >= N_p) return;
+    const int gw_m = grid_w / 2;
+    const int blk  = p >> 2;
+    const int sub  = p & 3;
+    const int ih   = (blk / gw_m) * 2 + (sub >> 1);
+    const int iw   = (blk % gw_m) * 2 + (sub & 1);
+
+    const float hf = (grid_h > 1) ? ((float) ih * (float) (side - 1) / (float) (grid_h - 1)) : 0.0f;
+    const float wf = (grid_w > 1) ? ((float) iw * (float) (side - 1) / (float) (grid_w - 1)) : 0.0f;
+    const int h0 = (int) hf;
+    const int w0 = (int) wf;
+    const int h1 = min(h0 + 1, side - 1);
+    const int w1 = min(w0 + 1, side - 1);
+    const float dh = hf - (float) h0;
+    const float dw = wf - (float) w0;
+    const float w11 = dh * dw;
+    const float w10 = dh - w11;
+    const float w01 = dw - w11;
+    const float w00 = 1.0f - dh - w01;
+
+    const float * p00 = pos_embed + (int64_t) (h0 * side + w0) * D;
+    const float * p01 = pos_embed + (int64_t) (h0 * side + w1) * D;
+    const float * p10 = pos_embed + (int64_t) (h1 * side + w0) * D;
+    const float * p11 = pos_embed + (int64_t) (h1 * side + w1) * D;
+    float * xr = x + (int64_t) p * D;
+    for (int d = (int) threadIdx.x; d < D; d += (int) blockDim.x) {
+        xr[d] += w00 * p00[d] + w01 * p01[d] + w10 * p10[d] + w11 * p11[d];
+    }
+}
+
+__global__ void k_ling33_vis_rope_split_qkv(const float * __restrict__ qkv,
+                                            const float * __restrict__ bias,
+                                            float * __restrict__ Q,
+                                            float * __restrict__ K,
+                                            float * __restrict__ V,
+                                            int grid_h, int grid_w, int H, int D) {
+    const int p = (int) blockIdx.x;
+    const int h = (int) blockIdx.y;
+    const int N_p = grid_h * grid_w;
+    if (p >= N_p || h >= H) return;
+    const int half = D >> 1; // 36
+    const int qtr  = half >> 1; // 18
+    const int i = (int) threadIdx.x;
+    if (i >= half) return;
+
+    const int gw_m = grid_w / 2;
+    const int blk  = p >> 2;
+    const int sub  = p & 3;
+    const int ih   = (blk / gw_m) * 2 + (sub >> 1);
+    const int iw   = (blk % gw_m) * 2 + (sub & 1);
+
+    const int dim_tot = H * D; // 1152
+    const int64_t row_off = (int64_t) p * (int64_t) (3 * dim_tot);
+    const int c0 = h * D + i;
+    const int c1 = c0 + half;
+
+    const float q0 = qkv[row_off + c0] + bias[c0];
+    const float q1 = qkv[row_off + c1] + bias[c1];
+    const float k0 = qkv[row_off + dim_tot + c0] + bias[dim_tot + c0];
+    const float k1 = qkv[row_off + dim_tot + c1] + bias[dim_tot + c1];
+    const float v0 = qkv[row_off + 2 * dim_tot + c0] + bias[2 * dim_tot + c0];
+    const float v1 = qkv[row_off + 2 * dim_tot + c1] + bias[2 * dim_tot + c1];
+
+    const int fi = (i < qtr) ? i : (i - qtr);
+    const float coord = (i < qtr) ? (float) ih : (float) iw;
+    const float inv_f = powf(10000.0f, -((float) (2 * fi)) / (float) half);
+    const float ang = coord * inv_f;
+    float s_v, c_v;
+    sincosf(ang, &s_v, &c_v);
+
+    const int64_t out_off = ((int64_t) h * (int64_t) N_p + (int64_t) p) * D;
+    Q[out_off + i]        = q0 * c_v - q1 * s_v;
+    Q[out_off + i + half] = q1 * c_v + q0 * s_v;
+    K[out_off + i]        = k0 * c_v - k1 * s_v;
+    K[out_off + i + half] = k1 * c_v + k0 * s_v;
+    V[out_off + i]        = v0;
+    V[out_off + i + half] = v1;
+}
+
+// Tiled Bidirectional FlashAttention for Vision ViT (D <= 96, specialized for D=72, O(N_p) VRAM!)
+// Grid: (ceil(N_p / 4), H), Block: (32, 4)
+__global__ __launch_bounds__(128, 2)
+void k_ling33_vis_flash_attn(const float * __restrict__ Q,
+                             const float * __restrict__ K,
+                             const float * __restrict__ V,
+                             uint16_t * __restrict__ O_bf16,
+                             int N_p, int H, int D) {
+    const int h    = (int) blockIdx.y;
+    const int wid  = (int) threadIdx.y;
+    const int lane = (int) threadIdx.x;
+    const int q_r  = (int) blockIdx.x * 4 + wid;
+    const int tid  = wid * 32 + lane;
+    if (h >= H) return;
+
+    const float scale = rsqrtf((float) D);
+    const float * Qh = Q + (int64_t) h * (int64_t) N_p * D;
+    const float * Kh = K + (int64_t) h * (int64_t) N_p * D;
+    const float * Vh = V + (int64_t) h * (int64_t) N_p * D;
+
+    float qr0 = 0.0f, qr1 = 0.0f, qr2 = 0.0f;
+    if (q_r < N_p) {
+        const float * qp = Qh + (int64_t) q_r * D;
+        if (lane < D)      qr0 = qp[lane] * scale;
+        if (lane + 32 < D) qr1 = qp[lane + 32] * scale;
+        if (lane + 64 < D) qr2 = qp[lane + 64] * scale;
+    }
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f;
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+
+    constexpr int BK = 32;
+    __shared__ float s_k[BK][76]; // padded to avoid bank conflicts
+    __shared__ float s_v[BK][76];
+
+    for (int k0 = 0; k0 < N_p; k0 += BK) {
+        const int kc = min(BK, N_p - k0);
+        const int total_el = kc * D;
+        for (int idx = tid; idx < total_el; idx += 128) {
+            const int kr = idx / D;
+            const int kd = idx % D;
+            s_k[kr][kd] = Kh[(int64_t) (k0 + kr) * D + kd];
+            s_v[kr][kd] = Vh[(int64_t) (k0 + kr) * D + kd];
+        }
+        __syncthreads();
+
+        if (q_r < N_p) {
+            for (int kr = 0; kr < kc; ++kr) {
+                float dot = 0.0f;
+                if (lane < D)      dot = fmaf(qr0, s_k[kr][lane], dot);
+                if (lane + 32 < D) dot = fmaf(qr1, s_k[kr][lane + 32], dot);
+                if (lane + 64 < D) dot = fmaf(qr2, s_k[kr][lane + 64], dot);
+                const float sc = l33_warp_sum(dot);
+
+                const float m_new = fmaxf(m_i, sc);
+                const float a = expf(m_i - m_new);
+                const float b = expf(sc - m_new);
+                l_i = l_i * a + b;
+                if (lane < D)      o0 = o0 * a + b * s_v[kr][lane];
+                if (lane + 32 < D) o1 = o1 * a + b * s_v[kr][lane + 32];
+                if (lane + 64 < D) o2 = o2 * a + b * s_v[kr][lane + 64];
+                m_i = m_new;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (q_r < N_p) {
+        const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        uint16_t * op = O_bf16 + (int64_t) q_r * (int64_t) (H * D) + (int64_t) h * D;
+        if (lane < D)      op[lane]      = l33_f32_to_bf16(o0 * inv_l);
+        if (lane + 32 < D) op[lane + 32] = l33_f32_to_bf16(o1 * inv_l);
+        if (lane + 64 < D) op[lane + 64] = l33_f32_to_bf16(o2 * inv_l);
+    }
+}
+
+__global__ void k_ling33_vis_bias_gelu_bf16(const float * __restrict__ x,
+                                            const float * __restrict__ bias,
+                                            uint16_t * __restrict__ out_bf16,
+                                            int N, int D, int use_tanh) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t tot = (int64_t) N * D;
+    if (idx >= tot) return;
+    const int c = (int) (idx % D);
+    const float v = x[idx] + bias[c];
+    float g;
+    if (use_tanh) {
+        constexpr float kSqrt2OverPi = 0.7978845608028654f;
+        g = 0.5f * v * (1.0f + tanhf(kSqrt2OverPi * (v + 0.044715f * v * v * v)));
+    } else {
+        constexpr float kInvSqrt2 = 0.7071067811865475f;
+        g = 0.5f * v * (1.0f + erff(v * kInvSqrt2));
+    }
+    out_bf16[idx] = l33_f32_to_bf16(g);
+}
+
+__global__ void k_ling33_vis_bias_add(float * __restrict__ dst,
+                                      const float * __restrict__ sub,
+                                      const float * __restrict__ bias,
+                                      uint16_t * __restrict__ opt_bf16,
+                                      int N, int D, int add_sub) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t tot = (int64_t) N * D;
+    if (idx >= tot) return;
+    const int c = (int) (idx % D);
+    const float val = (add_sub ? (dst[idx] + sub[idx]) : dst[idx]) + (bias ? bias[c] : 0.0f);
+    dst[idx] = val;
+    if (opt_bf16) opt_bf16[idx] = l33_f32_to_bf16(val);
+}
+
+__global__ void k_ling33_scatter_vis_embeds_bf16(float * __restrict__ d_h,
+                                                 const uint16_t * __restrict__ d_vis_bf16,
+                                                 const int32_t * __restrict__ d_tok_slots,
+                                                 int cur_T, int D) {
+    const int t = (int) blockIdx.x;
+    if (t >= cur_T) return;
+    const int slot = d_tok_slots[t];
+    if (slot < 0) return;
+    const uint16_t * src = d_vis_bf16 + (int64_t) slot * D;
+    float * dst = d_h + (int64_t) t * D;
+    for (int d = (int) threadIdx.x; d < D; d += (int) blockDim.x) {
+        dst[d] = l33_bf16_to_f32(src[d]);
+    }
+}
+
+void launch_ling33_vis_f32_to_bf16(const float * src_f32, uint16_t * dst_bf16, int64_t n, hipStream_t stream) {
+    if (n <= 0) return;
+    hipLaunchKernelGGL(k_ling33_vis_f32_to_bf16, dim3((uint32_t) ((n + 255) / 256)), dim3(256), 0, stream,
+                       src_f32, dst_bf16, n);
+}
+
+void launch_ling33_vis_layernorm(const float * x, const float * w, const float * b,
+                                 float * y_f32, uint16_t * y_bf16,
+                                 int N, int D, float eps, hipStream_t stream) {
+    if (N <= 0 || D <= 0) return;
+    hipLaunchKernelGGL(k_ling33_vis_layernorm, dim3((uint32_t) N), dim3(256), 0, stream,
+                       x, w, b, y_f32, y_bf16, N, D, eps);
+}
+
+void launch_ling33_vis_pos_embed_add(float * x, const float * pos_embed,
+                                     int grid_h, int grid_w, int side, int D, hipStream_t stream) {
+    const int N_p = grid_h * grid_w;
+    if (N_p <= 0) return;
+    hipLaunchKernelGGL(k_ling33_vis_pos_embed_add, dim3((uint32_t) N_p), dim3(256), 0, stream,
+                       x, pos_embed, grid_h, grid_w, side, D);
+}
+
+void launch_ling33_vis_rope_split_qkv(const float * qkv_f32, const float * qkv_bias,
+                                      float * Q_hnd, float * K_hnd, float * V_hnd,
+                                      int grid_h, int grid_w, int H, int D, hipStream_t stream) {
+    const int N_p = grid_h * grid_w;
+    if (N_p <= 0 || H <= 0) return;
+    hipLaunchKernelGGL(k_ling33_vis_rope_split_qkv, dim3((uint32_t) N_p, (uint32_t) H), dim3((uint32_t) (D / 2)), 0, stream,
+                       qkv_f32, qkv_bias, Q_hnd, K_hnd, V_hnd, grid_h, grid_w, H, D);
+}
+
+void launch_ling33_vis_flash_attn(const float * Q_hnd, const float * K_hnd, const float * V_hnd,
+                                  uint16_t * O_nd_bf16, int N_p, int H, int D, hipStream_t stream) {
+    if (N_p <= 0 || H <= 0) return;
+    hipLaunchKernelGGL(k_ling33_vis_flash_attn, dim3((uint32_t) ((N_p + 3) / 4), (uint32_t) H), dim3(32, 4), 0, stream,
+                       Q_hnd, K_hnd, V_hnd, O_nd_bf16, N_p, H, D);
+}
+
+void launch_ling33_vis_bias_gelu_bf16(const float * x_f32, const float * bias, uint16_t * out_bf16,
+                                      int N, int D, bool use_tanh_approx, hipStream_t stream) {
+    const int64_t tot = (int64_t) N * D;
+    if (tot <= 0) return;
+    hipLaunchKernelGGL(k_ling33_vis_bias_gelu_bf16, dim3((uint32_t) ((tot + 255) / 256)), dim3(256), 0, stream,
+                       x_f32, bias, out_bf16, N, D, use_tanh_approx ? 1 : 0);
+}
+
+void launch_ling33_vis_bias_add(float * dst_f32, const float * sub_f32, const float * bias,
+                                uint16_t * opt_dst_bf16, int N, int D, bool add_sub, hipStream_t stream) {
+    const int64_t tot = (int64_t) N * D;
+    if (tot <= 0) return;
+    hipLaunchKernelGGL(k_ling33_vis_bias_add, dim3((uint32_t) ((tot + 255) / 256)), dim3(256), 0, stream,
+                       dst_f32, sub_f32, bias, opt_dst_bf16, N, D, add_sub ? 1 : 0);
+}
+
+void launch_ling33_scatter_vis_embeds_bf16(float * d_h_f32, const uint16_t * d_vis_bf16,
+                                           const int32_t * d_tok_slots, int cur_T, int D, hipStream_t stream) {
+    if (cur_T <= 0 || D <= 0) return;
+    hipLaunchKernelGGL(k_ling33_scatter_vis_embeds_bf16, dim3((uint32_t) cur_T), dim3(256), 0, stream,
+                       d_h_f32, d_vis_bf16, d_tok_slots, cur_T, D);
+}
+
 } // namespace rocmfpx

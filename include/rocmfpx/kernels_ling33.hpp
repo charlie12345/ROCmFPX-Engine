@@ -231,4 +231,30 @@ void launch_ling33_f32_linear(const float * X, const float * W, float * Y,
 void launch_ling33_embed_bf16(const uint16_t * embd_bf16, const int32_t * tok_ids,
                               float * out_f32, int T, int D, hipStream_t stream);
 
+// 16. Ling-3.3 Native Qwen3-MoE-ViT Vision Encoder Kernels (27L, H=1152, 16H x 72D, FF=4304, linear_proj -> 4096)
+void launch_ling33_vis_f32_to_bf16(const float * src_f32, uint16_t * dst_bf16, int64_t n, hipStream_t stream);
+
+void launch_ling33_vis_layernorm(const float * x, const float * w, const float * b,
+                                 float * y_f32, uint16_t * y_bf16,
+                                 int N, int D, float eps, hipStream_t stream);
+
+void launch_ling33_vis_pos_embed_add(float * x, const float * pos_embed,
+                                     int grid_h, int grid_w, int side, int D, hipStream_t stream);
+
+void launch_ling33_vis_rope_split_qkv(const float * qkv_f32, const float * qkv_bias,
+                                      float * Q_hnd, float * K_hnd, float * V_hnd,
+                                      int grid_h, int grid_w, int H, int D, hipStream_t stream);
+
+void launch_ling33_vis_flash_attn(const float * Q_hnd, const float * K_hnd, const float * V_hnd,
+                                  uint16_t * O_nd_bf16, int N_p, int H, int D, hipStream_t stream);
+
+void launch_ling33_vis_bias_gelu_bf16(const float * x_f32, const float * bias, uint16_t * out_bf16,
+                                      int N, int D, bool use_tanh_approx, hipStream_t stream);
+
+void launch_ling33_vis_bias_add(float * dst_f32, const float * sub_f32, const float * bias,
+                                uint16_t * opt_dst_bf16, int N, int D, bool add_sub, hipStream_t stream);
+
+void launch_ling33_scatter_vis_embeds_bf16(float * d_h_f32, const uint16_t * d_vis_bf16,
+                                           const int32_t * d_tok_slots, int cur_T, int D, hipStream_t stream);
+
 } // namespace rocmfpx

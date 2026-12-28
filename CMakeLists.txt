@@ -63,6 +63,7 @@ set(ROCMFPX_CORE_SOURCES
     src/engine_ds41.cpp
     src/engine_nemochonk.cpp
     src/engine_ling33.cpp
+    src/vision.cpp
     src/server.cpp
 )
 if(WIN32)
@@ -153,11 +154,24 @@ target_link_libraries(rocmfpx_core PUBLIC
 )
 
 if(NOT WIN32)
-    target_link_libraries(rocmfpx_core PUBLIC pthread)
+    target_link_libraries(rocmfpx_core PUBLIC pthread ${CMAKE_DL_LIBS})
 else()
     # Winsock lives in ws2_32 on Windows; silence MSVC UCRT deprecation noise in .hip/.cpp files.
     target_compile_definitions(rocmfpx_core PUBLIC _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
     target_link_libraries(rocmfpx_core PUBLIC ws2_32)
+endif()
+
+find_package(PNG QUIET)
+if(PNG_FOUND)
+    target_link_libraries(rocmfpx_core PUBLIC PNG::PNG)
+    target_compile_definitions(rocmfpx_core PUBLIC ROCMFPX_HAS_PNG=1)
+    message(STATUS "ROCmFPX Engine: Native PNG vision decode enabled")
+endif()
+find_package(JPEG QUIET)
+if(JPEG_FOUND)
+    target_link_libraries(rocmfpx_core PUBLIC JPEG::JPEG)
+    target_compile_definitions(rocmfpx_core PUBLIC ROCMFPX_HAS_JPEG=1)
+    message(STATUS "ROCmFPX Engine: Native JPEG vision decode enabled")
 endif()
 
 if(ROCMFPX_HAS_RCCL)

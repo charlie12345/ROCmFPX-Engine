@@ -7793,6 +7793,14 @@ bool InferenceEngine::generate(const std::string & prompt, int max_new_tokens, R
     if (prompt_ids.empty()) prompt_ids.push_back(std::max(0, gguf_.config().bos_token_id));
     out.prompt_tokens = (int) prompt_ids.size();
 
+    if (ling33_) {
+        bool has_vis_tok = false;
+        for (int32_t t : prompt_ids) {
+            if (t < 0) { has_vis_tok = true; break; }
+        }
+        if (!has_vis_tok) reset_ling33_mrope_if_active();
+    }
+
     // Prefill
     const double t_pre0 = now_ms();
     std::vector<int32_t> first_arg;
@@ -9022,6 +9030,14 @@ bool InferenceEngine::generate_tokens(const std::vector<int32_t> & prompt_ids_in
         return false;
     }
     out.prompt_tokens = (int) prompt_ids.size();
+
+    if (ling33_) {
+        bool has_vis_tok = false;
+        for (int32_t t : prompt_ids) {
+            if (t < 0) { has_vis_tok = true; break; }
+        }
+        if (!has_vis_tok) reset_ling33_mrope_if_active();
+    }
 
     const bool is_greedy = (sp.temperature <= 1e-6f || sp.top_k == 1) &&
                            (sp.repetition_penalty == 1.0f) &&
@@ -10453,6 +10469,29 @@ bool InferenceEngine::run_worker_loop() {
                 } else {
                     (void) restore_prefix_checkpoint((int) hdr.arg0);
                 }
+                break;
+            }
+            case DistCmdType::LING33_SET_VISION_CTX: {
+                const int n_vis = (int) hdr.arg0;
+                const int n_pos = (int) hdr.arg1;
+                const int delta = (int32_t) hdr.flags;
+                std::vector<int32_t>  sids((size_t) std::max(0, n_vis));
+                std::vector<uint16_t> embs((size_t) std::max(0, n_vis) * 4096u);
+                std::vector<float>    mcos((size_t) std::max(0, n_pos) * 32u);
+                std::vector<float>    msin((size_t) std::max(0, n_pos) * 32u);
+                if (n_vis > 0) {
+                    if (!comm_.ctrl().recv_exact(sids.data(), sids.size() * sizeof(int32_t))) return false;
+                    if (!comm_.ctrl().recv_exact(embs.data(), embs.size() * sizeof(uint16_t))) return false;
+                }
+                if (n_pos > 0) {
+                    if (!comm_.ctrl().recv_exact(mcos.data(), mcos.size() * sizeof(float))) return false;
+                    if (!comm_.ctrl().recv_exact(msin.data(), msin.size() * sizeof(float))) return false;
+                }
+                if (ling33_) set_ling33_vision_context(sids, embs, mcos, msin, n_pos, delta);
+                break;
+            }
+            case DistCmdType::LING33_RESET_MROPE: {
+                if (ling33_) reset_ling33_mrope_if_active();
                 break;
             }
             case DistCmdType::FETCH_LOGITS: {
@@ -12719,6 +12758,14 @@ bool InferenceEngine::generate_tokens_batched(const std::vector<int32_t> & promp
         return false;
     }
     out.prompt_tokens = (int) prompt_ids.size();
+
+    if (ling33_) {
+        bool has_vis_tok = false;
+        for (int32_t t : prompt_ids) {
+            if (t < 0) { has_vis_tok = true; break; }
+        }
+        if (!has_vis_tok) reset_ling33_mrope_if_active();
+    }
 
     auto req = std::make_shared<BatchedRequest>();
     req->prompt_ids     = std::move(prompt_ids);
