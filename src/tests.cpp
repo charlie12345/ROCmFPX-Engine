@@ -8475,6 +8475,165 @@ bool test_ling33_primitives_parity(int dev_id) {
         ok &= pass4;
     }
 
+    // 5. Strix Halo (gfx11) Q4_16_UNIQ Grouped MoE Parity (T=1, T=6 verify, T=72 Dual-Bucket 32/64 BF16-WMMA)
+    {
+        const int E = 16, K_m = 256, FF = 128, TK = 4;
+        const int nb_k = K_m / 32, nb_ff = FF / 32;
+        const size_t TB = 16u * 18u;
+        const size_t gu_e_bytes = (size_t) (FF / 16) * (size_t) nb_k * TB;
+        const size_t dn_e_bytes = (size_t) (K_m / 16) * (size_t) nb_ff * TB;
+
+        auto ue4m3_host = [](uint8_t x) -> double {
+            const uint32_t u = (x < 0x7Fu) ? (uint32_t) x : 0u;
+            const bool sub = (u < 8u);
+            const uint32_t bits = (u << 20) + ((sub ? 120u : 119u) << 23);
+            float f = 0.0f;
+            std::memcpy(&f, &bits, 4);
+            return (double) (sub ? (f - (1.0f / 128.0f)) : f);
+        };
+        auto pack_swiz_uniq = [&](int n_rows, int n_cols, std::vector<uint8_t> & swiz, std::vector<double> & ref_f64) {
+            const int nt = n_rows / 16, nb = n_cols / 32;
+            swiz.assign((size_t) E * (size_t) nt * (size_t) nb * TB, 0u);
+            ref_f64.assign((size_t) E * (size_t) n_rows * (size_t) n_cols, 0.0);
+            for (int e = 0; e < E; ++e) {
+                uint8_t * pe = swiz.data() + (size_t) e * (size_t) nt * (size_t) nb * TB;
+                for (int t = 0; t < nt; ++t) {
+                    for (int bk = 0; bk < nb; ++bk) {
+                        uint8_t * blk = pe + ((size_t) t * (size_t) nb + (size_t) bk) * TB;
+                        uint32_t * q32 = (uint32_t *) blk;
+                        uint16_t * sc16 = (uint16_t *) (blk + 256);
+                        for (int r = 0; r < 16; ++r) {
+                            const uint8_t s0 = (uint8_t) (28 + (rng() % 24u));
+                            const uint8_t s1 = (uint8_t) (28 + (rng() % 24u));
+                            sc16[r] = (uint16_t) s0 | ((uint16_t) s1 << 8);
+                            const double d0 = ue4m3_host(s0), d1 = ue4m3_host(s1);
+                            uint8_t qs[16];
+                            for (int j = 0; j < 16; ++j) {
+                                const int qlo = (int) (rng() % 16u) - 8;
+                                const int qhi = (int) (rng() % 16u) - 8;
+                                qs[j] = (uint8_t) ((qlo & 0xF) | ((qhi & 0xF) << 4));
+                                const size_t row = (size_t) e * n_rows + (size_t) (t * 16 + r);
+                                ref_f64[row * n_cols + bk * 32 + j]      = (double) qlo * d0;
+                                ref_f64[row * n_cols + bk * 32 + 16 + j] = (double) qhi * d1;
+                            }
+                            uint32_t w[4];
+                            std::memcpy(w, qs, 16);
+                            for (int k = 0; k < 4; ++k) q32[k * 16 + r] = w[k];
+                        }
+                    }
+                }
+            }
+        };
+
+        std::vector<uint8_t> h_wg, h_wu, h_wd;
+        std::vector<double> r_wg, r_wu, r_wd;
+        pack_swiz_uniq(FF, K_m, h_wg, r_wg);
+        pack_swiz_uniq(FF, K_m, h_wu, r_wu);
+        pack_swiz_uniq(K_m, FF, h_wd, r_wd);
+        std::vector<float> h_gs(E), h_us(E), h_ds(E);
+        for (int e = 0; e < E; ++e) {
+            h_gs[e] = 0.7f + 0.05f * e;
+            h_us[e] = 1.1f - 0.03f * e;
+            h_ds[e] = 0.8f + 0.04f * e;
+        }
+
+        KernelContext kctx_u;
+        const bool ki_ok = kctx_u.init(dev_id, 4ull << 20, 4ull << 20, st, false);
+        void * d_wg = nullptr; void * d_wu = nullptr; void * d_wd = nullptr;
+        float * d_gs = nullptr; float * d_us = nullptr; float * d_ds = nullptr;
+        void * d_scr = nullptr;
+        (void) hipMalloc(&d_wg, h_wg.size()); (void) hipMalloc(&d_wu, h_wu.size()); (void) hipMalloc(&d_wd, h_wd.size());
+        (void) hipMalloc(&d_gs, E * 4); (void) hipMalloc(&d_us, E * 4); (void) hipMalloc(&d_ds, E * 4);
+        (void) hipMalloc(&d_scr, 16ull << 20);
+        (void) hipMemcpy(d_wg, h_wg.data(), h_wg.size(), hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_wu, h_wu.data(), h_wu.size(), hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_wd, h_wd.data(), h_wd.size(), hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_gs, h_gs.data(), E * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_us, h_us.data(), E * 4, hipMemcpyHostToDevice);
+        (void) hipMemcpy(d_ds, h_ds.data(), E * 4, hipMemcpyHostToDevice);
+
+        DeviceTensor Wg{}, Wu{}, Wd{};
+        Wg.ptr = d_wg; Wg.type = TensorType::Q4_16_UNIQ; Wg.layout = WeightLayout::AMD_TILE16_SWIZ;
+        Wg.ne[0] = K_m; Wg.ne[1] = FF; Wg.ne[2] = E; Wg.nbytes = gu_e_bytes * E; Wg.expert_scales_dev = d_gs;
+        Wu = Wg; Wu.ptr = d_wu; Wu.expert_scales_dev = d_us;
+        Wd.ptr = d_wd; Wd.type = TensorType::Q4_16_UNIQ; Wd.layout = WeightLayout::AMD_TILE16_SWIZ;
+        Wd.ne[0] = FF; Wd.ne[1] = K_m; Wd.ne[2] = E; Wd.nbytes = dn_e_bytes * E; Wd.expert_scales_dev = d_ds;
+
+        auto run_case = [&](int T_case) -> double {
+            std::vector<float> hx((size_t) T_case * K_m);
+            std::vector<int32_t> hids((size_t) T_case * TK);
+            std::vector<float> hwts((size_t) T_case * TK);
+            for (auto & v : hx) v = dist(rng) * 0.45f;
+            for (int t = 0; t < T_case; ++t) {
+                // Force expert 0 to receive >32 tokens when T_case==72 so BOTH t32 AND t64 WMMA buckets are tested!
+                for (int k = 0; k < TK; ++k) {
+                    hids[(size_t) t * TK + k] = (k == 0 && T_case >= 64) ? 0 : ((t * 3 + k * 5 + 1) % E);
+                    hwts[(size_t) t * TK + k] = 0.25f + 0.1f * k;
+                }
+            }
+            float * dx = nullptr; float * dy = nullptr; int32_t * did = nullptr; float * dwt = nullptr;
+            (void) hipMalloc(&dx, hx.size() * 4); (void) hipMalloc(&dy, hx.size() * 4);
+            (void) hipMalloc(&did, hids.size() * 4); (void) hipMalloc(&dwt, hwts.size() * 4);
+            (void) hipMemcpy(dx, hx.data(), hx.size() * 4, hipMemcpyHostToDevice);
+            (void) hipMemset(dy, 0, hx.size() * 4);
+            (void) hipMemcpy(did, hids.data(), hids.size() * 4, hipMemcpyHostToDevice);
+            (void) hipMemcpy(dwt, hwts.data(), hwts.size() * 4, hipMemcpyHostToDevice);
+
+            const float lim = 10.0f;
+            const bool launched = launch_strix_uniq4_16_moe_grouped(kctx_u, Wg, Wu, Wd, dx, dy, did, dwt,
+                                                                    d_scr, 16ull << 20, T_case, TK, lim, st);
+            std::vector<float> hy(hx.size(), 0.0f);
+            (void) hipMemcpy(hy.data(), dy, hy.size() * 4, hipMemcpyDeviceToHost);
+            (void) hipStreamSynchronize(st);
+            (void) hipFree(dx); (void) hipFree(dy); (void) hipFree(did); (void) hipFree(dwt);
+            if (!launched) return 1.0;
+
+            std::vector<double> ref(hx.size(), 0.0);
+            for (int t = 0; t < T_case; ++t) {
+                for (int k = 0; k < TK; ++k) {
+                    const int e = hids[(size_t) t * TK + k];
+                    const double wt = (double) hwts[(size_t) t * TK + k] * (double) h_ds[e];
+                    std::vector<double> h_mid(FF, 0.0);
+                    for (int m = 0; m < FF; ++m) {
+                        double gv = 0.0, uv = 0.0;
+                        const double * rg = &r_wg[((size_t) e * FF + m) * K_m];
+                        const double * ru = &r_wu[((size_t) e * FF + m) * K_m];
+                        for (int c = 0; c < K_m; ++c) {
+                            gv += rg[c] * (double) hx[(size_t) t * K_m + c];
+                            uv += ru[c] * (double) hx[(size_t) t * K_m + c];
+                        }
+                        gv *= (double) h_gs[e];
+                        uv *= (double) h_us[e];
+                        if (gv > lim) gv = lim;
+                        if (uv > lim) uv = lim;
+                        if (uv < -lim) uv = -lim;
+                        h_mid[m] = (gv / (1.0 + std::exp(-gv))) * uv;
+                    }
+                    for (int c = 0; c < K_m; ++c) {
+                        double acc = 0.0;
+                        const double * rd = &r_wd[((size_t) e * K_m + c) * FF];
+                        for (int m = 0; m < FF; ++m) acc += rd[m] * h_mid[m];
+                        ref[(size_t) t * K_m + c] += acc * wt;
+                    }
+                }
+            }
+            return rel_l2(hy, ref);
+        };
+
+        const double e_t1  = ki_ok ? run_case(1)  : 1.0;
+        const double e_t6  = ki_ok ? run_case(6)  : 1.0;
+        const double e_t72 = ki_ok ? run_case(72) : 1.0;
+        const bool pass5   = ki_ok && (e_t1 < 1.5e-2) && (e_t6 < 1.5e-2) && (e_t72 < 1.5e-2);
+        std::printf("  Strix Q4_16_UNIQ MoE (T1=%.2e, T6=%.2e, T72-WMMA=%.2e) | %s\n",
+                    e_t1, e_t6, e_t72, pass5 ? "PASS" : "FAIL");
+        ok &= pass5;
+
+        (void) hipFree(d_wg); (void) hipFree(d_wu); (void) hipFree(d_wd);
+        (void) hipFree(d_gs); (void) hipFree(d_us); (void) hipFree(d_ds);
+        (void) hipFree(d_scr);
+        kctx_u.destroy();
+    }
+
     (void) hipStreamDestroy(st);
     return ok;
 }

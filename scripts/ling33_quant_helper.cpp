@@ -1,14 +1,21 @@
 // Fast OpenMP C++20 Quantizer Helper for Ling-3.3-flash -> ROCmFPX (AMD_TILE16_SWIZ)
-// Produces bit-exact GGML MXFP4 (17B/32, MSE-optimal E8M0) and Q8_0 (34B/32)
+// Produces bit-exact GGML MXFP4 (17B/32, MSE-optimal E8M0), Q8_0 (34B/32), and
+// Q4_16_UNIQ (18B/32, dual per-16 UE4M3 via external Apache-2.0 libuniq_quant.so plugin)
 // pre-swizzled identically to MemoryManager::preswizzle_tile16() in src/memory.cpp.
 //
-// Build: g++ -O3 -march=native -fopenmp -shared -fPIC scripts/ling33_quant_helper.cpp -o build/libling33_quant.so
+// Build: g++ -O3 -march=native -fopenmp -shared -fPIC -Iinclude scripts/ling33_quant_helper.cpp -ldl -o build/libling33_quant.so
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <omp.h>
+#include <vector>
+
+#include "rocmfpx/uniq_plugin.h"
 
 namespace {
 
@@ -218,6 +225,227 @@ static inline void quant_block_q8_0(const float * __restrict__ x,
     }
     out_d16 = d16;
     sum_err2 += err;
+}
+
+// External Apache-2.0 UniQ plugin handle (loaded dynamically via ROCMFPX_UNIQ_PLUGIN / libuniq_quant.so)
+static void * g_uniq_dl = nullptr;
+static const RocmfpxUniqPluginAPI * g_uniq_api = nullptr;
+
+static inline float ue4m3_to_f32_host(uint8_t x) {
+    const uint32_t u = (x < 0x7Fu) ? (uint32_t) x : 0u;
+    const bool sub = (u < 8u);
+    const uint32_t bits = (u << 20) + ((sub ? 120u : 119u) << 23);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return sub ? (f - (1.0f / 128.0f)) : f;
+}
+
+// Quantize a contiguous FP32 [n_rows, n_cols] matrix into Q4_16_UNIQ AMD_TILE16_SWIZ
+// using the loaded Apache-2.0 UniQ plugin (16-phase sub-UE4M3 plane .scale + per-16 MSE UE4M3).
+static double quant_matrix_f32_to_uniq4_tile16_impl(const float * src,
+                                                    uint8_t * dst_swiz,
+                                                    int n_rows, int n_cols,
+                                                    float * out_plane_scale,
+                                                    int parallel) {
+    const int n_blocks_k = n_cols / 32;
+    const int n_tiles    = (n_rows + 15) / 16;
+    const size_t tile_blk_bytes = 16u * 18u;
+    const size_t total_elems = (size_t) n_rows * (size_t) n_cols;
+
+    float amax = 0.0f;
+    double tot_sig2 = 0.0;
+    #pragma omp parallel for schedule(static) reduction(max:amax) reduction(+:tot_sig2) if(parallel)
+    for (size_t i = 0; i < total_elems; ++i) {
+        const float v = src[i];
+        const float av = std::fabs(v);
+        if (av > amax) amax = av;
+        tot_sig2 += (double) v * (double) v;
+    }
+
+    if (amax < 1e-30f || !g_uniq_api) {
+        std::memset(dst_swiz, 0, (size_t) n_tiles * (size_t) n_blocks_k * tile_blk_bytes);
+        if (out_plane_scale) *out_plane_scale = 1.0f;
+        return 99.9;
+    }
+
+    // Place amax/7.5 near 128.0 (middle of UE4M3 normal range [0.0078125 .. 240.0])
+    const float base_sc = std::max(amax / (7.5f * 128.0f), 1e-7f);
+    int32_t kp_lo = -7, kp_hi = 8;
+    float pow_denom = 128.0f;
+    if (g_uniq_api->plane_scale_grid) {
+        g_uniq_api->plane_scale_grid(&kp_lo, &kp_hi, &pow_denom);
+    }
+
+    const int n_kp = kp_hi - kp_lo + 1;
+    const int step_r = std::max(1, n_rows / 64);
+    std::vector<double> kp_err((size_t) n_kp, 1e300);
+    std::vector<float>  kp_sc((size_t) n_kp, base_sc);
+
+    #pragma omp parallel for schedule(static) if(parallel)
+    for (int ki = 0; ki < n_kp; ++ki) {
+        const int32_t kp = kp_lo + ki;
+        const float mult = std::pow(2.0f, (float) kp / pow_denom);
+        const float cand_sc = base_sc * mult;
+        if (amax / cand_sc > 7.5f * 235.0f) continue;
+        const float cand_inv = 1.0f / cand_sc;
+        std::vector<float> scaled((size_t) n_cols);
+        double pe = 0.0;
+        for (int r = 0; r < n_rows; r += step_r) {
+            const float * sr = src + (size_t) r * (size_t) n_cols;
+            for (int c = 0; c < n_cols; ++c) scaled[(size_t) c] = sr[c] * cand_inv;
+            double re = 0.0;
+            g_uniq_api->quantize_row_uniq4_16(scaled.data(), nullptr, n_cols, nullptr, &re);
+            pe += re * (double) cand_sc * (double) cand_sc;
+        }
+        kp_sc[(size_t) ki]  = cand_sc;
+        kp_err[(size_t) ki] = pe;
+    }
+
+    float best_sc = base_sc;
+    double best_pe = 1e300;
+    for (int ki = 0; ki < n_kp; ++ki) {
+        if (kp_err[(size_t) ki] < best_pe) {
+            best_pe = kp_err[(size_t) ki];
+            best_sc = kp_sc[(size_t) ki];
+        }
+    }
+    if (out_plane_scale) *out_plane_scale = best_sc;
+
+    const float inv_sc = 1.0f / best_sc;
+    const double sc2 = (double) best_sc * (double) best_sc;
+    double tot_err2 = 0.0;
+
+    #pragma omp parallel for schedule(static) reduction(+:tot_err2) if(parallel)
+    for (int t = 0; t < n_tiles; ++t) {
+        std::vector<float>   scaled((size_t) n_cols);
+        std::vector<uint8_t> lin_row((size_t) n_blocks_k * 18u);
+        uint8_t * dt = dst_swiz + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+        for (int r = 0; r < 16; ++r) {
+            const int rr = t * 16 + r;
+            if (rr < n_rows) {
+                const float * sr = src + (size_t) rr * (size_t) n_cols;
+                for (int c = 0; c < n_cols; ++c) scaled[(size_t) c] = sr[c] * inv_sc;
+                double re = 0.0;
+                g_uniq_api->quantize_row_uniq4_16(scaled.data(), lin_row.data(), n_cols, nullptr, &re);
+                tot_err2 += re * sc2;
+                for (int bk = 0; bk < n_blocks_k; ++bk) {
+                    const uint8_t * lb = lin_row.data() + (size_t) bk * 18u;
+                    uint8_t *  db   = dt + (size_t) bk * tile_blk_bytes;
+                    uint32_t * q32  = (uint32_t *) db;
+                    uint16_t * sc16 = (uint16_t *) (db + 256);
+                    uint32_t w[4];
+                    std::memcpy(w, lb, 16);
+                    q32[0 * 16 + r] = w[0];
+                    q32[1 * 16 + r] = w[1];
+                    q32[2 * 16 + r] = w[2];
+                    q32[3 * 16 + r] = w[3];
+                    sc16[r] = (uint16_t) lb[16] | ((uint16_t) lb[17] << 8);
+                }
+            } else {
+                for (int bk = 0; bk < n_blocks_k; ++bk) {
+                    uint8_t *  db   = dt + (size_t) bk * tile_blk_bytes;
+                    uint32_t * q32  = (uint32_t *) db;
+                    uint16_t * sc16 = (uint16_t *) (db + 256);
+                    q32[0 * 16 + r] = 0u;
+                    q32[1 * 16 + r] = 0u;
+                    q32[2 * 16 + r] = 0u;
+                    q32[3 * 16 + r] = 0u;
+                    sc16[r] = 0u;
+                }
+            }
+        }
+    }
+
+    if (tot_err2 <= 1e-30) return 99.9;
+    return 10.0 * std::log10(tot_sig2 / tot_err2);
+}
+
+static void transform_and_quant_expert_f32_uniq4(const float * G_in,
+                                                 const float * U_in,
+                                                 const float * D_in,
+                                                 int ff_loc, int H, int ff_stride_D, int ff_off_D,
+                                                 int allow_sinq,
+                                                 uint8_t * dst_g, uint8_t * dst_u, uint8_t * dst_d,
+                                                 float * out_sg, float * out_su, float * out_sd,
+                                                 double * out_sqnr_g, double * out_sqnr_u, double * out_sqnr_d) {
+    // 1. Compute per-neuron column max (down) and row max (up) for Paired MoE Permutation + SINQ Balancing
+    std::vector<float> w_dn_max((size_t) ff_loc, 0.0f);
+    std::vector<float> w_up_max((size_t) ff_loc, 0.0f);
+    float up_amax = 0.0f;
+
+    #pragma omp parallel for schedule(static) reduction(max:up_amax)
+    for (int j = 0; j < ff_loc; ++j) {
+        const float * ur = U_in + (size_t) j * (size_t) H;
+        float um = 0.0f;
+        for (int c = 0; c < H; ++c) {
+            const float av = std::fabs(ur[c]);
+            if (av > um) um = av;
+        }
+        w_up_max[(size_t) j] = um;
+        if (um > up_amax) up_amax = um;
+
+        float dm = 0.0f;
+        const int col = ff_off_D + j;
+        for (int r = 0; r < H; ++r) {
+            const float av = std::fabs(D_in[(size_t) r * (size_t) ff_stride_D + (size_t) col]);
+            if (av > dm) dm = av;
+        }
+        w_dn_max[(size_t) j] = dm;
+    }
+
+    std::vector<uint16_t> perm((size_t) ff_loc);
+    std::vector<float> alpha((size_t) ff_loc, 1.0f);
+    std::vector<float> h_dn_out((size_t) ff_loc, 1.0f);
+    if (g_uniq_api && g_uniq_api->compute_expert_transform) {
+        g_uniq_api->compute_expert_transform(ff_loc, w_dn_max.data(), w_up_max.data(), up_amax,
+                                             nullptr, perm.data(), alpha.data(), h_dn_out.data());
+    } else {
+        for (int j = 0; j < ff_loc; ++j) perm[(size_t) j] = (uint16_t) j;
+    }
+    // Layers with post-SiLU swiglu_limit > 0 (Ling-3.3 L64..L71) must keep alpha=1.0 so clamp([-lim,lim]) stays exact!
+    // Paired permutation perm[] remains 100% mathematically invariant on ALL layers.
+    if (!allow_sinq) {
+        std::fill(alpha.begin(), alpha.end(), 1.0f);
+    }
+
+    // 2. Materialize permuted + SINQ-balanced local matrices
+    std::vector<float> G_loc((size_t) ff_loc * (size_t) H);
+    std::vector<float> U_loc((size_t) ff_loc * (size_t) H);
+    std::vector<float> D_loc((size_t) H * (size_t) ff_loc);
+
+    #pragma omp parallel for schedule(static)
+    for (int k = 0; k < ff_loc; ++k) {
+        const int j = (int) perm[(size_t) k];
+        const float a = alpha[(size_t) j];
+        std::memcpy(G_loc.data() + (size_t) k * (size_t) H,
+                    G_in + (size_t) j * (size_t) H,
+                    (size_t) H * sizeof(float));
+        const float * ur = U_in + (size_t) j * (size_t) H;
+        float * ud = U_loc.data() + (size_t) k * (size_t) H;
+        for (int c = 0; c < H; ++c) ud[c] = ur[c] * a;
+    }
+
+    std::vector<float> inv_alpha_perm((size_t) ff_loc);
+    for (int k = 0; k < ff_loc; ++k) {
+        const int j = (int) perm[(size_t) k];
+        inv_alpha_perm[(size_t) k] = 1.0f / alpha[(size_t) j];
+    }
+    #pragma omp parallel for schedule(static)
+    for (int r = 0; r < H; ++r) {
+        const float * dr = D_in + (size_t) r * (size_t) ff_stride_D + (size_t) ff_off_D;
+        float * dd = D_loc.data() + (size_t) r * (size_t) ff_loc;
+        for (int k = 0; k < ff_loc; ++k) {
+            dd[k] = dr[perm[(size_t) k]] * inv_alpha_perm[(size_t) k];
+        }
+    }
+
+    // 3. Quantize G_loc, U_loc, D_loc -> Q4_16_UNIQ AMD_TILE16_SWIZ + per-expert FP32 .scale
+    const double sg = quant_matrix_f32_to_uniq4_tile16_impl(G_loc.data(), dst_g, ff_loc, H, out_sg, 1);
+    const double su = quant_matrix_f32_to_uniq4_tile16_impl(U_loc.data(), dst_u, ff_loc, H, out_su, 1);
+    const double sd = quant_matrix_f32_to_uniq4_tile16_impl(D_loc.data(), dst_d, H, ff_loc, out_sd, 1);
+    if (out_sqnr_g) *out_sqnr_g = sg;
+    if (out_sqnr_u) *out_sqnr_u = su;
+    if (out_sqnr_d) *out_sqnr_d = sd;
 }
 
 } // namespace
@@ -558,6 +786,142 @@ void dequant_mxfp4_tile16_to_f32(const uint8_t * src, float * dst, int n_rows, i
             }
         }
     }
+}
+
+// Load external Apache-2.0 UniQ quantizer plugin (`libuniq_quant.so`) via ROCMFPX_UNIQ_PLUGIN C ABI.
+// Returns 1 on success, 0 on failure.
+int init_uniq_plugin(const char * explicit_path) {
+    if (g_uniq_api) return 1;
+    const char * env_p = std::getenv("ROCMFPX_UNIQ_PLUGIN");
+    const char * cands[5] = {
+        (explicit_path && *explicit_path) ? explicit_path : nullptr,
+        (env_p && *env_p) ? env_p : nullptr,
+        "/home/caf/uniq-super-quant/native/build/libuniq_quant.so",
+        "./libuniq_quant.so",
+        "libuniq_quant.so",
+    };
+    for (const char * p : cands) {
+        if (!p) continue;
+        void * h = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+        if (!h) continue;
+        auto fn = reinterpret_cast<RocmfpxUniqPluginGetApiFn>(dlsym(h, ROCMFPX_UNIQ_PLUGIN_ENTRY_SYMBOL));
+        if (!fn) { dlclose(h); continue; }
+        const RocmfpxUniqPluginAPI * api = fn();
+        if (!api || api->abi_version != ROCMFPX_UNIQ_PLUGIN_ABI_VERSION || !api->quantize_row_uniq4_16) {
+            dlclose(h);
+            continue;
+        }
+        g_uniq_dl  = h;
+        g_uniq_api = api;
+        std::fprintf(stderr, "[uniq-plugin] Loaded %s (%s, %s) from %s\n",
+                     api->quantizer_name ? api->quantizer_name : "UniQ",
+                     api->format_str ? api->format_str : "Q4_16_UNIQ",
+                     api->license_str ? api->license_str : "Apache-2.0", p);
+        return 1;
+    }
+    return 0;
+}
+
+// Quantize standalone FP32 [n_rows, n_cols] -> Q4_16_UNIQ AMD_TILE16_SWIZ + plane_scale (for self-test & general use)
+double quant_f32_to_uniq4_tile16(const float * src, uint8_t * dst,
+                                 int n_rows, int n_cols,
+                                 float * out_plane_scale, int parallel) {
+    return quant_matrix_f32_to_uniq4_tile16_impl(src, dst, n_rows, n_cols, out_plane_scale, parallel);
+}
+
+// Host verification dequantizer from Q4_16_UNIQ AMD_TILE16_SWIZ + plane_scale -> FP32
+void dequant_uniq4_tile16_to_f32(const uint8_t * src, float plane_scale,
+                                 float * dst, int n_rows, int n_cols) {
+    const int n_blocks_k = n_cols / 32;
+    const int n_tiles = (n_rows + 15) / 16;
+    const size_t tile_blk_bytes = 16u * 18u;
+    for (int t = 0; t < n_tiles; ++t) {
+        const uint8_t * dt = src + (size_t) t * (size_t) n_blocks_k * tile_blk_bytes;
+        for (int bk = 0; bk < n_blocks_k; ++bk) {
+            const uint8_t *  db   = dt + (size_t) bk * tile_blk_bytes;
+            const uint32_t * q32  = (const uint32_t *) db;
+            const uint16_t * sc16 = (const uint16_t *) (db + 256);
+            for (int r = 0; r < 16; ++r) {
+                const int rr = t * 16 + r;
+                if (rr >= n_rows) continue;
+                const uint16_t ev = sc16[r];
+                const float d0 = ue4m3_to_f32_host((uint8_t) (ev & 0xFFu)) * plane_scale;
+                const float d1 = ue4m3_to_f32_host((uint8_t) (ev >> 8))    * plane_scale;
+                uint32_t w[4] = { q32[0 * 16 + r], q32[1 * 16 + r], q32[2 * 16 + r], q32[3 * 16 + r] };
+                uint8_t qs[16];
+                std::memcpy(qs, w, 16);
+                float * y = dst + (size_t) rr * (size_t) n_cols + (size_t) bk * 32;
+                for (int j = 0; j < 16; ++j) {
+                    int qlo = (int) (qs[j] & 0x0Fu); if (qlo >= 8) qlo -= 16;
+                    int qhi = (int) (qs[j] >> 4);    if (qhi >= 8) qhi -= 16;
+                    y[j]      = d0 * (float) qlo;
+                    y[j + 16] = d1 * (float) qhi;
+                }
+            }
+        }
+    }
+}
+
+// Fused FP8-B128 Expert Triple (gate, up, down) -> TP=2 Split Q4_16_UNIQ AMD_TILE16_SWIZ
+// with Paired MoE Neuron Permutation + Tightened SINQ Diagonal Balancing (when allow_sinq != 0)
+// + 16-Phase Sub-UE4M3 Per-Expert Plane Scales via Apache-2.0 libuniq_quant.so!
+void quant_expert_fp8_tp2_uniq4_tile16(const uint8_t * g_fp8, const float * g_sc,
+                                       const uint8_t * u_fp8, const float * u_sc,
+                                       const uint8_t * d_fp8, const float * d_sc,
+                                       int ff_full, int H, int allow_sinq,
+                                       uint8_t * r0_g, uint8_t * r0_u, uint8_t * r0_d,
+                                       uint8_t * r1_g, uint8_t * r1_u, uint8_t * r1_d,
+                                       float * out_sc6,     // [r0_g, r0_u, r0_d, r1_g, r1_u, r1_d]
+                                       double * out_sqnr6)  // [r0_g, r0_u, r0_d, r1_g, r1_u, r1_d]
+{
+    init_fp8_lut();
+    const int ff_loc = ff_full / 2;
+    std::vector<float> G_f32((size_t) ff_full * (size_t) H);
+    std::vector<float> U_f32((size_t) ff_full * (size_t) H);
+    std::vector<float> D_f32((size_t) H * (size_t) ff_full);
+    dequant_fp8_b128_to_f32(g_fp8, g_sc, G_f32.data(), ff_full, H, 128, 128);
+    dequant_fp8_b128_to_f32(u_fp8, u_sc, U_f32.data(), ff_full, H, 128, 128);
+    dequant_fp8_b128_to_f32(d_fp8, d_sc, D_f32.data(), H, ff_full, 128, 128);
+
+    transform_and_quant_expert_f32_uniq4(
+        G_f32.data(), U_f32.data(), D_f32.data(),
+        ff_loc, H, ff_full, 0, allow_sinq,
+        r0_g, r0_u, r0_d,
+        &out_sc6[0], &out_sc6[1], &out_sc6[2],
+        &out_sqnr6[0], &out_sqnr6[1], &out_sqnr6[2]);
+
+    transform_and_quant_expert_f32_uniq4(
+        G_f32.data() + (size_t) ff_loc * (size_t) H,
+        U_f32.data() + (size_t) ff_loc * (size_t) H,
+        D_f32.data(),
+        ff_loc, H, ff_full, ff_loc, allow_sinq,
+        r1_g, r1_u, r1_d,
+        &out_sc6[3], &out_sc6[4], &out_sc6[5],
+        &out_sqnr6[3], &out_sqnr6[4], &out_sqnr6[5]);
+}
+
+// Fused BF16 Expert Triple (unsharded, for DSpark 128E) -> Q4_16_UNIQ AMD_TILE16_SWIZ
+void quant_expert_bf16_uniq4_tile16(const uint16_t * g_bf16,
+                                    const uint16_t * u_bf16,
+                                    const uint16_t * d_bf16,
+                                    int ff, int H, int allow_sinq,
+                                    uint8_t * dst_g, uint8_t * dst_u, uint8_t * dst_d,
+                                    float * out_sc3,
+                                    double * out_sqnr3) {
+    const size_t n_gu = (size_t) ff * (size_t) H;
+    std::vector<float> G_f32(n_gu), U_f32(n_gu), D_f32(n_gu);
+    #pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < n_gu; ++i) {
+        uint32_t ug = (uint32_t) g_bf16[i] << 16; std::memcpy(&G_f32[i], &ug, 4);
+        uint32_t uu = (uint32_t) u_bf16[i] << 16; std::memcpy(&U_f32[i], &uu, 4);
+        uint32_t ud = (uint32_t) d_bf16[i] << 16; std::memcpy(&D_f32[i], &ud, 4);
+    }
+    transform_and_quant_expert_f32_uniq4(
+        G_f32.data(), U_f32.data(), D_f32.data(),
+        ff, H, ff, 0, allow_sinq,
+        dst_g, dst_u, dst_d,
+        &out_sc3[0], &out_sc3[1], &out_sc3[2],
+        &out_sqnr3[0], &out_sqnr3[1], &out_sqnr3[2]);
 }
 
 } // extern "C"

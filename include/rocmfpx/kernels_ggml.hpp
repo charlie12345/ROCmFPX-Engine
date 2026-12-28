@@ -88,9 +88,9 @@ bool launch_ggml_moe_dedup_gpu(KernelContext & kctx,
                                bool use_geglu,
                                float swiglu_limit);
 
-// Zero-host-sync GPU-bucketed Tile16-Swizzled MXFP4 Grouped MoE (T=2..4096):
-// Deduplicates active experts on GPU, unpacks MXFP4 weights once per 8-token tile,
-// and atomically accumulates directly onto Y_f32 (e.g. pre-computed Shared Expert output).
+// Zero-host-sync GPU-bucketed Tile16-Swizzled MXFP4 Grouped MoE (T=1..4096):
+// Deduplicates active experts on GPU, unpacks MXFP4 weights once per tile,
+// and accumulates directly onto Y_f32 (e.g. pre-computed Shared Expert output).
 bool launch_strix_mxfp4_moe_grouped(KernelContext & kctx,
                                     const DeviceTensor & W_gate_exps,
                                     const DeviceTensor & W_up_exps,
@@ -105,5 +105,24 @@ bool launch_strix_mxfp4_moe_grouped(KernelContext & kctx,
                                     int n_expert_used,
                                     float swiglu_limit,
                                     hipStream_t stream);
+
+// Zero-host-sync GPU-bucketed Tile16-Swizzled Q4_16_UNIQ (4.50 bpw, dual per-16 UE4M3 scales)
+// Grouped MoE (T=1..4096) for Strix Halo (gfx11) and RDNA4 (gfx12), supporting 0-ULP lossless
+// Q4_16_UNIQ -> BF16 WMMA prefill (T >= 64) and carry-free SWAR sdot4 decode/verify (T=1..63).
+// Implements runtime support for the Q4_16_UNIQ layout (UniQ format specification, Apache-2.0, charlie12345).
+bool launch_strix_uniq4_16_moe_grouped(KernelContext & kctx,
+                                       const DeviceTensor & W_gate_exps,
+                                       const DeviceTensor & W_up_exps,
+                                       const DeviceTensor & W_down_exps,
+                                       const float * X_f32,
+                                       float * Y_f32,
+                                       const int32_t * topk_ids_dev,
+                                       const float * topk_weights_dev,
+                                       void * scratch_dev,
+                                       size_t scratch_bytes,
+                                       int64_t n_tokens,
+                                       int n_expert_used,
+                                       float swiglu_limit,
+                                       hipStream_t stream);
 
 } // namespace rocmfpx

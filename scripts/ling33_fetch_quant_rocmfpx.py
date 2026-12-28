@@ -113,6 +113,35 @@ def load_helper(so_path: str) -> ctypes.CDLL:
 
     lib.dequant_mxfp4_tile16_to_f32.argtypes = [c_u8p, c_f32p, ctypes.c_int, ctypes.c_int]
     lib.dequant_mxfp4_tile16_to_f32.restype = None
+
+    lib.init_uniq_plugin.argtypes = [ctypes.c_char_p]
+    lib.init_uniq_plugin.restype = ctypes.c_int
+
+    lib.quant_f32_to_uniq4_tile16.argtypes = [
+        c_f32p, c_u8p, ctypes.c_int, ctypes.c_int, c_f32p, ctypes.c_int
+    ]
+    lib.quant_f32_to_uniq4_tile16.restype = ctypes.c_double
+
+    lib.dequant_uniq4_tile16_to_f32.argtypes = [
+        c_u8p, ctypes.c_float, c_f32p, ctypes.c_int, ctypes.c_int
+    ]
+    lib.dequant_uniq4_tile16_to_f32.restype = None
+
+    lib.quant_expert_fp8_tp2_uniq4_tile16.argtypes = [
+        c_u8p, c_f32p, c_u8p, c_f32p, c_u8p, c_f32p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        c_u8p, c_u8p, c_u8p, c_u8p, c_u8p, c_u8p,
+        c_f32p, c_f64p,
+    ]
+    lib.quant_expert_fp8_tp2_uniq4_tile16.restype = None
+
+    lib.quant_expert_bf16_uniq4_tile16.argtypes = [
+        c_u16p, c_u16p, c_u16p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        c_u8p, c_u8p, c_u8p,
+        c_f32p, c_f64p,
+    ]
+    lib.quant_expert_bf16_uniq4_tile16.restype = None
     return lib
 
 
@@ -371,6 +400,25 @@ def remote_file_exists(host: str, path: str) -> bool:
     ).returncode == 0
 
 
+def local_rfx_has_dtype(path: str, dtype_str: str) -> bool:
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8192)
+        return head.startswith(RFX_MAGIC) and (f'"{dtype_str}"'.encode("utf-8") in head)
+    except OSError:
+        return False
+
+
+def remote_rfx_has_dtype(host: str, path: str, dtype_str: str) -> bool:
+    cmd = f"test -f '{path}' && head -c 8192 '{path}' | grep -q '\"{dtype_str}\"'"
+    return subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", host, cmd],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    ).returncode == 0
+
+
 # ---- Quantization primitives wrapping libling33_quant.so ----
 
 def tile16_bytes(tt: str, rows: int, cols: int) -> int:
@@ -378,6 +426,8 @@ def tile16_bytes(tt: str, rows: int, cols: int) -> int:
     nb = cols // 32
     if tt == "MXFP4":
         return nt * nb * 16 * 17
+    if tt == "Q4_16_UNIQ":
+        return nt * nb * 16 * 18
     if tt == "Q8_0":
         return nt * nb * 16 * 34
     raise ValueError(tt)
@@ -439,10 +489,12 @@ def dequant_fp8_tensor(lib: ctypes.CDLL, st: SafeTensorReader, name_w: str) -> n
 
 # ---- DSpark Quantizer (local BF16 12 GB -> Rank-0 dspark.rfx ~3.49 GiB) ----
 
-def quantize_dspark(lib: ctypes.CDLL, dspark_dir: str, out_r0_dir: str) -> None:
+def quantize_dspark(lib: ctypes.CDLL, dspark_dir: str, out_r0_dir: str,
+                    quant_mode: str = "mxfp4", force: bool = False) -> None:
     out_path = os.path.join(out_r0_dir, "dspark.rfx")
-    if os.path.exists(out_path):
-        print(f"[dspark] Already exists: {out_path} ({os.path.getsize(out_path)/1e9:.2f} GB), skipping.", flush=True)
+    want_dt = "Q4_16_UNIQ" if quant_mode == "uniq4" else "MXFP4"
+    if not force and local_rfx_has_dtype(out_path, want_dt):
+        print(f"[dspark] Already exists ({want_dt}): {out_path} ({os.path.getsize(out_path)/1e9:.2f} GB), skipping.", flush=True)
         return
 
     st_path = os.path.join(dspark_dir, "draft_model.safetensors")
@@ -450,11 +502,11 @@ def quantize_dspark(lib: ctypes.CDLL, dspark_dir: str, out_r0_dir: str) -> None:
         raise FileNotFoundError(f"Missing DSpark checkpoint: {st_path}")
 
     t0 = time.time()
-    print(f"[dspark] Quantizing {st_path} -> {out_path} ...", flush=True)
+    print(f"[dspark] Quantizing ({want_dt}) {st_path} -> {out_path} ...", flush=True)
     st = SafeTensorReader(st_path)
     entries: list[tuple[str, str, str, list[int], Any]] = []
     q8_sqnrs = []
-    mx_sqnrs = []
+    exp_sqnrs = []
 
     def add_f32(dst_name: str, src_name: str) -> None:
         arr = np.ascontiguousarray(st.as_f32(src_name), dtype=np.float32)
@@ -480,8 +532,8 @@ def quantize_dspark(lib: ctypes.CDLL, dspark_dir: str, out_r0_dir: str) -> None:
     add_f32("dspark.conf_bias", "dspark.confidence_head.proj.bias")
 
     n_draft_exp = 128
-    gu_exp_b = tile16_bytes("MXFP4", MOE_INTER, H)
-    dn_exp_b = tile16_bytes("MXFP4", H, MOE_INTER)
+    gu_exp_b = tile16_bytes(want_dt, MOE_INTER, H)
+    dn_exp_b = tile16_bytes(want_dt, H, MOE_INTER)
 
     for d in range(3):
         p = f"dspark.layers.{d}"
@@ -507,35 +559,64 @@ def quantize_dspark(lib: ctypes.CDLL, dspark_dir: str, out_r0_dir: str) -> None:
         add_f32(f"{dp}.gate_weight", f"{p}.mlp.gate.weight")
         add_f32(f"{dp}.gate_bias", f"{p}.mlp.gate.expert_bias")
 
-        # 128 routed experts -> MXFP4 AMD_TILE16_SWIZ
+        # 128 routed experts -> MXFP4 or Q4_16_UNIQ AMD_TILE16_SWIZ
         eg = np.empty((n_draft_exp, gu_exp_b), dtype=np.uint8)
         eu = np.empty((n_draft_exp, gu_exp_b), dtype=np.uint8)
         ed = np.empty((n_draft_exp, dn_exp_b), dtype=np.uint8)
-        for e in range(n_draft_exp):
-            qg, sg = quant_bf16_mxfp4(lib, st.as_bf16_u16(f"{p}.mlp.experts.{e}.gate_proj.weight"))
-            qu, su = quant_bf16_mxfp4(lib, st.as_bf16_u16(f"{p}.mlp.experts.{e}.up_proj.weight"))
-            qd, sd = quant_bf16_mxfp4(lib, st.as_bf16_u16(f"{p}.mlp.experts.{e}.down_proj.weight"))
-            eg[e] = qg
-            eu[e] = qu
-            ed[e] = qd
-            mx_sqnrs.extend([sg, su, sd])
-        entries.append((f"{dp}.exps_gate", "MXFP4", "TILE16_SWIZ", [n_draft_exp, MOE_INTER, H], eg))
-        entries.append((f"{dp}.exps_up",   "MXFP4", "TILE16_SWIZ", [n_draft_exp, MOE_INTER, H], eu))
-        entries.append((f"{dp}.exps_down", "MXFP4", "TILE16_SWIZ", [n_draft_exp, H, MOE_INTER], ed))
+        if quant_mode == "uniq4":
+            sg_arr = np.empty(n_draft_exp, dtype=np.float32)
+            su_arr = np.empty(n_draft_exp, dtype=np.float32)
+            sd_arr = np.empty(n_draft_exp, dtype=np.float32)
+            sc3 = (ctypes.c_float * 3)()
+            sq3 = (ctypes.c_double * 3)()
+            for e in range(n_draft_exp):
+                bg = np.ascontiguousarray(st.as_bf16_u16(f"{p}.mlp.experts.{e}.gate_proj.weight"), dtype=np.uint16)
+                bu = np.ascontiguousarray(st.as_bf16_u16(f"{p}.mlp.experts.{e}.up_proj.weight"), dtype=np.uint16)
+                bd = np.ascontiguousarray(st.as_bf16_u16(f"{p}.mlp.experts.{e}.down_proj.weight"), dtype=np.uint16)
+                lib.quant_expert_bf16_uniq4_tile16(
+                    bg.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                    bu.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                    bd.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                    MOE_INTER, H, 1,
+                    eg[e].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    eu[e].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    ed[e].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    sc3, sq3,
+                )
+                sg_arr[e], su_arr[e], sd_arr[e] = sc3[0], sc3[1], sc3[2]
+                exp_sqnrs.extend([sq3[0], sq3[1], sq3[2]])
+            entries.append((f"{dp}.exps_gate", "Q4_16_UNIQ", "TILE16_SWIZ", [n_draft_exp, MOE_INTER, H], eg))
+            entries.append((f"{dp}.exps_gate.scale", "F32", "ROW_MAJOR", [n_draft_exp], sg_arr))
+            entries.append((f"{dp}.exps_up",   "Q4_16_UNIQ", "TILE16_SWIZ", [n_draft_exp, MOE_INTER, H], eu))
+            entries.append((f"{dp}.exps_up.scale", "F32", "ROW_MAJOR", [n_draft_exp], su_arr))
+            entries.append((f"{dp}.exps_down", "Q4_16_UNIQ", "TILE16_SWIZ", [n_draft_exp, H, MOE_INTER], ed))
+            entries.append((f"{dp}.exps_down.scale", "F32", "ROW_MAJOR", [n_draft_exp], sd_arr))
+        else:
+            for e in range(n_draft_exp):
+                qg, sg = quant_bf16_mxfp4(lib, st.as_bf16_u16(f"{p}.mlp.experts.{e}.gate_proj.weight"))
+                qu, su = quant_bf16_mxfp4(lib, st.as_bf16_u16(f"{p}.mlp.experts.{e}.up_proj.weight"))
+                qd, sd = quant_bf16_mxfp4(lib, st.as_bf16_u16(f"{p}.mlp.experts.{e}.down_proj.weight"))
+                eg[e] = qg
+                eu[e] = qu
+                ed[e] = qd
+                exp_sqnrs.extend([sg, su, sd])
+            entries.append((f"{dp}.exps_gate", "MXFP4", "TILE16_SWIZ", [n_draft_exp, MOE_INTER, H], eg))
+            entries.append((f"{dp}.exps_up",   "MXFP4", "TILE16_SWIZ", [n_draft_exp, MOE_INTER, H], eu))
+            entries.append((f"{dp}.exps_down", "MXFP4", "TILE16_SWIZ", [n_draft_exp, H, MOE_INTER], ed))
 
     st.close()
-    # Also copy dspark config.json alongside
     shutil.copy2(os.path.join(dspark_dir, "config.json"), os.path.join(out_r0_dir, "dspark_config.json"))
     meta = {
         "kind": "ling33_dspark_mla",
-        "quant": "MXFP4_Q8_BF16_TUNED",
+        "quant": f"{want_dt}_Q8_BF16_TUNED",
         "q8_sqnr_db": round(float(np.mean(q8_sqnrs)), 2),
-        "mxfp4_sqnr_db": round(float(np.mean(mx_sqnrs)), 2),
+        "expert_sqnr_db": round(float(np.mean(exp_sqnrs)), 2),
+        "mxfp4_sqnr_db": round(float(np.mean(exp_sqnrs)), 2),
     }
     nbytes = write_rfx_local(out_path, entries, meta)
     print(
         f"[dspark] DONE in {time.time()-t0:.1f}s -> {nbytes/1e9:.2f} GB "
-        f"(Q8 SQNR={meta['q8_sqnr_db']:.2f} dB, MXFP4 SQNR={meta['mxfp4_sqnr_db']:.2f} dB)",
+        f"(Q8 SQNR={meta['q8_sqnr_db']:.2f} dB, {want_dt} SQNR={meta['expert_sqnr_db']:.2f} dB)",
         flush=True,
     )
 
@@ -550,16 +631,35 @@ def main() -> None:
     ap.add_argument("--dspark-dir", default="/home/caf/models/Ling-3.3-flash-dspark")
     ap.add_argument("--scratch-dir", default="/home/caf/models/_ling33_dl")
     ap.add_argument("--helper-so", default="/home/caf/ROCmFPX-Engine/build/libling33_quant.so")
+    ap.add_argument("--quant", choices=["mxfp4", "uniq4"], default="mxfp4",
+                    help="Routed MoE expert format: mxfp4 (4.25 bpw) or uniq4 (Q4_16_UNIQ 4.50 bpw via Apache-2.0 libuniq_quant.so)")
+    ap.add_argument("--uniq-plugin", default="", help="Path to libuniq_quant.so (defaults to ROCMFPX_UNIQ_PLUGIN / ~/uniq-super-quant)")
+    ap.add_argument("--reuse-trunk-from", default="", help="Hard-link identical Q8_0 trunk/globals/metadata from existing R0 dir (0 B disk)")
+    ap.add_argument("--reuse-trunk-r1", default="", help="Hard-link identical Q8_0 trunk/globals/metadata from existing R1 dir on r1-host")
+    ap.add_argument("--in-place-replace", action="store_true",
+                    help="Atomically upgrade existing exps_XX.rfx shards in out-r0/out-r1 to --quant dtype (resumable per layer)")
+    ap.add_argument("--dry-run-layer", type=int, default=-1,
+                    help="Download ONLY this MoE layer's HF shard(s), compare MXFP4 vs Q4_16_UNIQ SQNR + SwiGLU output fidelity, delete shard, and exit (0 B disk)")
     ap.add_argument("--conns", type=int, default=8)
     ap.add_argument("--dspark-only", action="store_true")
     ap.add_argument("--smoke-layer", type=int, default=-1, help="Test only this layer + globals and exit")
     args = ap.parse_args()
 
+    exp_dtype = "Q4_16_UNIQ" if args.quant == "uniq4" else "MXFP4"
     lib = load_helper(args.helper_so)
-    os.makedirs(args.out_r0, exist_ok=True)
     os.makedirs(args.scratch_dir, exist_ok=True)
+    if args.dry_run_layer < 0:
+        os.makedirs(args.out_r0, exist_ok=True)
 
-    # Bit-exact self-test of MXFP4 Tile16 quant/dequant before touching any shard!
+    if args.quant == "uniq4" or args.dry_run_layer >= 0:
+        ok_plug = lib.init_uniq_plugin(args.uniq_plugin.encode("utf-8") if args.uniq_plugin else b"")
+        if not ok_plug:
+            raise RuntimeError(
+                "Failed to load Apache-2.0 UniQ plugin (libuniq_quant.so). "
+                "Build uniq-super-quant/native or pass --uniq-plugin / ROCMFPX_UNIQ_PLUGIN."
+            )
+
+    # Bit-exact self-test of MXFP4 (+ Q4_16_UNIQ if enabled) Tile16 quant/dequant before touching any shard!
     rng = np.random.default_rng(42)
     test_w = (rng.standard_normal((64, 128)).astype(np.float32) * 0.05)
     q_buf = np.empty(tile16_bytes("MXFP4", 64, 128), dtype=np.uint8)
@@ -575,18 +675,185 @@ def main() -> None:
         64, 128,
     )
     snr_check = 10.0 * np.log10(np.sum(test_w.astype(np.float64)**2) / np.sum((test_w - rec).astype(np.float64)**2))
-    assert abs(snr_self - snr_check) < 1e-4, f"Self-test mismatch: {snr_self} vs {snr_check}"
-    print(f"[init] libling33_quant.so self-test PASS (MXFP4 MSE-optimal Gaussian SQNR = {snr_self:.2f} dB)", flush=True)
+    assert abs(snr_self - snr_check) < 1e-4, f"MXFP4 self-test mismatch: {snr_self} vs {snr_check}"
+    msg_self = f"MXFP4={snr_self:.2f} dB"
+
+    if args.quant == "uniq4" or args.dry_run_layer >= 0:
+        uq_buf = np.empty(tile16_bytes("Q4_16_UNIQ", 64, 128), dtype=np.uint8)
+        psc = ctypes.c_float(1.0)
+        snr_uq = lib.quant_f32_to_uniq4_tile16(
+            test_w.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            uq_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            64, 128, ctypes.byref(psc), 0,
+        )
+        rec_u = np.empty_like(test_w)
+        lib.dequant_uniq4_tile16_to_f32(
+            uq_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            psc.value,
+            rec_u.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            64, 128,
+        )
+        snr_ucheck = 10.0 * np.log10(np.sum(test_w.astype(np.float64)**2) / np.sum((test_w - rec_u).astype(np.float64)**2))
+        assert abs(snr_uq - snr_ucheck) < 1e-3, f"Q4_16_UNIQ self-test mismatch: {snr_uq} vs {snr_ucheck}"
+        msg_self += f", Q4_16_UNIQ={snr_uq:.2f} dB (gain={snr_uq - snr_self:+.2f} dB, scale={psc.value:.4e})"
+
+    print(f"[init] libling33_quant.so self-test PASS (Gaussian SQNR: {msg_self})", flush=True)
 
     if args.dspark_only:
-        quantize_dspark(lib, args.dspark_dir, args.out_r0)
+        quantize_dspark(lib, args.dspark_dir, args.out_r0, quant_mode=args.quant, force=args.in_place_replace)
         return
 
     token = get_hf_token()
 
-    # 1. Download metadata files + model.safetensors.index.json
-    print("[init] Fetching HF metadata & index.json ...", flush=True)
+    idx_path = os.path.join(args.scratch_dir, "model.safetensors.index.json")
+    if not os.path.exists(idx_path):
+        download_hf_file("model.safetensors.index.json", idx_path, token, n_conns=4)
+    idx = json.loads(Path(idx_path).read_text())
+    wm: dict[str, str] = idx["weight_map"]
+
+    # ---- Dry-Run Mode: Measure real Ling-3.3 Layer SQNR & SwiGLU output fidelity (MXFP4 vs Q4_16_UNIQ) with 0 B persistent disk! ----
+    if args.dry_run_layer >= FIRST_MOE:
+        lid = args.dry_run_layer
+        allow_sinq = 1 if lid < 64 else 0
+        sh_needed = sorted({sh for k, sh in wm.items() if (m := RE_EXPERT.match(k)) and int(m.group(1)) == lid})
+        print(f"[dry-run L{lid:02d}] Shards needed: {sh_needed} (allow_sinq={allow_sinq}, swiglu_limit={'0.0' if allow_sinq else '10.0'})", flush=True)
+        pending: dict[int, dict[str, tuple[np.ndarray, np.ndarray]]] = defaultdict(dict)
+        mx_gu, mx_dn, uq_gu, uq_dn = [], [], [], []
+        swiglu_mx_sqnr, swiglu_uq_sqnr = [], []
+        x_probe = rng.standard_normal((16, H)).astype(np.float32) * 0.5
+        s0_c, s1_c = ctypes.c_double(), ctypes.c_double()
+        sc6 = (ctypes.c_float * 6)()
+        sq6 = (ctypes.c_double * 6)()
+        mx_gu_b = tile16_bytes("MXFP4", MOE_INTER_LOC, H)
+        mx_dn_b = tile16_bytes("MXFP4", H, MOE_INTER_LOC)
+        uq_gu_b = tile16_bytes("Q4_16_UNIQ", MOE_INTER_LOC, H)
+        uq_dn_b = tile16_bytes("Q4_16_UNIQ", H, MOE_INTER_LOC)
+        b_m0g = np.empty(mx_gu_b, dtype=np.uint8); b_m1g = np.empty(mx_gu_b, dtype=np.uint8)
+        b_m0u = np.empty(mx_gu_b, dtype=np.uint8); b_m1u = np.empty(mx_gu_b, dtype=np.uint8)
+        b_m0d = np.empty(mx_dn_b, dtype=np.uint8); b_m1d = np.empty(mx_dn_b, dtype=np.uint8)
+        b_u0g = np.empty(uq_gu_b, dtype=np.uint8); b_u1g = np.empty(uq_gu_b, dtype=np.uint8)
+        b_u0u = np.empty(uq_gu_b, dtype=np.uint8); b_u1u = np.empty(uq_gu_b, dtype=np.uint8)
+        b_u0d = np.empty(uq_dn_b, dtype=np.uint8); b_u1d = np.empty(uq_dn_b, dtype=np.uint8)
+        t_q_mx = 0.0; t_q_uq = 0.0
+        n_exp_done = 0
+
+        def swiglu_out(G: np.ndarray, U: np.ndarray, D: np.ndarray, X: np.ndarray, lim: float) -> np.ndarray:
+            g = X @ G.T
+            u = X @ U.T
+            if lim > 0.0:
+                g = np.minimum(g, lim)
+                u = np.clip(u, -lim, lim)
+            h = (g / (1.0 + np.exp(-g))) * u
+            return h @ D.T
+
+        for sh_name in sh_needed:
+            sh_local = os.path.join(args.scratch_dir, sh_name)
+            if not (os.path.exists(sh_local) and os.path.getsize(sh_local) > 100 * 1024 * 1024):
+                td0 = time.time()
+                sz = download_hf_file(sh_name, sh_local, token, n_conns=args.conns)
+                print(f"[dry-run] Downloaded {sh_name} ({sz/1e9:.2f} GB in {time.time()-td0:.1f}s)", flush=True)
+            st = SafeTensorReader(sh_local)
+            try:
+                for k, sh in wm.items():
+                    if sh != sh_name:
+                        continue
+                    m = RE_EXPERT.match(k)
+                    if not m or int(m.group(1)) != lid or m.group(4) != "weight":
+                        continue
+                    eid, proj = int(m.group(2)), m.group(3)
+                    fp8 = np.array(st.raw_view(k), dtype=np.uint8, copy=True)
+                    sc = np.ascontiguousarray(st.as_f32(k + "_scale_inv")).copy()
+                    pending[eid][proj] = (fp8, sc)
+                    if len(pending[eid]) == 3:
+                        (g_f, g_s) = pending[eid]["gate_proj"]
+                        (u_f, u_s) = pending[eid]["up_proj"]
+                        (d_f, d_s) = pending[eid]["down_proj"]
+                        del pending[eid]
+
+                        t0 = time.time()
+                        lib.quant_fp8_b128_tp2_mxfp4_tile16(g_f.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), g_s.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), b_m0g.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), b_m1g.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), MOE_INTER, H, 0, ctypes.byref(s0_c), ctypes.byref(s1_c))
+                        mx_gu.append(0.5 * (s0_c.value + s1_c.value))
+                        lib.quant_fp8_b128_tp2_mxfp4_tile16(u_f.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), u_s.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), b_m0u.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), b_m1u.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), MOE_INTER, H, 0, ctypes.byref(s0_c), ctypes.byref(s1_c))
+                        mx_gu.append(0.5 * (s0_c.value + s1_c.value))
+                        lib.quant_fp8_b128_tp2_mxfp4_tile16(d_f.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), d_s.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), b_m0d.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), b_m1d.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), H, MOE_INTER, 1, ctypes.byref(s0_c), ctypes.byref(s1_c))
+                        mx_dn.append(0.5 * (s0_c.value + s1_c.value))
+                        t_q_mx += time.time() - t0
+
+                        t0 = time.time()
+                        lib.quant_expert_fp8_tp2_uniq4_tile16(
+                            g_f.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), g_s.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            u_f.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), u_s.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            d_f.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), d_s.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            MOE_INTER, H, allow_sinq,
+                            b_u0g.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), b_u0u.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), b_u0d.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                            b_u1g.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), b_u1u.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), b_u1d.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                            sc6, sq6,
+                        )
+                        t_q_uq += time.time() - t0
+                        uq_gu.append(0.5 * (sq6[0] + sq6[3]))
+                        uq_gu.append(0.5 * (sq6[1] + sq6[4]))
+                        uq_dn.append(0.5 * (sq6[2] + sq6[5]))
+
+                        # End-to-end SwiGLU output SQNR check on 32 sampled experts (verifies perm + SINQ exact invariance!)
+                        if eid % 16 == 0:
+                            G0 = np.empty((MOE_INTER, H), dtype=np.float32); U0 = np.empty((MOE_INTER, H), dtype=np.float32); D0 = np.empty((H, MOE_INTER), dtype=np.float32)
+                            lib.dequant_fp8_b128_to_f32(g_f.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), g_s.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), G0.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), MOE_INTER, H, 128, 128)
+                            lib.dequant_fp8_b128_to_f32(u_f.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), u_s.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), U0.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), MOE_INTER, H, 128, 128)
+                            lib.dequant_fp8_b128_to_f32(d_f.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), d_s.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), D0.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), H, MOE_INTER, 128, 128)
+                            lim = 0.0 if allow_sinq else 10.0
+                            y_ref = swiglu_out(G0[:MOE_INTER_LOC], U0[:MOE_INTER_LOC], D0[:, :MOE_INTER_LOC], x_probe, lim)
+                            # Reconstruct Rank-0 MXFP4 & Q4_16_UNIQ
+                            Gm = np.empty((MOE_INTER_LOC, H), dtype=np.float32); Um = np.empty_like(Gm); Dm = np.empty((H, MOE_INTER_LOC), dtype=np.float32)
+                            lib.dequant_mxfp4_tile16_to_f32(b_m0g.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), Gm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), MOE_INTER_LOC, H)
+                            lib.dequant_mxfp4_tile16_to_f32(b_m0u.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), Um.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), MOE_INTER_LOC, H)
+                            lib.dequant_mxfp4_tile16_to_f32(b_m0d.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), Dm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), H, MOE_INTER_LOC)
+                            y_mx = swiglu_out(Gm, Um, Dm, x_probe, lim)
+                            Gu = np.empty((MOE_INTER_LOC, H), dtype=np.float32); Uu = np.empty_like(Gu); Du = np.empty((H, MOE_INTER_LOC), dtype=np.float32)
+                            lib.dequant_uniq4_tile16_to_f32(b_u0g.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), sc6[0], Gu.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), MOE_INTER_LOC, H)
+                            lib.dequant_uniq4_tile16_to_f32(b_u0u.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), sc6[1], Uu.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), MOE_INTER_LOC, H)
+                            lib.dequant_uniq4_tile16_to_f32(b_u0d.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), sc6[2], Du.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), H, MOE_INTER_LOC)
+                            y_uq = swiglu_out(Gu, Uu, Du, x_probe, lim)
+                            s2 = float(np.sum(y_ref.astype(np.float64) ** 2))
+                            swiglu_mx_sqnr.append(10.0 * np.log10(s2 / max(1e-30, float(np.sum((y_ref - y_mx).astype(np.float64) ** 2)))))
+                            swiglu_uq_sqnr.append(10.0 * np.log10(s2 / max(1e-30, float(np.sum((y_ref - y_uq).astype(np.float64) ** 2)))))
+                        n_exp_done += 1
+            finally:
+                st.close()
+                if os.path.exists(sh_local):
+                    os.remove(sh_local)
+
+        shutil.rmtree(args.scratch_dir, ignore_errors=True)
+        print(f"\n=== Ling-3.3 Layer {lid:02d} ({n_exp_done}/512 Experts) Head-to-Head Dry-Run ===", flush=True)
+        print(f"  MXFP4      (4.25 bpw, {t_q_mx:5.1f}s): gu={np.mean(mx_gu):.2f} dB (min {np.min(mx_gu):.2f}) | dn={np.mean(mx_dn):.2f} dB (min {np.min(mx_dn):.2f}) | SwiGLU out={np.mean(swiglu_mx_sqnr):.2f} dB (min {np.min(swiglu_mx_sqnr):.2f})", flush=True)
+        print(f"  Q4_16_UNIQ (4.50 bpw, {t_q_uq:5.1f}s): gu={np.mean(uq_gu):.2f} dB (min {np.min(uq_gu):.2f}) | dn={np.mean(uq_dn):.2f} dB (min {np.min(uq_dn):.2f}) | SwiGLU out={np.mean(swiglu_uq_sqnr):.2f} dB (min {np.min(swiglu_uq_sqnr):.2f})", flush=True)
+        print(f"  DELTA      (+0.25 bpw, +5.88%):  gu={np.mean(uq_gu)-np.mean(mx_gu):+.2f} dB | dn={np.mean(uq_dn)-np.mean(mx_dn):+.2f} dB | SwiGLU out={np.mean(swiglu_uq_sqnr)-np.mean(swiglu_mx_sqnr):+.2f} dB (worst={np.min(swiglu_uq_sqnr)-np.min(swiglu_mx_sqnr):+.2f} dB)", flush=True)
+        return
+
+    # 1. Optional hard-link reuse of identical Q8_0 trunk/globals/metadata (0 B extra disk!)
     subprocess.run(["ssh", "-o", "BatchMode=yes", args.r1_host, f"mkdir -p '{args.out_r1}'"], check=True)
+    if args.reuse_trunk_from:
+        src_r0 = os.path.abspath(args.reuse_trunk_from)
+        dst_r0 = os.path.abspath(args.out_r0)
+        if src_r0 != dst_r0:
+            for fn in METADATA_FILES + ["globals.rfx"] + [f"trunk_g{g}.rfx" for g in range(9)]:
+                sp = os.path.join(src_r0, fn)
+                dp = os.path.join(dst_r0, fn)
+                if os.path.exists(sp) and not os.path.exists(dp):
+                    os.link(sp, dp)
+            print(f"[init] Hard-linked Q8_0 trunk/globals/metadata from {src_r0} -> {dst_r0}", flush=True)
+    if args.reuse_trunk_r1:
+        r_src = args.reuse_trunk_r1
+        r_dst = args.out_r1
+        if r_src != r_dst:
+            files_q = " ".join(METADATA_FILES + ["globals.rfx"] + [f"trunk_g{g}.rfx" for g in range(9)])
+            subprocess.run([
+                "ssh", "-o", "BatchMode=yes", args.r1_host,
+                f"for f in {files_q}; do [ -f '{r_src}/'\"$f\" ] && [ ! -f '{r_dst}/'\"$f\" ] && ln '{r_src}/'\"$f\" '{r_dst}/'\"$f\"; done; true"
+            ], check=True)
+            print(f"[init] Hard-linked R1 Q8_0 trunk/globals/metadata from {r_src} -> {r_dst}", flush=True)
+
+    # 2. Download any missing metadata files
+    print("[init] Checking HF metadata & index.json ...", flush=True)
     for mf in METADATA_FILES:
         dst = os.path.join(args.out_r0, mf)
         if not os.path.exists(dst):
@@ -595,12 +862,6 @@ def main() -> None:
         ["scp", "-q", *[os.path.join(args.out_r0, mf) for mf in METADATA_FILES], f"{args.r1_host}:{args.out_r1}/"],
         check=True,
     )
-
-    idx_path = os.path.join(args.scratch_dir, "model.safetensors.index.json")
-    if not os.path.exists(idx_path):
-        download_hf_file("model.safetensors.index.json", idx_path, token, n_conns=4)
-    idx = json.loads(Path(idx_path).read_text())
-    wm: dict[str, str] = idx["weight_map"]
 
     # Map each shard -> tensors inside it, and track which shards each layer needs
     shard_to_keys: dict[str, list[str]] = defaultdict(list)
@@ -646,10 +907,14 @@ def main() -> None:
     for lid in range(FIRST_MOE, NUM_LAYERS):
         f0 = os.path.join(args.out_r0, f"exps_{lid:02d}.rfx")
         f1 = os.path.join(args.out_r1, f"exps_{lid:02d}.rfx")
-        if os.path.exists(f0) and remote_file_exists(args.r1_host, f1):
-            done_exps.add(lid)
+        if args.in_place_replace:
+            if local_rfx_has_dtype(f0, exp_dtype) and remote_rfx_has_dtype(args.r1_host, f1, exp_dtype):
+                done_exps.add(lid)
+        else:
+            if os.path.exists(f0) and remote_file_exists(args.r1_host, f1):
+                done_exps.add(lid)
     print(
-        f"[init] Resumable check: globals={done_globals}, trunk_groups={len(done_tgroups)}/{NUM_TRUNK_GROUPS}, "
+        f"[init] Resumable check ({exp_dtype}): globals={done_globals}, trunk_groups={len(done_tgroups)}/{NUM_TRUNK_GROUPS}, "
         f"exps={len(done_exps)}/68",
         flush=True,
     )
@@ -687,14 +952,15 @@ def main() -> None:
     tgrp_r1: dict[int, list[tuple[str, str, str, list[int], Any]]] = defaultdict(list)
     tgrp_sqnrs: dict[int, list[float]] = defaultdict(list)
 
-    gu_exp_b = tile16_bytes("MXFP4", MOE_INTER_LOC, H)
-    dn_exp_b = tile16_bytes("MXFP4", H, MOE_INTER_LOC)
+    gu_exp_b = tile16_bytes(exp_dtype, MOE_INTER_LOC, H)
+    dn_exp_b = tile16_bytes(exp_dtype, H, MOE_INTER_LOC)
     exp_state: dict[int, dict[str, Any]] = {}
+    pending_uniq: dict[tuple[int, int], dict[str, tuple[np.ndarray, np.ndarray]]] = defaultdict(dict)
     layer_sqnr_summary: dict[int, dict[str, float]] = {}
 
     def get_exp_buf(lid: int) -> dict[str, Any]:
         if lid not in exp_state:
-            exp_state[lid] = {
+            st_d: dict[str, Any] = {
                 "r0_gate": np.empty((NUM_EXPERTS, gu_exp_b), dtype=np.uint8),
                 "r0_up":   np.empty((NUM_EXPERTS, gu_exp_b), dtype=np.uint8),
                 "r0_down": np.empty((NUM_EXPERTS, dn_exp_b), dtype=np.uint8),
@@ -706,6 +972,10 @@ def main() -> None:
                 "sqnr_gu": [],
                 "sqnr_dn": [],
             }
+            if exp_dtype == "Q4_16_UNIQ":
+                for k_sc in ("r0_gs", "r0_us", "r0_ds", "r1_gs", "r1_us", "r1_ds"):
+                    st_d[k_sc] = np.ones(NUM_EXPERTS, dtype=np.float32)
+            exp_state[lid] = st_d
         return exp_state[lid]
 
     def process_global_tensor(st: SafeTensorReader, k: str) -> None:
@@ -922,31 +1192,65 @@ def main() -> None:
 
         s0_c = ctypes.c_double()
         s1_c = ctypes.c_double()
+        sc6 = (ctypes.c_float * 6)()
+        sq6 = (ctypes.c_double * 6)()
         for lid in sorted(exp_by_layer.keys()):
             es = get_exp_buf(lid)
-            for eid, proj, k in exp_by_layer[lid]:
-                meta = st.info(k)
-                rows, cols = meta["shape"]
-                fp8 = np.ascontiguousarray(st.raw_view(k))
-                sc = np.ascontiguousarray(st.as_f32(k + "_scale_inv"))
-                split_dim = 1 if proj == "down_proj" else 0
-                key_r0 = {"gate_proj": "r0_gate", "up_proj": "r0_up", "down_proj": "r0_down"}[proj]
-                key_r1 = {"gate_proj": "r1_gate", "up_proj": "r1_up", "down_proj": "r1_down"}[proj]
+            if exp_dtype == "Q4_16_UNIQ":
+                allow_sinq = 1 if lid < 64 else 0
+                for eid, proj, k in exp_by_layer[lid]:
+                    fp8 = np.array(st.raw_view(k), dtype=np.uint8, copy=True)
+                    sc = np.ascontiguousarray(st.as_f32(k + "_scale_inv")).copy()
+                    pkey = (lid, eid)
+                    pending_uniq[pkey][proj] = (fp8, sc)
+                    if len(pending_uniq[pkey]) == 3:
+                        (g_f, g_s) = pending_uniq[pkey]["gate_proj"]
+                        (u_f, u_s) = pending_uniq[pkey]["up_proj"]
+                        (d_f, d_s) = pending_uniq[pkey]["down_proj"]
+                        del pending_uniq[pkey]
+                        lib.quant_expert_fp8_tp2_uniq4_tile16(
+                            g_f.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), g_s.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            u_f.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), u_s.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            d_f.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), d_s.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                            MOE_INTER, H, allow_sinq,
+                            es["r0_gate"][eid].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                            es["r0_up"][eid].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                            es["r0_down"][eid].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                            es["r1_gate"][eid].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                            es["r1_up"][eid].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                            es["r1_down"][eid].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                            sc6, sq6,
+                        )
+                        es["r0_gs"][eid], es["r0_us"][eid], es["r0_ds"][eid] = sc6[0], sc6[1], sc6[2]
+                        es["r1_gs"][eid], es["r1_us"][eid], es["r1_ds"][eid] = sc6[3], sc6[4], sc6[5]
+                        es["sqnr_gu"].append(0.5 * (sq6[0] + sq6[3]))
+                        es["sqnr_gu"].append(0.5 * (sq6[1] + sq6[4]))
+                        es["sqnr_dn"].append(0.5 * (sq6[2] + sq6[5]))
+                        es["n_done"] += 3
+            else:
+                for eid, proj, k in exp_by_layer[lid]:
+                    meta = st.info(k)
+                    rows, cols = meta["shape"]
+                    fp8 = np.ascontiguousarray(st.raw_view(k))
+                    sc = np.ascontiguousarray(st.as_f32(k + "_scale_inv"))
+                    split_dim = 1 if proj == "down_proj" else 0
+                    key_r0 = {"gate_proj": "r0_gate", "up_proj": "r0_up", "down_proj": "r0_down"}[proj]
+                    key_r1 = {"gate_proj": "r1_gate", "up_proj": "r1_up", "down_proj": "r1_down"}[proj]
 
-                lib.quant_fp8_b128_tp2_mxfp4_tile16(
-                    fp8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                    sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                    es[key_r0][eid].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                    es[key_r1][eid].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-                    rows, cols, split_dim,
-                    ctypes.byref(s0_c), ctypes.byref(s1_c),
-                )
-                del fp8, sc
-                es["n_done"] += 1
-                if proj == "down_proj":
-                    es["sqnr_dn"].append(0.5 * (s0_c.value + s1_c.value))
-                else:
-                    es["sqnr_gu"].append(0.5 * (s0_c.value + s1_c.value))
+                    lib.quant_fp8_b128_tp2_mxfp4_tile16(
+                        fp8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                        sc.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        es[key_r0][eid].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                        es[key_r1][eid].ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                        rows, cols, split_dim,
+                        ctypes.byref(s0_c), ctypes.byref(s1_c),
+                    )
+                    del fp8, sc
+                    es["n_done"] += 1
+                    if proj == "down_proj":
+                        es["sqnr_dn"].append(0.5 * (s0_c.value + s1_c.value))
+                    else:
+                        es["sqnr_gu"].append(0.5 * (s0_c.value + s1_c.value))
 
             es["seen_shards"].add(sh_name)
             if es["seen_shards"] >= exp_layer_shards[lid]:
@@ -962,19 +1266,31 @@ def main() -> None:
                     "layer_id": lid,
                     "tp_world": 2,
                     "num_experts": NUM_EXPERTS,
+                    "dtype": exp_dtype,
                     "gu_sqnr_db": round(gu_db, 2),
                     "dn_sqnr_db": round(dn_db, 2),
                 }
                 e0 = [
-                    (f"l{lid}.mlp.exps_gate", "MXFP4", "TILE16_SWIZ", [NUM_EXPERTS, MOE_INTER_LOC, H], es["r0_gate"]),
-                    (f"l{lid}.mlp.exps_up",   "MXFP4", "TILE16_SWIZ", [NUM_EXPERTS, MOE_INTER_LOC, H], es["r0_up"]),
-                    (f"l{lid}.mlp.exps_down", "MXFP4", "TILE16_SWIZ", [NUM_EXPERTS, H, MOE_INTER_LOC], es["r0_down"]),
+                    (f"l{lid}.mlp.exps_gate", exp_dtype, "TILE16_SWIZ", [NUM_EXPERTS, MOE_INTER_LOC, H], es["r0_gate"]),
+                    (f"l{lid}.mlp.exps_up",   exp_dtype, "TILE16_SWIZ", [NUM_EXPERTS, MOE_INTER_LOC, H], es["r0_up"]),
+                    (f"l{lid}.mlp.exps_down", exp_dtype, "TILE16_SWIZ", [NUM_EXPERTS, H, MOE_INTER_LOC], es["r0_down"]),
                 ]
                 e1 = [
-                    (f"l{lid}.mlp.exps_gate", "MXFP4", "TILE16_SWIZ", [NUM_EXPERTS, MOE_INTER_LOC, H], es["r1_gate"]),
-                    (f"l{lid}.mlp.exps_up",   "MXFP4", "TILE16_SWIZ", [NUM_EXPERTS, MOE_INTER_LOC, H], es["r1_up"]),
-                    (f"l{lid}.mlp.exps_down", "MXFP4", "TILE16_SWIZ", [NUM_EXPERTS, H, MOE_INTER_LOC], es["r1_down"]),
+                    (f"l{lid}.mlp.exps_gate", exp_dtype, "TILE16_SWIZ", [NUM_EXPERTS, MOE_INTER_LOC, H], es["r1_gate"]),
+                    (f"l{lid}.mlp.exps_up",   exp_dtype, "TILE16_SWIZ", [NUM_EXPERTS, MOE_INTER_LOC, H], es["r1_up"]),
+                    (f"l{lid}.mlp.exps_down", exp_dtype, "TILE16_SWIZ", [NUM_EXPERTS, H, MOE_INTER_LOC], es["r1_down"]),
                 ]
+                if exp_dtype == "Q4_16_UNIQ":
+                    e0.extend([
+                        (f"l{lid}.mlp.exps_gate.scale", "F32", "ROW_MAJOR", [NUM_EXPERTS], es["r0_gs"]),
+                        (f"l{lid}.mlp.exps_up.scale",   "F32", "ROW_MAJOR", [NUM_EXPERTS], es["r0_us"]),
+                        (f"l{lid}.mlp.exps_down.scale", "F32", "ROW_MAJOR", [NUM_EXPERTS], es["r0_ds"]),
+                    ])
+                    e1.extend([
+                        (f"l{lid}.mlp.exps_gate.scale", "F32", "ROW_MAJOR", [NUM_EXPERTS], es["r1_gs"]),
+                        (f"l{lid}.mlp.exps_up.scale",   "F32", "ROW_MAJOR", [NUM_EXPERTS], es["r1_us"]),
+                        (f"l{lid}.mlp.exps_down.scale", "F32", "ROW_MAJOR", [NUM_EXPERTS], es["r1_ds"]),
+                    ])
                 tw0 = time.time()
                 with cf.ThreadPoolExecutor(max_workers=2) as ex:
                     f_loc = ex.submit(write_rfx_local, os.path.join(args.out_r0, f"exps_{lid:02d}.rfx"), e0, dict(meta_base, tp_rank=0))
@@ -987,7 +1303,7 @@ def main() -> None:
                 elapsed = (time.time() - t_start) / 60.0
                 print(
                     f"  [L{lid:02d}] FLUSHED R0={b0/1e9:.2f}GB R1={b1/1e9:.2f}GB in {time.time()-tw0:.1f}s "
-                    f"| MXFP4 SQNR gu={gu_db:.2f}dB (min {gu_min:.2f}) dn={dn_db:.2f}dB (min {dn_min:.2f}) "
+                    f"| {exp_dtype} SQNR gu={gu_db:.2f}dB (min {gu_min:.2f}) dn={dn_db:.2f}dB (min {dn_min:.2f}) "
                     f"| done={len(done_exps)}/68 ({elapsed:.1f}m)",
                     flush=True,
                 )
@@ -998,7 +1314,7 @@ def main() -> None:
 
     # 3. Quantize DSpark on Rank 0 AFTER all HF shards are deleted (maximizes free disk headroom!)
     if args.smoke_layer < 0:
-        quantize_dspark(lib, args.dspark_dir, args.out_r0)
+        quantize_dspark(lib, args.dspark_dir, args.out_r0, quant_mode=args.quant, force=args.in_place_replace)
 
         # Write manifest on both ranks
         manifest_base = {
@@ -1013,7 +1329,7 @@ def main() -> None:
             "moe_inter_local": MOE_INTER_LOC,
             "dense_inter_local": DENSE_INTER_LOC,
             "csa_layers": sorted(CSA_LAYERS),
-            "quant_experts": "MXFP4_TILE16_SWIZ",
+            "quant_experts": f"{exp_dtype}_TILE16_SWIZ",
             "quant_trunk": "Q8_0_TILE16_SWIZ",
             "layer_sqnr": layer_sqnr_summary,
         }
@@ -1025,7 +1341,7 @@ def main() -> None:
         Path(m1_tmp).write_text(json.dumps(m1, indent=2))
         subprocess.run(["scp", "-q", m1_tmp, f"{args.r1_host}:{args.out_r1}/ling33_manifest.json"], check=True)
         shutil.rmtree(args.scratch_dir, ignore_errors=True)
-        print(f"\n[COMPLETE] Ling-3.3-flash-MXFP4-Tuned + DSpark ready in {(time.time()-t_start)/60.0:.1f} min!", flush=True)
+        print(f"\n[COMPLETE] Ling-3.3-flash-{exp_dtype}-Tuned + DSpark ready in {(time.time()-t_start)/60.0:.1f} min!", flush=True)
 
 
 if __name__ == "__main__":

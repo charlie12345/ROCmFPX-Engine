@@ -41,10 +41,11 @@ static bool l33_is_csa_layer(int lid) {
 }
 
 static TensorType l33_parse_dtype(const std::string & s) {
-    if (s == "MXFP4") return TensorType::MXFP4;
-    if (s == "Q8_0")  return TensorType::Q8_0;
-    if (s == "BF16")  return TensorType::BF16;
-    if (s == "F16")   return TensorType::F16;
+    if (s == "MXFP4")      return TensorType::MXFP4;
+    if (s == "Q4_16_UNIQ") return TensorType::Q4_16_UNIQ;
+    if (s == "Q8_0")       return TensorType::Q8_0;
+    if (s == "BF16")       return TensorType::BF16;
+    if (s == "F16")        return TensorType::F16;
     return TensorType::F32;
 }
 
@@ -667,6 +668,14 @@ bool InferenceEngine::load_ling33() {
         return nullptr;
     };
 
+    // Helper: map optional *.scale tensor name -> parent DeviceTensor* for expert_scales_dev binding
+    auto resolve_expert_scale = [&](const std::string & name) -> DeviceTensor * {
+        if (name.size() > 6 && name.compare(name.size() - 6, 6, ".scale") == 0) {
+            return resolve_target(name.substr(0, name.size() - 6));
+        }
+        return nullptr;
+    };
+
     // Pre-allocate ALL weight VRAM slots on the main thread (single-threaded hipMalloc avoids lock contention!)
     (void) hipSetDevice(rt->device_id);
     struct LoadJob {
@@ -679,7 +688,20 @@ bool InferenceEngine::load_ling33() {
         for (const auto & kv : parsed[fi].entries) {
             const RfxEntry & e = kv.second;
             DeviceTensor * dt = resolve_target(e.name);
-            if (!dt) continue;
+            if (!dt) {
+                DeviceTensor * parent = resolve_expert_scale(e.name);
+                if (parent) {
+                    void * dev = mem_.alloc_vram(0, e.nbytes);
+                    if (!dev) {
+                        std::fprintf(stderr, "rocmfpx[ling33]: VRAM alloc failed for scale %s\n", e.name.c_str());
+                        delete rt;
+                        return false;
+                    }
+                    parent->expert_scales_dev = (const float *) dev;
+                    file_jobs[fi].push_back({ fi, &e, dev });
+                }
+                continue;
+            }
             void * dev = mem_.alloc_vram(0, e.nbytes);
             if (!dev) {
                 std::fprintf(stderr, "rocmfpx[ling33]: VRAM alloc failed for %s (%.2f MiB)\n",
@@ -919,10 +941,13 @@ bool InferenceEngine::load_ling33() {
     rt->load_ms = l33_now_ms() - t0;
     const double vram_gib = (double) mem_.stats().vram_bytes_per_gpu[0] / (1024.0 * 1024.0 * 1024.0);
     const double w_gib    = (double) total_weight_bytes / (1024.0 * 1024.0 * 1024.0);
+    const bool exps_uniq = (rt->layers[Ling33Runtime::FIRST_MOE].exps_gate.type == TensorType::Q4_16_UNIQ);
     std::fprintf(stderr,
-                 "rocmfpx[ling33]: Loaded Ling-3.3-flash MXFP4-Tuned rank %d/%d (%s, 72L [63 KDA + 9 CSA], "
-                 "512E MXFP4 + Q8_0 trunk, weights=%.2f GiB, VRAM=%.2f GiB, ctx=%d, DSpark=%s) in %.2f s (%.2f GB/s)\n",
+                 "rocmfpx[ling33]: Loaded Ling-3.3-flash %s-Tuned rank %d/%d (%s, 72L [63 KDA + 9 CSA], "
+                 "512E %s + Q8_0 trunk, weights=%.2f GiB, VRAM=%.2f GiB, ctx=%d, DSpark=%s) in %.2f s (%.2f GB/s)\n",
+                 exps_uniq ? "UniQ4" : "MXFP4",
                  my_rank, world, comm_.transport_desc().c_str(),
+                 exps_uniq ? "Q4_16_UNIQ" : "MXFP4",
                  w_gib, vram_gib, rt->max_seq,
                  rt->dspark.enabled ? "ON (3L MLA+128E, B=5)" : "OFF",
                  rt->load_ms / 1000.0,
@@ -1259,13 +1284,20 @@ bool InferenceEngine::forward_chunk_ling33(const int32_t * token_ids, int n_toke
                 launch_ling33_swiglu_step(rt.d_mlp_g, rt.d_mlp_u, rt.d_mlp_g,
                                           (int64_t) cur_T * Ling33Runtime::MOE_LOC, lw.swiglu_limit, st);
 
-                // 2) Shared Expert -> writes rt.d_sub, then Strix MXFP4 Routed MoE accumulates directly into rt.d_sub!
+                // 2) Shared Expert -> writes rt.d_sub, then Strix MXFP4 / Q4_16_UNIQ Routed MoE accumulates directly into rt.d_sub!
                 launch_linear(rs.kctx, lw.shexp_down, rt.d_mlp_g, rt.d_sub, cur_T, nullptr, st, false, false, false);
                 mark(p_moe_sh, t_p);
-                (void) launch_strix_mxfp4_moe_grouped(rs.kctx, lw.exps_gate, lw.exps_up, lw.exps_down,
-                                                      rt.d_norm, rt.d_sub, rt.d_topk_ids, rt.d_topk_wts,
-                                                      rt.d_moe_scr, rt.moe_scr_bytes,
-                                                      cur_T, Ling33Runtime::TOP_K, lw.swiglu_limit, st);
+                if (lw.exps_gate.type == TensorType::Q4_16_UNIQ) {
+                    (void) launch_strix_uniq4_16_moe_grouped(rs.kctx, lw.exps_gate, lw.exps_up, lw.exps_down,
+                                                             rt.d_norm, rt.d_sub, rt.d_topk_ids, rt.d_topk_wts,
+                                                             rt.d_moe_scr, rt.moe_scr_bytes,
+                                                             cur_T, Ling33Runtime::TOP_K, lw.swiglu_limit, st);
+                } else {
+                    (void) launch_strix_mxfp4_moe_grouped(rs.kctx, lw.exps_gate, lw.exps_up, lw.exps_down,
+                                                          rt.d_norm, rt.d_sub, rt.d_topk_ids, rt.d_topk_wts,
+                                                          rt.d_moe_scr, rt.moe_scr_bytes,
+                                                          cur_T, Ling33Runtime::TOP_K, lw.swiglu_limit, st);
+                }
                 mark(p_moe_exp, t_p);
                 if (is_usb4) {
                     (void) comm_.all_reduce_sum({ rt.d_sub }, (size_t) cur_T * Ling33Runtime::H, ar_dt, { st });
@@ -1464,10 +1496,17 @@ bool InferenceEngine::ling33_dspark_run_layers(int32_t anchor_tok, int pos_ancho
                                                  B, 128, 4, Ling33Runtime::N_GROUP, Ling33Runtime::TOPK_GROUP,
                                                  Ling33Runtime::ROUTE_SC, st);
             (void) hipMemsetAsync(ds.d_sub, 0, (size_t) B * Ling33Runtime::H * sizeof(float), st);
-            (void) launch_strix_mxfp4_moe_grouped(rs.kctx, dl.exps_gate, dl.exps_up, dl.exps_down,
-                                                  ds.d_norm, ds.d_sub, ds.d_topk_ids, ds.d_topk_wts,
-                                                  rt.d_moe_scr, rt.moe_scr_bytes,
-                                                  B, 4, 0.0f, st);
+            if (dl.exps_gate.type == TensorType::Q4_16_UNIQ) {
+                (void) launch_strix_uniq4_16_moe_grouped(rs.kctx, dl.exps_gate, dl.exps_up, dl.exps_down,
+                                                         ds.d_norm, ds.d_sub, ds.d_topk_ids, ds.d_topk_wts,
+                                                         rt.d_moe_scr, rt.moe_scr_bytes,
+                                                         B, 4, 0.0f, st);
+            } else {
+                (void) launch_strix_mxfp4_moe_grouped(rs.kctx, dl.exps_gate, dl.exps_up, dl.exps_down,
+                                                      ds.d_norm, ds.d_sub, ds.d_topk_ids, ds.d_topk_wts,
+                                                      rt.d_moe_scr, rt.moe_scr_bytes,
+                                                      B, 4, 0.0f, st);
+            }
             launch_ling33_add_inplace(ds.d_h, ds.d_sub, (int64_t) B * Ling33Runtime::H, st);
         }
 

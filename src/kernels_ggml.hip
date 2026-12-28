@@ -2450,9 +2450,36 @@ bool launch_ggml_moe_dedup_gpu(KernelContext & kctx,
 }
 
 // =============================================================================
-// Zero-Host-Sync GPU-Bucketed Tile16-Swizzled MXFP4 Grouped MoE (T=2..4096)
+// Zero-Host-Sync GPU-Bucketed Tile16-Swizzled MXFP4 & Q4_16_UNIQ Grouped MoE (T=1..4096)
+// Runtime support for Q4_16_UNIQ (18 B/32 dual UE4M3 per-16 scales; UniQ spec, Apache-2.0, charlie12345).
 // =============================================================================
 namespace {
+
+__device__ __forceinline__ float dev_ue4m3_to_f32_strix(uint8_t x) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1200__) || defined(__gfx1201__))
+    const uint32_t u = (x < 0x7Fu) ? (uint32_t) x : 0u;
+#if defined(__has_builtin) && __has_builtin(__builtin_amdgcn_cvt_f32_fp8)
+    return __builtin_amdgcn_cvt_f32_fp8(u, 0) * 0.5f;
+#else
+    float f;
+    asm("v_cvt_f32_fp8 %0, %1" : "=v"(f) : "v"(u));
+    return f * 0.5f;
+#endif
+#else
+    const uint32_t u = (x < 0x7Fu) ? (uint32_t) x : 0u;
+    const bool sub = (u < 8u);
+    const uint32_t bits = (u << 20) + ((sub ? 120u : 119u) << 23);
+    const float f = __uint_as_float(bits);
+    return sub ? (f - (1.0f / 128.0f)) : f;
+#endif
+}
+
+// Carry-free SWAR signed 4-bit two's complement (-8..+7) -> packed int8x4 (zero multiply, zero borrow!)
+__device__ __forceinline__ int32_t dev_swar_sext4_to_i8x4(uint32_t u4) {
+    const uint32_t m  = u4 & 0x08080808u;
+    const uint32_t s2 = m | (m << 1);
+    return (int32_t) (u4 | (s2 << 1) | (s2 << 3));
+}
 
 __device__ __forceinline__ void dev_unpack_mxfp4_swiz_blk(const uint8_t * blk, int r,
                                                           int32_t w[8], float & d) {
@@ -2472,11 +2499,58 @@ __device__ __forceinline__ void dev_unpack_mxfp4_swiz_blk(const uint8_t * blk, i
     w[7] = dev_lut4_pack<true>(q3 >> 4);
 }
 
+__device__ __forceinline__ void dev_unpack_uniq4_16_swiz_blk(const uint8_t * blk, int r,
+                                                             int32_t w[8], float & d0, float & d1) {
+    const uint32_t * q32 = (const uint32_t *) blk;
+    const uint32_t q0 = q32[0 * 16 + r];
+    const uint32_t q1 = q32[1 * 16 + r];
+    const uint32_t q2 = q32[2 * 16 + r];
+    const uint32_t q3 = q32[3 * 16 + r];
+    const uint16_t ev = ((const uint16_t *) (blk + 256))[r];
+    d0   = dev_ue4m3_to_f32_strix((uint8_t) (ev & 0xFFu));
+    d1   = dev_ue4m3_to_f32_strix((uint8_t) (ev >> 8));
+    w[0] = dev_swar_sext4_to_i8x4(q0 & 0x0F0F0F0Fu);
+    w[1] = dev_swar_sext4_to_i8x4(q1 & 0x0F0F0F0Fu);
+    w[2] = dev_swar_sext4_to_i8x4(q2 & 0x0F0F0F0Fu);
+    w[3] = dev_swar_sext4_to_i8x4(q3 & 0x0F0F0F0Fu);
+    w[4] = dev_swar_sext4_to_i8x4((q0 >> 4) & 0x0F0F0F0Fu);
+    w[5] = dev_swar_sext4_to_i8x4((q1 >> 4) & 0x0F0F0F0Fu);
+    w[6] = dev_swar_sext4_to_i8x4((q2 >> 4) & 0x0F0F0F0Fu);
+    w[7] = dev_swar_sext4_to_i8x4((q3 >> 4) & 0x0F0F0F0Fu);
+}
+
+template <bool IS_UNIQ>
+__device__ __forceinline__ void dev_unpack_strix_blk(const uint8_t * blk, int r,
+                                                     int32_t w[8], float & d0, float & d1) {
+    if constexpr (IS_UNIQ) {
+        dev_unpack_uniq4_16_swiz_blk(blk, r, w, d0, d1);
+    } else {
+        dev_unpack_mxfp4_swiz_blk(blk, r, w, d0);
+        d1 = d0;
+    }
+}
+
 __device__ __forceinline__ float dev_dot_i8x32(const int32_t w[8], const int32_t * x_qs, float d_wx) {
     int acc = 0;
 #pragma unroll
     for (int p = 0; p < 8; ++p) acc = dev_sdot4(w[p], x_qs[p], acc);
     return d_wx * (float) acc;
+}
+
+template <bool IS_UNIQ>
+__device__ __forceinline__ float dev_dot_strix_i8x32(const int32_t w[8], const int32_t * x_qs,
+                                                     float d0, float d1, float xd) {
+    if constexpr (IS_UNIQ) {
+        int a0 = 0, a1 = 0;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            a0 = dev_sdot4(w[p],     x_qs[p],     a0);
+            a1 = dev_sdot4(w[4 + p], x_qs[4 + p], a1);
+        }
+        return fmaf(d0 * xd, (float) a0, (d1 * xd) * (float) a1);
+    } else {
+        return dev_dot_i8x32(w, x_qs, d0 * xd);
+    }
 }
 
 __global__ void k_strix_mxfp4_moe_buckets(const int32_t * __restrict__ topk_ids,
@@ -2557,10 +2631,13 @@ __global__ void k_strix_mxfp4_moe_buckets(const int32_t * __restrict__ topk_ids,
     }
 }
 
-// Ultra-low-VGPR (~34 VGPRs, max occupancy!) T=1 dedicated MXFP4 Gate+Up+SwiGLU+Q8 kernel (no buckets kernel needed!)
+// Ultra-low-VGPR (~34 VGPRs, max occupancy!) T=1 dedicated MXFP4 / Q4_16_UNIQ Gate+Up+SwiGLU+Q8 kernel
+template <bool IS_UNIQ>
 __global__ __launch_bounds__(256, 2)
 void k_strix_mxfp4_moe_gate_up_t1(const uint8_t * __restrict__ W_gate,
                                   const uint8_t * __restrict__ W_up,
+                                  const float * __restrict__ g_sc,
+                                  const float * __restrict__ u_sc,
                                   const int32_t * __restrict__ in_qs,
                                   const float * __restrict__ in_d,
                                   const int32_t * __restrict__ topk_ids,
@@ -2582,7 +2659,7 @@ void k_strix_mxfp4_moe_gate_up_t1(const uint8_t * __restrict__ W_gate,
     const int tile  = grp32 * 2 + half;
     const int nb32  = d_model / 32;
     const int nb_ff = d_ff / 32;
-    constexpr size_t TB = 16 * 17;
+    constexpr size_t TB = IS_UNIQ ? (16u * 18u) : (16u * 17u);
 
     const uint8_t * tg = W_gate + (size_t) eid * gu_stride + (size_t) tile * (size_t) nb32 * TB;
     const uint8_t * tu = W_up   + (size_t) eid * gu_stride + (size_t) tile * (size_t) nb32 * TB;
@@ -2599,11 +2676,11 @@ void k_strix_mxfp4_moe_gate_up_t1(const uint8_t * __restrict__ W_gate,
         };
         const float xd = in_d[bk];
         int32_t w[8];
-        float d;
-        dev_unpack_mxfp4_swiz_blk(tg + (size_t) bk * TB, r, w, d);
-        gv += dev_dot_i8x32(w, xq, d * xd);
-        dev_unpack_mxfp4_swiz_blk(tu + (size_t) bk * TB, r, w, d);
-        uv += dev_dot_i8x32(w, xq, d * xd);
+        float d0, d1;
+        dev_unpack_strix_blk<IS_UNIQ>(tg + (size_t) bk * TB, r, w, d0, d1);
+        gv += dev_dot_strix_i8x32<IS_UNIQ>(w, xq, d0, d1, xd);
+        dev_unpack_strix_blk<IS_UNIQ>(tu + (size_t) bk * TB, r, w, d0, d1);
+        uv += dev_dot_strix_i8x32<IS_UNIQ>(w, xq, d0, d1, xd);
     }
 
     __shared__ float s_g[2][4][16];
@@ -2619,8 +2696,10 @@ void k_strix_mxfp4_moe_gate_up_t1(const uint8_t * __restrict__ W_gate,
     __syncthreads();
 
     if (lw == 0 && lk == 0) {
-        const float gtot = s_g[half][0][r] + s_g[half][1][r] + s_g[half][2][r] + s_g[half][3][r];
-        const float utot = s_u[half][0][r] + s_u[half][1][r] + s_u[half][2][r] + s_u[half][3][r];
+        const float sg = (IS_UNIQ && g_sc) ? g_sc[eid] : 1.0f;
+        const float su = (IS_UNIQ && u_sc) ? u_sc[eid] : 1.0f;
+        const float gtot = (s_g[half][0][r] + s_g[half][1][r] + s_g[half][2][r] + s_g[half][3][r]) * sg;
+        const float utot = (s_u[half][0][r] + s_u[half][1][r] + s_u[half][2][r] + s_u[half][3][r]) * su;
         s_act[half * 16 + r] = dev_moe_act(gtot, utot, false, swiglu_limit);
     }
     __syncthreads();
@@ -2645,9 +2724,11 @@ void k_strix_mxfp4_moe_gate_up_t1(const uint8_t * __restrict__ W_gate,
     }
 }
 
-// Ultra-low-VGPR (~32 VGPRs, ZERO atomicAdd!) T=1 fused-topK MXFP4 Down kernel (320 blocks = exact 8.0 blocks/CU!)
+// Ultra-low-VGPR (~32 VGPRs, ZERO atomicAdd!) T=1 fused-topK MXFP4 / Q4_16_UNIQ Down kernel
+template <bool IS_UNIQ>
 __global__ __launch_bounds__(128, 4)
 void k_strix_mxfp4_moe_down_t1_fused(const uint8_t * __restrict__ W_down,
+                                     const float * __restrict__ d_sc,
                                      const int32_t * __restrict__ h_qs,
                                      const float * __restrict__ h_d,
                                      const int32_t * __restrict__ topk_ids,
@@ -2662,22 +2743,22 @@ void k_strix_mxfp4_moe_down_t1_fused(const uint8_t * __restrict__ W_down,
     const int lk    = lane >> 4;
     const int row   = tile * 16 + r;
     const int nb_ff = d_ff / 32;
-    constexpr size_t TB = 16 * 17;
+    constexpr size_t TB = IS_UNIQ ? (16u * 18u) : (16u * 17u);
 
     float acc = 0.0f;
     if (row < d_model) {
         for (int k = 0; k < top_k; ++k) {
             const int eid = topk_ids[k];
             if (eid < 0 || eid >= n_exp) continue;
-            const float wt = topk_weights[k];
+            const float wt = topk_weights[k] * ((IS_UNIQ && d_sc) ? d_sc[eid] : 1.0f);
             const uint8_t * td = W_down + (size_t) eid * dn_stride + (size_t) tile * (size_t) nb_ff * TB;
             float ek = 0.0f;
             for (int bk = wid * 2 + lk; bk < nb_ff; bk += 8) {
                 int32_t wd[8];
-                float dd;
-                dev_unpack_mxfp4_swiz_blk(td + (size_t) bk * TB, r, wd, dd);
+                float dd0, dd1;
+                dev_unpack_strix_blk<IS_UNIQ>(td + (size_t) bk * TB, r, wd, dd0, dd1);
                 const int64_t qoff = (int64_t) k * nb_ff + bk;
-                ek += dev_dot_i8x32(wd, h_qs + qoff * 8, dd * h_d[qoff]);
+                ek += dev_dot_strix_i8x32<IS_UNIQ>(wd, h_qs + qoff * 8, dd0, dd1, h_d[qoff]);
             }
             acc = fmaf(wt, ek, acc);
         }
@@ -2693,9 +2774,12 @@ void k_strix_mxfp4_moe_down_t1_fused(const uint8_t * __restrict__ W_down,
     }
 }
 
+template <bool IS_UNIQ>
 __global__ __launch_bounds__(256, 2)
 void k_strix_mxfp4_moe_gate_up_grouped(const uint8_t * __restrict__ W_gate,
                                        const uint8_t * __restrict__ W_up,
+                                       const float * __restrict__ g_sc,
+                                       const float * __restrict__ u_sc,
                                        const int32_t * __restrict__ in_qs,
                                        const float * __restrict__ in_d,
                                        const int32_t * __restrict__ d_exp_off,
@@ -2724,7 +2808,9 @@ void k_strix_mxfp4_moe_gate_up_grouped(const uint8_t * __restrict__ W_gate,
     const int tile  = grp32 * 2 + half;
     const int nb32  = d_model / 32;
     const int nb_ff = d_ff / 32;
-    constexpr size_t TB = 16 * 17;
+    constexpr size_t TB = IS_UNIQ ? (16u * 18u) : (16u * 17u);
+    const float sg = (IS_UNIQ && g_sc) ? g_sc[eid] : 1.0f;
+    const float su = (IS_UNIQ && u_sc) ? u_sc[eid] : 1.0f;
 
     const uint8_t * tg = W_gate + (size_t) eid * gu_stride + (size_t) tile * (size_t) nb32 * TB;
     const uint8_t * tu = W_up   + (size_t) eid * gu_stride + (size_t) tile * (size_t) nb32 * TB;
@@ -2748,19 +2834,19 @@ void k_strix_mxfp4_moe_gate_up_grouped(const uint8_t * __restrict__ W_gate,
             };
             const float xd = in_d[qoff];
             int32_t w[8];
-            float d;
-            dev_unpack_mxfp4_swiz_blk(tg + (size_t) bk * TB, r, w, d);
-            gv0 += dev_dot_i8x32(w, xq, d * xd);
-            dev_unpack_mxfp4_swiz_blk(tu + (size_t) bk * TB, r, w, d);
-            uv0 += dev_dot_i8x32(w, xq, d * xd);
+            float d0, d1;
+            dev_unpack_strix_blk<IS_UNIQ>(tg + (size_t) bk * TB, r, w, d0, d1);
+            gv0 += dev_dot_strix_i8x32<IS_UNIQ>(w, xq, d0, d1, xd);
+            dev_unpack_strix_blk<IS_UNIQ>(tu + (size_t) bk * TB, r, w, d0, d1);
+            uv0 += dev_dot_strix_i8x32<IS_UNIQ>(w, xq, d0, d1, xd);
         }
         gv0 += __shfl_down(gv0, 16, WAVE);
         uv0 += __shfl_down(uv0, 16, WAVE);
         if (lk == 0) { s_g[half][lw][0][r] = gv0; s_u[half][lw][0][r] = uv0; }
         __syncthreads();
         if (lw == 0 && lk == 0) {
-            const float gtot = s_g[half][0][0][r] + s_g[half][1][0][r] + s_g[half][2][0][r] + s_g[half][3][0][r];
-            const float utot = s_u[half][0][0][r] + s_u[half][1][0][r] + s_u[half][2][0][r] + s_u[half][3][0][r];
+            const float gtot = (s_g[half][0][0][r] + s_g[half][1][0][r] + s_g[half][2][0][r] + s_g[half][3][0][r]) * sg;
+            const float utot = (s_u[half][0][0][r] + s_u[half][1][0][r] + s_u[half][2][0][r] + s_u[half][3][0][r]) * su;
             s_act[0][half * 16 + r] = dev_moe_act(gtot, utot, false, swiglu_limit);
         }
         __syncthreads();
@@ -2795,21 +2881,21 @@ void k_strix_mxfp4_moe_gate_up_grouped(const uint8_t * __restrict__ W_gate,
 
         for (int bk = lw * 2 + lk; bk < nb32; bk += 8) {
             int32_t w[8];
-            float d;
-            dev_unpack_mxfp4_swiz_blk(tg + (size_t) bk * TB, r, w, d);
+            float d0, d1;
+            dev_unpack_strix_blk<IS_UNIQ>(tg + (size_t) bk * TB, r, w, d0, d1);
 #pragma unroll
             for (int t = 0; t < 4; ++t) {
                 if (t < nt) {
                     const int64_t qoff = (int64_t) s_tok[t] * nb32 + bk;
-                    gv[t] += dev_dot_i8x32(w, in_qs + qoff * 8, d * in_d[qoff]);
+                    gv[t] += dev_dot_strix_i8x32<IS_UNIQ>(w, in_qs + qoff * 8, d0, d1, in_d[qoff]);
                 }
             }
-            dev_unpack_mxfp4_swiz_blk(tu + (size_t) bk * TB, r, w, d);
+            dev_unpack_strix_blk<IS_UNIQ>(tu + (size_t) bk * TB, r, w, d0, d1);
 #pragma unroll
             for (int t = 0; t < 4; ++t) {
                 if (t < nt) {
                     const int64_t qoff = (int64_t) s_tok[t] * nb32 + bk;
-                    uv[t] += dev_dot_i8x32(w, in_qs + qoff * 8, d * in_d[qoff]);
+                    uv[t] += dev_dot_strix_i8x32<IS_UNIQ>(w, in_qs + qoff * 8, d0, d1, in_d[qoff]);
                 }
             }
         }
@@ -2826,8 +2912,8 @@ void k_strix_mxfp4_moe_gate_up_grouped(const uint8_t * __restrict__ W_gate,
 
         const int t_red = lw * 2 + lk;
         if (t_red < nt) {
-            const float gtot = s_g[half][0][t_red][r] + s_g[half][1][t_red][r] + s_g[half][2][t_red][r] + s_g[half][3][t_red][r];
-            const float utot = s_u[half][0][t_red][r] + s_u[half][1][t_red][r] + s_u[half][2][t_red][r] + s_u[half][3][t_red][r];
+            const float gtot = (s_g[half][0][t_red][r] + s_g[half][1][t_red][r] + s_g[half][2][t_red][r] + s_g[half][3][t_red][r]) * sg;
+            const float utot = (s_u[half][0][t_red][r] + s_u[half][1][t_red][r] + s_u[half][2][t_red][r] + s_u[half][3][t_red][r]) * su;
             s_act[t_red][half * 16 + r] = dev_moe_act(gtot, utot, false, swiglu_limit);
         }
         __syncthreads();
@@ -2854,8 +2940,10 @@ void k_strix_mxfp4_moe_gate_up_grouped(const uint8_t * __restrict__ W_gate,
     }
 }
 
+template <bool IS_UNIQ>
 __global__ __launch_bounds__(128, 4)
 void k_strix_mxfp4_moe_down_grouped(const uint8_t * __restrict__ W_down,
+                                    const float * __restrict__ d_sc,
                                     const int32_t * __restrict__ h_qs,
                                     const float * __restrict__ h_d,
                                     const int32_t * __restrict__ d_exp_off,
@@ -2881,7 +2969,8 @@ void k_strix_mxfp4_moe_down_grouped(const uint8_t * __restrict__ W_down,
     const int lk    = lane >> 4;
     const int row   = tile * 16 + r;
     const int nb_ff = d_ff / 32;
-    constexpr size_t TB = 16 * 17;
+    constexpr size_t TB = IS_UNIQ ? (16u * 18u) : (16u * 17u);
+    const float sd = (IS_UNIQ && d_sc) ? d_sc[eid] : 1.0f;
 
     const uint8_t * td = W_down + (size_t) eid * dn_stride + (size_t) tile * (size_t) nb_ff * TB;
 
@@ -2891,15 +2980,15 @@ void k_strix_mxfp4_moe_down_grouped(const uint8_t * __restrict__ W_down,
 
     if (m_e == 1) {
         const int tok0 = d_bkt_tok[pof];
-        const float wt0 = d_bkt_wt[pof];
+        const float wt0 = d_bkt_wt[pof] * sd;
         float acc0 = 0.0f;
         if (row < d_model) {
             for (int bk = wid * 2 + lk; bk < nb_ff; bk += 8) {
                 int32_t wd[8];
-                float dd;
-                dev_unpack_mxfp4_swiz_blk(td + (size_t) bk * TB, r, wd, dd);
+                float dd0, dd1;
+                dev_unpack_strix_blk<IS_UNIQ>(td + (size_t) bk * TB, r, wd, dd0, dd1);
                 const int64_t qoff = (int64_t) pof * nb_ff + bk;
-                acc0 += dev_dot_i8x32(wd, h_qs + qoff * 8, dd * h_d[qoff]);
+                acc0 += dev_dot_strix_i8x32<IS_UNIQ>(wd, h_qs + qoff * 8, dd0, dd1, h_d[qoff]);
             }
         }
         acc0 += __shfl_down(acc0, 16, WAVE);
@@ -2916,7 +3005,7 @@ void k_strix_mxfp4_moe_down_grouped(const uint8_t * __restrict__ W_down,
         const int nt = min(4, m_e - c0);
         if (wid == 0 && lane < 4) {
             s_tok[lane] = (lane < nt) ? d_bkt_tok[pof + c0 + lane] : 0;
-            s_wt[lane]  = (lane < nt) ? d_bkt_wt[pof + c0 + lane]  : 0.0f;
+            s_wt[lane]  = (lane < nt) ? (d_bkt_wt[pof + c0 + lane] * sd) : 0.0f;
         }
         __syncthreads();
 
@@ -2924,13 +3013,13 @@ void k_strix_mxfp4_moe_down_grouped(const uint8_t * __restrict__ W_down,
         if (row < d_model) {
             for (int bk = wid * 2 + lk; bk < nb_ff; bk += 8) {
                 int32_t wd[8];
-                float dd;
-                dev_unpack_mxfp4_swiz_blk(td + (size_t) bk * TB, r, wd, dd);
+                float dd0, dd1;
+                dev_unpack_strix_blk<IS_UNIQ>(td + (size_t) bk * TB, r, wd, dd0, dd1);
 #pragma unroll
                 for (int t = 0; t < 4; ++t) {
                     if (t < nt) {
                         const int64_t qoff = (int64_t) (pof + c0 + t) * nb_ff + bk;
-                        acc[t] += dev_dot_i8x32(wd, h_qs + qoff * 8, dd * h_d[qoff]);
+                        acc[t] += dev_dot_strix_i8x32<IS_UNIQ>(wd, h_qs + qoff * 8, dd0, dd1, h_d[qoff]);
                     }
                 }
             }
@@ -3014,6 +3103,81 @@ __device__ __forceinline__ void dev_unpack_mxfp4_swiz_bf16(const uint8_t * blk, 
 #endif
 }
 
+// 0-ULP Lossless Pure-Register Q4_16_UNIQ (signed INT4 x dual per-16 UE4M3) -> BF16x16 pair unpack!
+// Mathematical guarantee:
+//   - Flip nibble sign bit: u = (q & 0xF) ^ 8 in [0..15], so q = u - 8.
+//   - Magic FP32 construction: 0x43000000u | (u << 16) == float(128 + u) exactly via 1-cycle v_perm_b32.
+//   - (128 + u)*d - 136*d == q*d with max intermediate significand 143*15 = 2145 (12 bits << 24 FP32 bits)
+//     and final significand |q|*15 <= 120 < 128 (7 bits -> 0-ULP exact in BF16, low 16 FP32 bits == 0)!
+__device__ __forceinline__ void dev_unpack_uniq4_16_swiz_bf16(const uint8_t * blk, int r,
+                                                              strix_bf16x16 & w_lo,
+                                                              strix_bf16x16 & w_hi) {
+    const uint32_t * q32 = (const uint32_t *) blk;
+    const uint32_t q[4]  = { q32[r], q32[16 + r], q32[32 + r], q32[48 + r] };
+    const uint16_t ev    = ((const uint16_t *) (blk + 256))[r];
+    const float d0       = dev_ue4m3_to_f32_strix((uint8_t) (ev & 0xFFu));
+    const float d1       = dev_ue4m3_to_f32_strix((uint8_t) (ev >> 8));
+    const float b0       = -136.0f * d0;
+    const float b1       = -136.0f * d1;
+
+    auto pack2 = [](float a, float b) -> uint32_t {
+        const uint32_t ua = __float_as_uint(a);
+        const uint32_t ub = __float_as_uint(b);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+        return __builtin_amdgcn_perm(ub, ua, 0x07060302u);
+#else
+        return (ua >> 16) | (ub & 0xFFFF0000u);
+#endif
+    };
+
+    strix_u32x8 lo_p, hi_p;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN__)
+    constexpr uint32_t C43 = 0x43000000u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t x  = q[i] ^ 0x88888888u;
+        const uint32_t lo = x & 0x0F0F0F0Fu;
+        const uint32_t hi = (x >> 4) & 0x0F0F0F0Fu;
+        const float fl0 = __uint_as_float(__builtin_amdgcn_perm(C43, lo, 0x07000404u));
+        const float fl1 = __uint_as_float(__builtin_amdgcn_perm(C43, lo, 0x07010404u));
+        const float fl2 = __uint_as_float(__builtin_amdgcn_perm(C43, lo, 0x07020404u));
+        const float fl3 = __uint_as_float(__builtin_amdgcn_perm(C43, lo, 0x07030404u));
+        const float fh0 = __uint_as_float(__builtin_amdgcn_perm(C43, hi, 0x07000404u));
+        const float fh1 = __uint_as_float(__builtin_amdgcn_perm(C43, hi, 0x07010404u));
+        const float fh2 = __uint_as_float(__builtin_amdgcn_perm(C43, hi, 0x07020404u));
+        const float fh3 = __uint_as_float(__builtin_amdgcn_perm(C43, hi, 0x07030404u));
+        lo_p[2 * i + 0] = pack2(fmaf(fl0, d0, b0), fmaf(fl1, d0, b0));
+        lo_p[2 * i + 1] = pack2(fmaf(fl2, d0, b0), fmaf(fl3, d0, b0));
+        hi_p[2 * i + 0] = pack2(fmaf(fh0, d1, b1), fmaf(fh1, d1, b1));
+        hi_p[2 * i + 1] = pack2(fmaf(fh2, d1, b1), fmaf(fh3, d1, b1));
+    }
+#else
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int32_t ls = dev_swar_sext4_to_i8x4(q[i] & 0x0F0F0F0Fu);
+        const int32_t hs = dev_swar_sext4_to_i8x4((q[i] >> 4) & 0x0F0F0F0Fu);
+        lo_p[2 * i + 0] = pack2((float) (int8_t) (ls & 0xFF) * d0,
+                                (float) (int8_t) ((ls >> 8) & 0xFF) * d0);
+        lo_p[2 * i + 1] = pack2((float) (int8_t) ((ls >> 16) & 0xFF) * d0,
+                                (float) (int8_t) ((ls >> 24) & 0xFF) * d0);
+        hi_p[2 * i + 0] = pack2((float) (int8_t) (hs & 0xFF) * d1,
+                                (float) (int8_t) ((hs >> 8) & 0xFF) * d1);
+        hi_p[2 * i + 1] = pack2((float) (int8_t) ((hs >> 16) & 0xFF) * d1,
+                                (float) (int8_t) ((hs >> 24) & 0xFF) * d1);
+    }
+#endif
+    w_lo = __builtin_bit_cast(strix_bf16x16, lo_p);
+    w_hi = __builtin_bit_cast(strix_bf16x16, hi_p);
+}
+
+template <bool IS_UNIQ>
+__device__ __forceinline__ void dev_unpack_strix_bf16(const uint8_t * blk, int r,
+                                                      strix_bf16x16 & w_lo,
+                                                      strix_bf16x16 & w_hi) {
+    if constexpr (IS_UNIQ) dev_unpack_uniq4_16_swiz_bf16(blk, r, w_lo, w_hi);
+    else                   dev_unpack_mxfp4_swiz_bf16(blk, r, w_lo, w_hi);
+}
+
 __device__ __forceinline__ void dev_load_bf16x32(const uint16_t * src,
                                                  strix_bf16x16 & x_lo,
                                                  strix_bf16x16 & x_hi) {
@@ -3041,9 +3205,12 @@ __global__ void k_strix_f32_to_bf16_vec4(const float4 * __restrict__ src, uint2 
 // - Flat (eid, c0) 32-token tile grid eliminates hot-expert tail stragglers & hits MALL/L2 across parallel tiles
 // - Only 32 acc VGPRs (g0,g1,u0,u1) -> <= 104 VGPRs -> high occupancy saturating ~209 GB/s LPDDR5X!
 // - Pure v_perm_b32 MXFP4 -> BF16 unpack + BK=64 + padded LDS stride 72 uint16 (4.6 KB LDS, bank-conflict-free)
+template <bool IS_UNIQ>
 __global__ __launch_bounds__(192, 2)
 void k_strix_mxfp4_moe_gate_up_wmma11(const uint8_t * __restrict__ W_gate,
                                       const uint8_t * __restrict__ W_up,
+                                      const float * __restrict__ g_sc,
+                                      const float * __restrict__ u_sc,
                                       const uint16_t * __restrict__ X_bf16,
                                       const int32_t * __restrict__ d_exp_off,
                                       const int32_t * __restrict__ d_exp_cnt,
@@ -3071,7 +3238,7 @@ void k_strix_mxfp4_moe_gate_up_wmma11(const uint8_t * __restrict__ W_gate,
     const int tile       = (int) blockIdx.x * 6 + wid;
     const bool tile_ok   = (tile < (d_ff / 16));
     const int nb32       = d_model / 32;
-    constexpr size_t TB  = 16 * 17;
+    constexpr size_t TB  = IS_UNIQ ? (16u * 18u) : (16u * 17u);
 
     const uint8_t * tg = tile_ok ? (W_gate + (size_t) eid * gu_stride + (size_t) tile * (size_t) nb32 * TB) : nullptr;
     const uint8_t * tu = tile_ok ? (W_up   + (size_t) eid * gu_stride + (size_t) tile * (size_t) nb32 * TB) : nullptr;
@@ -3124,7 +3291,7 @@ void k_strix_mxfp4_moe_gate_up_wmma11(const uint8_t * __restrict__ W_gate,
                 if (nt1 > 0) dev_load_bf16x32(&s_x[16 + r][x_off], x1_lo, x1_hi);
 
                 strix_bf16x16 w_lo, w_hi;
-                dev_unpack_mxfp4_swiz_bf16(tg + (size_t) bk * TB, r, w_lo, w_hi);
+                dev_unpack_strix_bf16<IS_UNIQ>(tg + (size_t) bk * TB, r, w_lo, w_hi);
                 g0 = dev_wmma11_bf16(w_lo, x0_lo, g0);
                 g0 = dev_wmma11_bf16(w_hi, x0_hi, g0);
                 if (nt1 > 0) {
@@ -3132,7 +3299,7 @@ void k_strix_mxfp4_moe_gate_up_wmma11(const uint8_t * __restrict__ W_gate,
                     g1 = dev_wmma11_bf16(w_hi, x1_hi, g1);
                 }
 
-                dev_unpack_mxfp4_swiz_bf16(tu + (size_t) bk * TB, r, w_lo, w_hi);
+                dev_unpack_strix_bf16<IS_UNIQ>(tu + (size_t) bk * TB, r, w_lo, w_hi);
                 u0 = dev_wmma11_bf16(w_lo, x0_lo, u0);
                 u0 = dev_wmma11_bf16(w_hi, x0_hi, u0);
                 if (nt1 > 0) {
@@ -3155,23 +3322,25 @@ void k_strix_mxfp4_moe_gate_up_wmma11(const uint8_t * __restrict__ W_gate,
             strix_bf16x16 x0_lo, x0_hi, x1_lo, x1_hi, w_lo, w_hi;
             dev_load_bf16x32(&s_x[r][0], x0_lo, x0_hi);
             if (nt1 > 0) dev_load_bf16x32(&s_x[16 + r][0], x1_lo, x1_hi);
-            dev_unpack_mxfp4_swiz_bf16(tg + (size_t) bk * TB, r, w_lo, w_hi);
+            dev_unpack_strix_bf16<IS_UNIQ>(tg + (size_t) bk * TB, r, w_lo, w_hi);
             g0 = dev_wmma11_bf16(w_lo, x0_lo, g0); g0 = dev_wmma11_bf16(w_hi, x0_hi, g0);
             if (nt1 > 0) { g1 = dev_wmma11_bf16(w_lo, x1_lo, g1); g1 = dev_wmma11_bf16(w_hi, x1_hi, g1); }
-            dev_unpack_mxfp4_swiz_bf16(tu + (size_t) bk * TB, r, w_lo, w_hi);
+            dev_unpack_strix_bf16<IS_UNIQ>(tu + (size_t) bk * TB, r, w_lo, w_hi);
             u0 = dev_wmma11_bf16(w_lo, x0_lo, u0); u0 = dev_wmma11_bf16(w_hi, x0_hi, u0);
             if (nt1 > 0) { u1 = dev_wmma11_bf16(w_lo, x1_lo, u1); u1 = dev_wmma11_bf16(w_hi, x1_hi, u1); }
         }
         __syncthreads();
     }
 
+    const float sg = (IS_UNIQ && g_sc) ? g_sc[eid] : 1.0f;
+    const float su = (IS_UNIQ && u_sc) ? u_sc[eid] : 1.0f;
     uint16_t (*s_out)[16][17] = (uint16_t (*)[16][17]) s_x;
     auto flush_tile = [&](const strix_f32x8 & ga, const strix_f32x8 & ua, int sub_off, int sub_nt) {
         if (tile_ok) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int m = i * 2 + half;
-                s_out[wid][r][m] = dev_f32_to_bf16(dev_moe_act(ga[i], ua[i], false, swiglu_limit));
+                s_out[wid][r][m] = dev_f32_to_bf16(dev_moe_act(ga[i] * sg, ua[i] * su, false, swiglu_limit));
             }
         }
         __syncthreads();
@@ -3186,8 +3355,10 @@ void k_strix_mxfp4_moe_gate_up_wmma11(const uint8_t * __restrict__ W_gate,
     if (nt1 > 0) flush_tile(g1, u1, 16, nt1);
 }
 
+template <bool IS_UNIQ>
 __global__ __launch_bounds__(128, 4)
 void k_strix_mxfp4_moe_down_wmma11(const uint8_t * __restrict__ W_down,
+                                   const float * __restrict__ d_sc,
                                    const uint16_t * __restrict__ h_bf16,
                                    const int32_t * __restrict__ d_exp_off,
                                    const int32_t * __restrict__ d_exp_cnt,
@@ -3216,7 +3387,8 @@ void k_strix_mxfp4_moe_down_wmma11(const uint8_t * __restrict__ W_down,
     const int tile       = (int) blockIdx.x * 4 + wid;
     const bool tile_ok   = (tile < (d_model / 16));
     const int nb_ff      = d_ff / 32;
-    constexpr size_t TB  = 16 * 17;
+    constexpr size_t TB  = IS_UNIQ ? (16u * 18u) : (16u * 17u);
+    const float sd       = (IS_UNIQ && d_sc) ? d_sc[eid] : 1.0f;
 
     const uint8_t * td = tile_ok ? (W_down + (size_t) eid * dn_stride + (size_t) tile * (size_t) nb_ff * TB) : nullptr;
 
@@ -3227,7 +3399,7 @@ void k_strix_mxfp4_moe_down_wmma11(const uint8_t * __restrict__ W_down,
 
     if (tid < 32) {
         s_tok[tid] = (tid < nt) ? d_bkt_tok[pof + c0 + tid] : 0;
-        s_wt[tid]  = (tid < nt) ? d_bkt_wt[pof + c0 + tid]  : 0.0f;
+        s_wt[tid]  = (tid < nt) ? (d_bkt_wt[pof + c0 + tid] * sd) : 0.0f;
     }
     __syncthreads();
 
@@ -3260,7 +3432,7 @@ void k_strix_mxfp4_moe_down_wmma11(const uint8_t * __restrict__ W_down,
                 const int h_off = sub * 32;
 
                 strix_bf16x16 wd_lo, wd_hi, h_lo, h_hi;
-                dev_unpack_mxfp4_swiz_bf16(td + (size_t) bk * TB, r, wd_lo, wd_hi);
+                dev_unpack_strix_bf16<IS_UNIQ>(td + (size_t) bk * TB, r, wd_lo, wd_hi);
 
                 dev_load_bf16x32(&s_h[r][h_off], h_lo, h_hi);
                 d0 = dev_wmma11_bf16(wd_lo, h_lo, d0);
@@ -3291,7 +3463,7 @@ void k_strix_mxfp4_moe_down_wmma11(const uint8_t * __restrict__ W_down,
         __syncthreads();
         if (tile_ok) {
             strix_bf16x16 wd_lo, wd_hi, h_lo, h_hi;
-            dev_unpack_mxfp4_swiz_bf16(td + (size_t) bk * TB, r, wd_lo, wd_hi);
+            dev_unpack_strix_bf16<IS_UNIQ>(td + (size_t) bk * TB, r, wd_lo, wd_hi);
             dev_load_bf16x32(&s_h[r][0], h_lo, h_hi); d0 = dev_wmma11_bf16(wd_lo, h_lo, d0); d0 = dev_wmma11_bf16(wd_hi, h_hi, d0);
             if (nt1 > 0) { dev_load_bf16x32(&s_h[16 + r][0], h_lo, h_hi); d1 = dev_wmma11_bf16(wd_lo, h_lo, d1); d1 = dev_wmma11_bf16(wd_hi, h_hi, d1); }
         }
@@ -3324,11 +3496,12 @@ void k_strix_mxfp4_moe_down_wmma11(const uint8_t * __restrict__ W_down,
 }
 
 // 64-Token Dual-Bucket Gate+Up (4 M-warps x 2 N-warps = 8 warps, 64 rows x 64 tokens):
-// Both N-warps share W_gate & W_up in L1 cache on the same CU -> ZERO DRAM re-read for m_e in [33..64]!
-// Keeps identical <=127 VGPRs per warp as the 32-token kernel!
+template <bool IS_UNIQ>
 __global__ __launch_bounds__(256, 2)
 void k_strix_mxfp4_moe_gate_up_wmma11_64(const uint8_t * __restrict__ W_gate,
                                          const uint8_t * __restrict__ W_up,
+                                         const float * __restrict__ g_sc,
+                                         const float * __restrict__ u_sc,
                                          const uint16_t * __restrict__ X_bf16,
                                          const int32_t * __restrict__ d_exp_off,
                                          const int32_t * __restrict__ d_exp_cnt,
@@ -3358,7 +3531,7 @@ void k_strix_mxfp4_moe_gate_up_wmma11_64(const uint8_t * __restrict__ W_gate,
     const int tile     = (int) blockIdx.x * 4 + wm;
     const bool tile_ok = (tile < (d_ff / 16));
     const int nb32     = d_model / 32;
-    constexpr size_t TB = 16 * 17;
+    constexpr size_t TB = IS_UNIQ ? (16u * 18u) : (16u * 17u);
 
     const uint8_t * tg = tile_ok ? (W_gate + (size_t) eid * gu_stride + (size_t) tile * (size_t) nb32 * TB) : nullptr;
     const uint8_t * tu = tile_ok ? (W_up   + (size_t) eid * gu_stride + (size_t) tile * (size_t) nb32 * TB) : nullptr;
@@ -3405,7 +3578,7 @@ void k_strix_mxfp4_moe_gate_up_wmma11_64(const uint8_t * __restrict__ W_gate,
                 const int x_off = sub * 32;
 
                 strix_bf16x16 x_lo, x_hi, w_lo, w_hi;
-                dev_unpack_mxfp4_swiz_bf16(tg + (size_t) bk * TB, r, w_lo, w_hi);
+                dev_unpack_strix_bf16<IS_UNIQ>(tg + (size_t) bk * TB, r, w_lo, w_hi);
                 dev_load_bf16x32(&s_x[n_base + r][x_off], x_lo, x_hi);
                 g0 = dev_wmma11_bf16(w_lo, x_lo, g0);
                 g0 = dev_wmma11_bf16(w_hi, x_hi, g0);
@@ -3415,7 +3588,7 @@ void k_strix_mxfp4_moe_gate_up_wmma11_64(const uint8_t * __restrict__ W_gate,
                     g1 = dev_wmma11_bf16(w_hi, x_hi, g1);
                 }
 
-                dev_unpack_mxfp4_swiz_bf16(tu + (size_t) bk * TB, r, w_lo, w_hi);
+                dev_unpack_strix_bf16<IS_UNIQ>(tu + (size_t) bk * TB, r, w_lo, w_hi);
                 dev_load_bf16x32(&s_x[n_base + r][x_off], x_lo, x_hi);
                 u0 = dev_wmma11_bf16(w_lo, x_lo, u0);
                 u0 = dev_wmma11_bf16(w_hi, x_hi, u0);
@@ -3440,23 +3613,25 @@ void k_strix_mxfp4_moe_gate_up_wmma11_64(const uint8_t * __restrict__ W_gate,
             strix_bf16x16 x0_lo, x0_hi, x1_lo, x1_hi, w_lo, w_hi;
             dev_load_bf16x32(&s_x[n_base + r][0], x0_lo, x0_hi);
             if (w_nt1 > 0) dev_load_bf16x32(&s_x[n_base + 16 + r][0], x1_lo, x1_hi);
-            dev_unpack_mxfp4_swiz_bf16(tg + (size_t) bk * TB, r, w_lo, w_hi);
+            dev_unpack_strix_bf16<IS_UNIQ>(tg + (size_t) bk * TB, r, w_lo, w_hi);
             g0 = dev_wmma11_bf16(w_lo, x0_lo, g0); g0 = dev_wmma11_bf16(w_hi, x0_hi, g0);
             if (w_nt1 > 0) { g1 = dev_wmma11_bf16(w_lo, x1_lo, g1); g1 = dev_wmma11_bf16(w_hi, x1_hi, g1); }
-            dev_unpack_mxfp4_swiz_bf16(tu + (size_t) bk * TB, r, w_lo, w_hi);
+            dev_unpack_strix_bf16<IS_UNIQ>(tu + (size_t) bk * TB, r, w_lo, w_hi);
             u0 = dev_wmma11_bf16(w_lo, x0_lo, u0); u0 = dev_wmma11_bf16(w_hi, x0_hi, u0);
             if (w_nt1 > 0) { u1 = dev_wmma11_bf16(w_lo, x1_lo, u1); u1 = dev_wmma11_bf16(w_hi, x1_hi, u1); }
         }
         __syncthreads();
     }
 
+    const float sg = (IS_UNIQ && g_sc) ? g_sc[eid] : 1.0f;
+    const float su = (IS_UNIQ && u_sc) ? u_sc[eid] : 1.0f;
     uint16_t (*s_out)[16][17] = (uint16_t (*)[16][17]) s_x;
     auto flush_tile = [&](const strix_f32x8 & ga, const strix_f32x8 & ua, int sub_off, int sub_nt) {
         if (tile_ok && sub_nt > 0) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int m = i * 2 + half;
-                s_out[wid][r][m] = dev_f32_to_bf16(dev_moe_act(ga[i], ua[i], false, swiglu_limit));
+                s_out[wid][r][m] = dev_f32_to_bf16(dev_moe_act(ga[i] * sg, ua[i] * su, false, swiglu_limit));
             }
         }
         __syncthreads();
@@ -3472,8 +3647,10 @@ void k_strix_mxfp4_moe_gate_up_wmma11_64(const uint8_t * __restrict__ W_gate,
 }
 
 // 64-Token Dual-Bucket Down (4 M-warps x 2 N-warps = 8 warps, 64 rows x 64 tokens, <=84 VGPRs):
+template <bool IS_UNIQ>
 __global__ __launch_bounds__(256, 2)
 void k_strix_mxfp4_moe_down_wmma11_64(const uint8_t * __restrict__ W_down,
+                                      const float * __restrict__ d_sc,
                                       const uint16_t * __restrict__ h_bf16,
                                       const int32_t * __restrict__ d_exp_off,
                                       const int32_t * __restrict__ d_exp_cnt,
@@ -3504,7 +3681,8 @@ void k_strix_mxfp4_moe_down_wmma11_64(const uint8_t * __restrict__ W_down,
     const int tile     = (int) blockIdx.x * 4 + wm;
     const bool tile_ok = (tile < (d_model / 16));
     const int nb_ff    = d_ff / 32;
-    constexpr size_t TB = 16 * 17;
+    constexpr size_t TB = IS_UNIQ ? (16u * 18u) : (16u * 17u);
+    const float sd     = (IS_UNIQ && d_sc) ? d_sc[eid] : 1.0f;
 
     const uint8_t * td = tile_ok ? (W_down + (size_t) eid * dn_stride + (size_t) tile * (size_t) nb_ff * TB) : nullptr;
 
@@ -3515,7 +3693,7 @@ void k_strix_mxfp4_moe_down_wmma11_64(const uint8_t * __restrict__ W_down,
 
     if (tid < 64) {
         s_tok[tid] = (tid < nt) ? d_bkt_tok[pof + c0 + tid] : 0;
-        s_wt[tid]  = (tid < nt) ? d_bkt_wt[pof + c0 + tid]  : 0.0f;
+        s_wt[tid]  = (tid < nt) ? (d_bkt_wt[pof + c0 + tid] * sd) : 0.0f;
     }
     __syncthreads();
 
@@ -3548,7 +3726,7 @@ void k_strix_mxfp4_moe_down_wmma11_64(const uint8_t * __restrict__ W_down,
                 const int h_off = sub * 32;
 
                 strix_bf16x16 wd_lo, wd_hi, h_lo, h_hi;
-                dev_unpack_mxfp4_swiz_bf16(td + (size_t) bk * TB, r, wd_lo, wd_hi);
+                dev_unpack_strix_bf16<IS_UNIQ>(td + (size_t) bk * TB, r, wd_lo, wd_hi);
 
                 dev_load_bf16x32(&s_h[n_base + r][h_off], h_lo, h_hi);
                 d0 = dev_wmma11_bf16(wd_lo, h_lo, d0);
@@ -3577,7 +3755,7 @@ void k_strix_mxfp4_moe_down_wmma11_64(const uint8_t * __restrict__ W_down,
         __syncthreads();
         if (tile_ok) {
             strix_bf16x16 wd_lo, wd_hi, h_lo, h_hi;
-            dev_unpack_mxfp4_swiz_bf16(td + (size_t) bk * TB, r, wd_lo, wd_hi);
+            dev_unpack_strix_bf16<IS_UNIQ>(td + (size_t) bk * TB, r, wd_lo, wd_hi);
             dev_load_bf16x32(&s_h[n_base + r][0], h_lo, h_hi); d0 = dev_wmma11_bf16(wd_lo, h_lo, d0); d0 = dev_wmma11_bf16(wd_hi, h_hi, d0);
             if (w_nt1 > 0) { dev_load_bf16x32(&s_h[n_base + 16 + r][0], h_lo, h_hi); d1 = dev_wmma11_bf16(wd_lo, h_lo, d1); d1 = dev_wmma11_bf16(wd_hi, h_hi, d1); }
         }
@@ -3609,23 +3787,24 @@ void k_strix_mxfp4_moe_down_wmma11_64(const uint8_t * __restrict__ W_down,
     flush_tile(d1, 16, w_nt1);
 }
 
-} // namespace
-
-bool launch_strix_mxfp4_moe_grouped(KernelContext & kctx,
-                                    const DeviceTensor & W_gate_exps,
-                                    const DeviceTensor & W_up_exps,
-                                    const DeviceTensor & W_down_exps,
-                                    const float * X_f32,
-                                    float * Y_f32,
-                                    const int32_t * topk_ids_dev,
-                                    const float * topk_weights_dev,
-                                    void * scratch_dev,
-                                    size_t scratch_bytes,
-                                    int64_t n_tokens,
-                                    int n_expert_used,
-                                    float swiglu_limit,
-                                    hipStream_t stream) {
-    if (W_gate_exps.type != TensorType::MXFP4 || W_up_exps.type != TensorType::MXFP4 || W_down_exps.type != TensorType::MXFP4) return false;
+template <bool IS_UNIQ>
+bool launch_strix_moe_grouped_impl(KernelContext & kctx,
+                                   const DeviceTensor & W_gate_exps,
+                                   const DeviceTensor & W_up_exps,
+                                   const DeviceTensor & W_down_exps,
+                                   const float * X_f32,
+                                   float * Y_f32,
+                                   const int32_t * topk_ids_dev,
+                                   const float * topk_weights_dev,
+                                   void * scratch_dev,
+                                   size_t scratch_bytes,
+                                   int64_t n_tokens,
+                                   int n_expert_used,
+                                   float swiglu_limit,
+                                   hipStream_t stream) {
+    constexpr TensorType WANT_TT = IS_UNIQ ? TensorType::Q4_16_UNIQ : TensorType::MXFP4;
+    constexpr size_t     BLK_B   = IS_UNIQ ? 18u : 17u;
+    if (W_gate_exps.type != WANT_TT || W_up_exps.type != WANT_TT || W_down_exps.type != WANT_TT) return false;
     if (W_gate_exps.layout != WeightLayout::AMD_TILE16_SWIZ || W_up_exps.layout != WeightLayout::AMD_TILE16_SWIZ || W_down_exps.layout != WeightLayout::AMD_TILE16_SWIZ) return false;
     const int d_model = (int) W_gate_exps.ne[0];
     const int d_ff    = (int) W_gate_exps.ne[1];
@@ -3654,10 +3833,14 @@ bool launch_strix_mxfp4_moe_grouped(KernelContext & kctx,
     const size_t off_t64_c0   = off; off += align256((size_t) max_t64 * sizeof(int32_t));
     const size_t off_n_t64    = off; off += align256(sizeof(int32_t));
 
-    const size_t gu_stride = (size_t) d_ff    * (size_t) (d_model / 32) * 17u;
-    const size_t dn_stride = (size_t) d_model * (size_t) (d_ff    / 32) * 17u;
+    const size_t gu_stride = (size_t) d_ff    * (size_t) (d_model / 32) * BLK_B;
+    const size_t dn_stride = (size_t) d_model * (size_t) (d_ff    / 32) * BLK_B;
 
-    // Native RDNA3/3.5 Dual-Bucket (32 / 64-tok L1-shared) BF16 WMMA MXFP4 MoE on gfx11 for T >= 64!
+    const float * g_sc = IS_UNIQ ? W_gate_exps.expert_scales_dev : nullptr;
+    const float * u_sc = IS_UNIQ ? W_up_exps.expert_scales_dev   : nullptr;
+    const float * d_sc = IS_UNIQ ? W_down_exps.expert_scales_dev : nullptr;
+
+    // Native RDNA3/3.5 Dual-Bucket (32 / 64-tok L1-shared) BF16 WMMA MoE on gfx11 for T >= 64!
     const size_t off_h_bf16 = off;
     const size_t need_wmma  = off_h_bf16 + align256((size_t) n_pairs * (size_t) d_ff * sizeof(uint16_t));
     if (kctx.is_gfx11 && n_tokens >= 64 && kctx.bf16_act_buf &&
@@ -3687,32 +3870,32 @@ bool launch_strix_mxfp4_moe_grouped(KernelContext & kctx,
                            d_exp_off, d_exp_cnt, d_active_eids, d_n_active, d_bkt_tok, d_bkt_wt,
                            d_t32_eid, d_t32_c0, d_n_t32, d_t64_eid, d_t64_c0, d_n_t64);
 
-        hipLaunchKernelGGL(k_strix_mxfp4_moe_gate_up_wmma11,
+        hipLaunchKernelGGL((k_strix_mxfp4_moe_gate_up_wmma11<IS_UNIQ>),
                            dim3((uint32_t) ((d_ff + 95) / 96), max_t32), dim3(32, 6), 0, stream,
                            (const uint8_t *) W_gate_exps.ptr, (const uint8_t *) W_up_exps.ptr,
-                           kctx.bf16_act_buf,
+                           g_sc, u_sc, kctx.bf16_act_buf,
                            d_exp_off, d_exp_cnt, d_t32_eid, d_t32_c0, d_n_t32, d_bkt_tok,
                            d_h_bf16, d_ff, d_model, gu_stride, swiglu_limit);
 
         if (n_pairs > 32) {
-            hipLaunchKernelGGL(k_strix_mxfp4_moe_gate_up_wmma11_64,
+            hipLaunchKernelGGL((k_strix_mxfp4_moe_gate_up_wmma11_64<IS_UNIQ>),
                                dim3((uint32_t) ((d_ff + 63) / 64), max_t64), dim3(32, 8), 0, stream,
                                (const uint8_t *) W_gate_exps.ptr, (const uint8_t *) W_up_exps.ptr,
-                               kctx.bf16_act_buf,
+                               g_sc, u_sc, kctx.bf16_act_buf,
                                d_exp_off, d_exp_cnt, d_t64_eid, d_t64_c0, d_n_t64, d_bkt_tok,
                                d_h_bf16, d_ff, d_model, gu_stride, swiglu_limit);
         }
 
-        hipLaunchKernelGGL(k_strix_mxfp4_moe_down_wmma11,
+        hipLaunchKernelGGL((k_strix_mxfp4_moe_down_wmma11<IS_UNIQ>),
                            dim3((uint32_t) ((d_model + 63) / 64), max_t32), dim3(32, 4), 0, stream,
-                           (const uint8_t *) W_down_exps.ptr, d_h_bf16,
+                           (const uint8_t *) W_down_exps.ptr, d_sc, d_h_bf16,
                            d_exp_off, d_exp_cnt, d_t32_eid, d_t32_c0, d_n_t32, d_bkt_tok, d_bkt_wt,
                            Y_f32, d_model, d_ff, dn_stride);
 
         if (n_pairs > 32) {
-            hipLaunchKernelGGL(k_strix_mxfp4_moe_down_wmma11_64,
+            hipLaunchKernelGGL((k_strix_mxfp4_moe_down_wmma11_64<IS_UNIQ>),
                                dim3((uint32_t) ((d_model + 63) / 64), max_t64), dim3(32, 8), 0, stream,
-                               (const uint8_t *) W_down_exps.ptr, d_h_bf16,
+                               (const uint8_t *) W_down_exps.ptr, d_sc, d_h_bf16,
                                d_exp_off, d_exp_cnt, d_t64_eid, d_t64_c0, d_n_t64, d_bkt_tok, d_bkt_wt,
                                Y_f32, d_model, d_ff, dn_stride);
         }
@@ -3739,15 +3922,14 @@ bool launch_strix_mxfp4_moe_grouped(KernelContext & kctx,
                        X_f32, kctx.q8_x_qs, kctx.q8_x_d, nblk_in);
 
     if (n_tokens == 1) {
-        // Ultra-low-VGPR T=1 fast path: ZERO buckets kernel, ZERO atomicAdd, max CU occupancy!
-        hipLaunchKernelGGL(k_strix_mxfp4_moe_gate_up_t1,
+        hipLaunchKernelGGL((k_strix_mxfp4_moe_gate_up_t1<IS_UNIQ>),
                            dim3((uint32_t) nb_ff, (uint32_t) n_expert_used), dim3(32, 8), 0, stream,
                            (const uint8_t *) W_gate_exps.ptr, (const uint8_t *) W_up_exps.ptr,
-                           kctx.q8_x_qs, kctx.q8_x_d, topk_ids_dev,
+                           g_sc, u_sc, kctx.q8_x_qs, kctx.q8_x_d, topk_ids_dev,
                            d_h_qs, d_h_d, n_exp, d_ff, d_model, gu_stride, swiglu_limit);
-        hipLaunchKernelGGL(k_strix_mxfp4_moe_down_t1_fused,
+        hipLaunchKernelGGL((k_strix_mxfp4_moe_down_t1_fused<IS_UNIQ>),
                            dim3((uint32_t) (d_model / 16)), dim3(32, 4), 0, stream,
-                           (const uint8_t *) W_down_exps.ptr, d_h_qs, d_h_d,
+                           (const uint8_t *) W_down_exps.ptr, d_sc, d_h_qs, d_h_d,
                            topk_ids_dev, topk_weights_dev, Y_f32,
                            n_exp, n_expert_used, d_model, d_ff, dn_stride);
         return true;
@@ -3759,19 +3941,61 @@ bool launch_strix_mxfp4_moe_grouped(KernelContext & kctx,
                        (int32_t *) nullptr, (int32_t *) nullptr, (int32_t *) nullptr,
                        (int32_t *) nullptr, (int32_t *) nullptr, (int32_t *) nullptr);
 
-    hipLaunchKernelGGL(k_strix_mxfp4_moe_gate_up_grouped,
+    hipLaunchKernelGGL((k_strix_mxfp4_moe_gate_up_grouped<IS_UNIQ>),
                        dim3((uint32_t) nb_ff, max_active), dim3(32, 8), 0, stream,
                        (const uint8_t *) W_gate_exps.ptr, (const uint8_t *) W_up_exps.ptr,
-                       kctx.q8_x_qs, kctx.q8_x_d,
+                       g_sc, u_sc, kctx.q8_x_qs, kctx.q8_x_d,
                        d_exp_off, d_exp_cnt, d_active_eids, d_n_active, d_bkt_tok,
                        d_h_qs, d_h_d, d_ff, d_model, gu_stride, swiglu_limit);
 
-    hipLaunchKernelGGL(k_strix_mxfp4_moe_down_grouped,
+    hipLaunchKernelGGL((k_strix_mxfp4_moe_down_grouped<IS_UNIQ>),
                        dim3((uint32_t) (d_model / 16), max_active), dim3(32, 4), 0, stream,
-                       (const uint8_t *) W_down_exps.ptr, d_h_qs, d_h_d,
+                       (const uint8_t *) W_down_exps.ptr, d_sc, d_h_qs, d_h_d,
                        d_exp_off, d_exp_cnt, d_active_eids, d_n_active, d_bkt_tok, d_bkt_wt,
                        Y_f32, d_model, d_ff, dn_stride);
     return true;
+}
+
+} // namespace
+
+bool launch_strix_mxfp4_moe_grouped(KernelContext & kctx,
+                                    const DeviceTensor & W_gate_exps,
+                                    const DeviceTensor & W_up_exps,
+                                    const DeviceTensor & W_down_exps,
+                                    const float * X_f32,
+                                    float * Y_f32,
+                                    const int32_t * topk_ids_dev,
+                                    const float * topk_weights_dev,
+                                    void * scratch_dev,
+                                    size_t scratch_bytes,
+                                    int64_t n_tokens,
+                                    int n_expert_used,
+                                    float swiglu_limit,
+                                    hipStream_t stream) {
+    return launch_strix_moe_grouped_impl<false>(kctx, W_gate_exps, W_up_exps, W_down_exps,
+                                                X_f32, Y_f32, topk_ids_dev, topk_weights_dev,
+                                                scratch_dev, scratch_bytes, n_tokens,
+                                                n_expert_used, swiglu_limit, stream);
+}
+
+bool launch_strix_uniq4_16_moe_grouped(KernelContext & kctx,
+                                       const DeviceTensor & W_gate_exps,
+                                       const DeviceTensor & W_up_exps,
+                                       const DeviceTensor & W_down_exps,
+                                       const float * X_f32,
+                                       float * Y_f32,
+                                       const int32_t * topk_ids_dev,
+                                       const float * topk_weights_dev,
+                                       void * scratch_dev,
+                                       size_t scratch_bytes,
+                                       int64_t n_tokens,
+                                       int n_expert_used,
+                                       float swiglu_limit,
+                                       hipStream_t stream) {
+    return launch_strix_moe_grouped_impl<true>(kctx, W_gate_exps, W_up_exps, W_down_exps,
+                                               X_f32, Y_f32, topk_ids_dev, topk_weights_dev,
+                                               scratch_dev, scratch_bytes, n_tokens,
+                                               n_expert_used, swiglu_limit, stream);
 }
 
 } // namespace rocmfpx
