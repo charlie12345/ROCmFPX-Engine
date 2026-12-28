@@ -2485,7 +2485,14 @@ const char * kFallbackDeepSeek =
 JinjaRenderResult render_jinja_template(const std::string & tmpl, const Json & context) {
     JinjaRenderResult res;
     try {
-        auto chunks = tokenize_template(tmpl);
+        // Standard Jinja2 default (keep_trailing_newline=False, matching HuggingFace transformers / vLLM):
+        // strip a single trailing POSIX EOF newline from the template source (explicit {{- '\n' }} is preserved).
+        std::string src = tmpl;
+        if (!src.empty() && src.back() == '\n') {
+            src.pop_back();
+            if (!src.empty() && src.back() == '\r') src.pop_back();
+        }
+        auto chunks = tokenize_template(src);
         TemplateParser tp(std::move(chunks));
         auto ast = tp.parse_until({});
         Evaluator ev(JVal::from_json(context));
