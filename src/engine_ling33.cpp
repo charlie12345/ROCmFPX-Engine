@@ -345,6 +345,7 @@ struct InferenceEngine::Ling33Runtime {
     bool in_verify_mode = false;
     int  verify_T       = 0;
     int  verify_pos     = 0;
+    std::vector<int32_t> verify_tokens;
 
     DeviceTensor word_embeddings; // BF16 [157184, 4096]
     DeviceTensor final_norm;      // F32 [4096]
@@ -1031,6 +1032,7 @@ bool InferenceEngine::forward_chunk_ling33(const int32_t * token_ids, int n_toke
     if (rt.in_verify_mode) {
         rt.verify_T   = n_tokens;
         rt.verify_pos = pos;
+        rt.verify_tokens.assign(token_ids, token_ids + n_tokens);
     }
 
     int done = 0;
@@ -1370,6 +1372,18 @@ bool InferenceEngine::forward_chunk_ling33(const int32_t * token_ids, int n_toke
 
         done += cur_T;
     }
+
+    // Track exact live KV token prefix for 0-ms multi-turn continuation & prefix cache hits!
+    if (do_commit && pos >= 0 && n_tokens > 0) {
+        if (pos > (int) live_kv_tokens_.size()) {
+            live_kv_tokens_.clear();
+        } else {
+            live_kv_tokens_.resize((size_t) (pos + n_tokens));
+            for (int t = 0; t < n_tokens; ++t) {
+                live_kv_tokens_[(size_t) (pos + t)] = token_ids[t];
+            }
+        }
+    }
     return true;
 }
 
@@ -1424,6 +1438,16 @@ bool InferenceEngine::ling33_commit_verify(int pos_start, int n_accepted_total) 
 
     if (rt.dspark.enabled) {
         ling33_dspark_inject(pos_start, n_accepted_total, /*from_spec_tap=*/true);
+    }
+    if (pos_start >= 0 && n_accepted_total > 0 && n_accepted_total <= (int) rt.verify_tokens.size()) {
+        if (pos_start > (int) live_kv_tokens_.size()) {
+            live_kv_tokens_.clear();
+        } else {
+            live_kv_tokens_.resize((size_t) (pos_start + n_accepted_total));
+            for (int t = 0; t < n_accepted_total; ++t) {
+                live_kv_tokens_[(size_t) (pos_start + t)] = rt.verify_tokens[(size_t) t];
+            }
+        }
     }
     return true;
 }
@@ -1803,6 +1827,17 @@ bool InferenceEngine::restore_ling33_prefix_checkpoint(int slot, bool need_kv_re
         }
     }
     (void) hipStreamSynchronize(st);
+    rt.in_verify_mode = false;
+    rt.verify_T = 0;
+    if (slot >= 0 && slot < RankState::MAX_PREFIX_CKPTS && !ckpt_tokens_[slot].empty()) {
+        cur_pos_       = ck.seq_len;
+        cached_tokens_ = ckpt_tokens_[slot];
+        if (need_kv_restore) {
+            live_kv_tokens_ = ckpt_tokens_[slot];
+        } else if ((int) live_kv_tokens_.size() > ck.seq_len) {
+            live_kv_tokens_.resize((size_t) ck.seq_len);
+        }
+    }
     return true;
 }
 
